@@ -1,0 +1,7 @@
+﻿Field	Type	Null	Key	Default	Extra
+Supplier_ID	int(11)	NO	PRI	NULL	auto_increment
+Supplier_Name	varchar(50)	NO		NULL	
+Contact_Number	varchar(15)	YES		NULL	
+Email	varchar(255)	YES		NULL	
+Address	text	YES		NULL	
+Created_At	timestamp	NO		current_timestamp()	

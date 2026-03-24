@@ -1,0 +1,485 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Dashboard - Kicks on the South</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+<!-- Include Chart.js -->
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.0.0"></script>
+<link rel="stylesheet" href="style.css">
+<style>
+    /* Management Dashboard Custom Styles */
+    .dashboard-summary-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+        gap: 20px;
+        margin-bottom: 30px;
+    }
+    
+    .dashboard-charts {
+        display: grid;
+        grid-template-columns: 2fr 1fr;
+        gap: 20px;
+        margin-bottom: 30px;
+    }
+    
+    .chart-box {
+        background: #fff;
+        border-radius: 12px;
+        padding: 24px;
+        box-shadow: 0 5px 15px rgba(0,0,0,0.05);
+        border: 1px solid #ebedf2;
+        transition: transform 0.25s ease, box-shadow 0.25s ease;
+    }
+    
+    .chart-box:hover {
+        transform: translateY(-4px);
+        box-shadow:
+            0 18px 40px rgba(0, 0, 0, 0.15),
+            0 0 20px rgba(193, 27, 23, 0.25);
+        border-left: 4px solid #c11b17;
+    }
+    
+    .chart-box h3 {
+        margin-top: 0;
+        margin-bottom: 20px;
+        font-size: 1.1rem;
+        color: #2c3e50;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+    }
+
+    .chart-box h3 i {
+        color: #3498db;
+    }
+
+    .chart-container-inner {
+        position: relative;
+        height: 320px;
+        width: 100%;
+    }
+
+    @media (max-width: 900px) {
+        .dashboard-charts {
+            grid-template-columns: 1fr;
+        }
+    }
+</style>
+</head>
+<body>
+
+
+<!-- Immediate Theme Application Script -->
+<script>
+(function() {
+    const theme = "dark";
+    const applyTheme = (t) => {
+        if (t === 'system') {
+            document.documentElement.classList.add('theme-system');
+            const isDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+            document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
+        } else {
+            document.documentElement.classList.remove('theme-system');
+            document.documentElement.setAttribute('data-theme', t || 'light');
+        }
+    };
+
+    applyTheme(theme);
+
+    // Listen for system changes if in system mode
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', e => {
+        if (document.documentElement.classList.contains('theme-system')) {
+            document.documentElement.setAttribute('data-theme', e.matches ? 'dark' : 'light');
+        }
+    });
+})();
+</script>
+
+
+<div class="sidebar">
+    <div class="sidebar-header">
+        <img src="images/koslogo.png" alt="Kicks on the South Logo" class="sidebar-logo">
+    </div>
+    
+    <nav class="sidebar-nav">
+        <a href="dashboard.php" class="active">
+            <i class="fas fa-home"></i> Dashboard
+        </a>
+        
+                <a href="pos.php" class="">
+            <i class="fas fa-cash-register"></i> Point of Sale
+        </a>
+        
+        <a href="sales.php" class="">
+            <i class="fas fa-receipt"></i> Sales
+        </a>
+
+                        
+                <a href="inventory.php" class="">
+            <i class="fas fa-boxes"></i> Inventory
+        </a>
+        
+        <a href="products.php" class="">
+            <i class="fas fa-box"></i> Products
+        </a>
+        
+
+        <a href="purchase_orders.php" class="">
+            <i class="fas fa-file-invoice"></i> Purchase Orders
+                        <span class="badge-notification">2</span>
+                    </a>
+        
+
+        <a href="suppliers.php" class="">
+            <i class="fas fa-truck"></i> Suppliers
+        </a>
+
+        <a href="rtv.php" class="">
+            <i class="fas fa-undo-alt"></i> RTV (Returns)
+        </a>
+                
+                <a href="reports.php" class="">
+            <i class="fas fa-chart-line"></i> Reports
+        </a>
+        
+                <a href="settings.php" class="">
+            <i class="fas fa-cog"></i> Settings
+        </a>
+                
+        
+        <a href="users.php" class="">
+            <i class="fas fa-user-shield"></i> User Management
+        </a>
+                
+
+        <a href="logout.php" onclick="return confirm('Are you sure you want to logout?');">
+    <i class="fas fa-sign-out-alt"></i> Logout
+</a>
+
+    </nav>
+    
+
+    <div class="sidebar-footer">
+        <p style="text-align: center; color: #a2a3b7; font-size: 11px;">
+            &copy; 2026 Kicks on the South
+        </p>
+    </div>
+</div>
+<div class="main-content">
+    <!-- Header -->
+    <div class="page-header">
+        <p class="date">Friday, March 20, 2026</p>
+        <h1 class="page-title">Management Dashboard</h1>
+        <div class="user-header-info">
+            <span class="user-name">James Reid</span>
+            <span class="role-badge admin">ADMIN</span>
+        </div>
+    </div>
+
+    <!-- Alerts -->
+        <div class="alerts-container">
+        
+                <div class="alert info">
+            <i class="fas fa-clipboard-check"></i>
+            <span><strong>2</strong> purchase order(s) awaiting approval.</span>
+            <a href="purchase_orders.php?status=pending">View Details →</a>
+        </div>
+        
+            </div>
+    
+    <!-- Summary Cards Row -->
+    <div class="dashboard-summary-grid">
+        <!-- Sales Revenue Today -->
+                <div class="metric-card light">
+            <div class="metric-header">
+                <div class="metric-label">Today's Sales Revenue</div>
+                <i class="fas fa-cash-register metric-icon" style="color: #27ae60;"></i>
+            </div>
+            <div class="metric-value" style="color: #2c3e50;">₱0.00</div>
+            <div class="metric-subtext">Total successfully completed sales today</div>
+        </div>
+        
+        <!-- Inventory Cost -->
+                <div class="metric-card cost">
+            <div class="metric-header">
+                <div class="metric-label">Total Inventory Cost</div>
+                <i class="fas fa-coins metric-icon" style="color: #f39c12;"></i>
+            </div>
+            <div class="metric-value" style="color: #2c3e50;">₱227,400.00</div>
+            <div class="metric-subtext">Capital invested in current stock</div>
+        </div>
+        
+        <!-- Total Active Products -->
+                <div class="metric-card inventory">
+            <div class="metric-header">
+                <div class="metric-label">Active Products</div>
+                <i class="fas fa-box metric-icon" style="color: #8e44ad;"></i>
+            </div>
+            <div class="metric-value" style="color: #2c3e50;">15</div>
+            <div class="metric-subtext">Total active products in the system</div>
+        </div>
+        
+        <!-- Total Stock Qty -->
+        <div class="metric-card light warning">
+            <div class="metric-header">
+                <div class="metric-label">Total Items in Stock</div>
+                <i class="fas fa-boxes metric-icon" style="color: #d35400;"></i>
+            </div>
+            <div class="metric-value" style="color: #2c3e50;">57</div>
+            <div class="metric-subtext">
+                                <span style="color: #27ae60; font-weight: 600;"><i class="fas fa-check-circle"></i> Stock levels are healthy</span>
+                            </div>
+        </div>
+    </div>
+
+    <!-- Analytics Charts (ADMIN & OWNER) -->
+        <div class="dashboard-charts">
+        <!-- Sales Trend Chart -->
+        <div class="chart-box">
+            <h3><i class="fas fa-chart-line"></i> 6-Month Sales Trend</h3>
+            <div class="chart-container-inner">
+                <canvas id="salesTrendChart"></canvas>
+            </div>
+        </div>
+
+        <!-- Category Distribution Chart -->
+        <div class="chart-box">
+            <h3><i class="fas fa-chart-pie"></i> Top Categories</h3>
+            <div class="chart-container-inner">
+                <canvas id="categoryChart"></canvas>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Recent Transactions -->
+        <div class="activity-card">
+        <div class="activity-header">
+            <h3><i class="fas fa-receipt" style="margin-right: 8px; color: #7f8c8d;"></i> Recent Transactions</h3>
+            <a href="sales.php" class="view-all">View All →</a>
+        </div>
+        <table><thead><tr>
+                        <th>Transaction</th>
+                        <th>Amount</th>
+                        <th>Payment</th>
+                        <th>Date</th>
+                        <th>Status</th>
+                      </tr></thead><tbody><tr>
+                            <td><strong>SALE-20260210-6126</strong></td>
+                            <td><strong>₱5,500.00</strong></td>
+                            <td>CASH</td>
+                            <td>Feb 10, 11:41 PM</td>
+                            <td><span class='status-badge status-completed'>COMPLETED</span></td>
+                          </tr><tr>
+                            <td><strong>SALE-20260210-2979</strong></td>
+                            <td><strong>₱1,800.00</strong></td>
+                            <td>CASH</td>
+                            <td>Feb 10, 11:34 PM</td>
+                            <td><span class='status-badge status-completed'>COMPLETED</span></td>
+                          </tr><tr>
+                            <td><strong>SALE-20260210-7099</strong></td>
+                            <td><strong>₱16,500.00</strong></td>
+                            <td>CASH</td>
+                            <td>Feb 10, 10:56 PM</td>
+                            <td><span class='status-badge status-completed'>COMPLETED</span></td>
+                          </tr><tr>
+                            <td><strong>SALE-20260210-6629</strong></td>
+                            <td><strong>₱11,000.00</strong></td>
+                            <td>CASH</td>
+                            <td>Feb 10, 10:52 PM</td>
+                            <td><span class='status-badge status-completed'>COMPLETED</span></td>
+                          </tr><tr>
+                            <td><strong>SALE-20260210-4248</strong></td>
+                            <td><strong>₱5,500.00</strong></td>
+                            <td>CASH</td>
+                            <td>Feb 10, 10:45 PM</td>
+                            <td><span class='status-badge status-completed'>COMPLETED</span></td>
+                          </tr></tbody></table>    </div>
+    
+</div>
+
+<script src="functionality.js"></script>
+
+<!-- Chart.js Initialization -->
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    // Register the datalabels plugin
+    Chart.register(ChartDataLabels);
+
+    // Shared Chart.js Defaults
+    Chart.defaults.font.family = "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
+    Chart.defaults.color = '#7f8c8d';
+
+    // Sales Trend Chart
+    const salesCtx = document.getElementById('salesTrendChart');
+    if (salesCtx) {
+        new Chart(salesCtx, {
+            type: 'line',
+            data: {
+                labels: ["Oct 2025","Nov 2025","Dec 2025","Jan 2026","Feb 2026","Mar 2026"],
+                datasets: [{
+                    label: 'Sales Revenue (₱)',
+                    data: [0,0,0,0,129900,0],
+                    borderColor: '#3498db',
+                    backgroundColor: 'rgba(52, 152, 219, 0.1)',
+                    borderWidth: 3,
+                    pointBackgroundColor: '#2980b9',
+                    pointBorderColor: '#fff',
+                    pointHoverBackgroundColor: '#fff',
+                    pointHoverBorderColor: '#2980b9',
+                    pointRadius: 4,
+                    pointHoverRadius: 6,
+                    fill: true,
+                    tension: 0.4
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                layout: {
+                    padding: {
+                        top: 30
+                    }
+                },
+                plugins: {
+                    datalabels: {
+                        align: 'top',
+                        anchor: 'end',
+                        color: '#3498db',
+                        font: { weight: 'bold' },
+                        formatter: function(value) {
+                            if (value === 0) return '';
+                            if (value >= 1000) return '₱' + (value/1000).toFixed(1) + 'k';
+                            return '₱' + value.toLocaleString();
+                        }
+                    },
+                    legend: {
+                        display: false
+                    },
+                    tooltip: {
+                        mode: 'index',
+                        intersect: false,
+                        backgroundColor: 'rgba(44, 62, 80, 0.9)',
+                        titleFont: { size: 13 },
+                        bodyFont: { size: 14, weight: 'bold' },
+                        padding: 12,
+                        cornerRadius: 8,
+                        callbacks: {
+                            label: function(context) {
+                                let label = context.dataset.label || '';
+                                if (label) {
+                                    label += ': ';
+                                }
+                                if (context.parsed.y !== null) {
+                                    label += '₱' + context.parsed.y.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+                                }
+                                return label;
+                            }
+                        }
+                    }
+                },
+                scales: {
+                    y: {
+                        beginAtZero: true,
+                        ticks: {
+                            callback: function(value) {
+                                return '₱' + value.toLocaleString();
+                            },
+                            padding: 10
+                        },
+                        grid: {
+                            color: '#f0f0f0',
+                            drawBorder: false
+                        }
+                    },
+                    x: {
+                        grid: {
+                            display: false,
+                            drawBorder: false
+                        },
+                        ticks: {
+                            padding: 10
+                        }
+                    }
+                },
+                interaction: {
+                    mode: 'nearest',
+                    axis: 'x',
+                    intersect: false
+                }
+            }
+        });
+    }
+
+    // Category Distribution Chart
+    const catCtx = document.getElementById('categoryChart');
+    if (catCtx) {
+        new Chart(catCtx, {
+            type: 'pie',
+            data: {
+                labels: ["Shoes","Slides"],
+                datasets: [{
+                    data: [21,8],
+                    backgroundColor: [
+                        '#3498db',
+                        '#2ecc71',
+                        '#f1c40f',
+                        '#e74c3c',
+                        '#9b59b6'
+                    ],
+                    borderWidth: 0,
+                    hoverOffset: 6
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: {
+                    datalabels: {
+                        color: '#fff',
+                        font: { weight: 'bold', size: 14 },
+                        formatter: function(value, context) {
+                            if (value === 0) return '';
+                            return value;
+                        }
+                    },
+                    legend: {
+                        position: 'right',
+                        labels: {
+                            boxWidth: 12,
+                            padding: 20,
+                            font: {
+                                size: 13
+                            },
+                            usePointStyle: true
+                        }
+                    },
+                    tooltip: {
+                        backgroundColor: 'rgba(44, 62, 80, 0.9)',
+                        bodyFont: { size: 14 },
+                        padding: 12,
+                        cornerRadius: 8,
+                        callbacks: {
+                            label: function(context) {
+                                return ' ' + context.label + ': ' + context.parsed + ' units sold';
+                            }
+                        }
+                    }
+                },
+                layout: {
+                    padding: {
+                        left: 10,
+                        right: 10
+                    }
+                }
+            }
+        });
+    }
+});
+</script>
+
+</body>
+</html>

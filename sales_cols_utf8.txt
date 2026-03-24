@@ -1,0 +1,15 @@
+﻿Field	Type	Null	Key	Default	Extra
+Sale_ID	int(11)	NO	PRI	NULL	auto_increment
+Sale_Number	varchar(50)	NO	UNI	NULL	
+Customer_ID	int(11)	YES	MUL	NULL	
+User_ID	int(11)	NO	MUL	NULL	
+Total_Amount	decimal(12,2)	NO		NULL	
+Amount_Paid	decimal(12,2)	NO		NULL	
+Change_Amount	decimal(10,2)	YES		NULL	STORED GENERATED
+Refund_Amount	decimal(12,2)	YES		0.00	
+is_Online	enum('Yes','No')	NO		No	
+Payment_Method	enum('CASH','GCASH','BANK_TRANSFER','COD','CREDIT_CARD')	NO		NULL	
+Reference_Number	varchar(50)	YES		NULL	
+Drawer_ID	int(11)	YES		NULL	
+Sale_Date	timestamp	NO		current_timestamp()	
+Status	enum('COMPLETED','PENDING','CANCELLED','REFUNDED','VOIDED')	YES		COMPLETED	

@@ -1,0 +1,9 @@
+﻿Field	Type	Null	Key	Default	Extra
+Item_ID	int(11)	NO	PRI	NULL	auto_increment
+Sale_ID	int(11)	NO	MUL	NULL	
+Variant_ID	int(11)	NO	MUL	NULL	
+Quantity	int(11)	NO		NULL	
+Price	decimal(10,2)	NO		NULL	
+Subtotal	decimal(12,2)	YES		NULL	STORED GENERATED
+Status	enum('SOLD','EXCHANGED','RETURNED','VOIDED')	YES		SOLD	
+Exchange_Date	timestamp	YES		NULL	

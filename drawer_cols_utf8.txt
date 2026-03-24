@@ -1,0 +1,10 @@
+﻿Field	Type	Null	Key	Default	Extra
+Drawer_ID	int(11)	NO	PRI	NULL	auto_increment
+User_ID	int(11)	NO	MUL	NULL	
+Opening_Balance	decimal(12,2)	NO		NULL	
+Expected_Closing_Balance	decimal(12,2)	YES		NULL	
+Actual_Closing_Balance	decimal(12,2)	YES		NULL	
+Discrepancy	decimal(12,2)	YES		NULL	
+Opened_At	timestamp	NO		current_timestamp()	
+Closed_At	timestamp	YES		NULL	
+Status	enum('OPEN','CLOSED')	YES		OPEN	

@@ -1,0 +1,9 @@
+﻿Field	Type	Null	Key	Default	Extra
+Detail_ID	int(11)	NO	PRI	NULL	auto_increment
+Transaction_ID	int(11)	NO	MUL	NULL	
+Variant_ID	int(11)	NO	MUL	NULL	
+Quantity	int(11)	NO		NULL	
+Previous_Stock	int(11)	NO		NULL	
+New_Stock	int(11)	NO		NULL	
+Unit_Price	decimal(10,2)	NO		NULL	
+Subtotal	decimal(12,2)	YES		NULL	STORED GENERATED

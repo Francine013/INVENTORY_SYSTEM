@@ -1,0 +1,15 @@
+﻿Field	Type	Null	Key	Default	Extra
+Purchase_Order_ID	int(11)	NO	PRI	NULL	auto_increment
+PO_Number	varchar(50)	NO	UNI	NULL	
+Variant_ID	int(11)	NO		NULL	
+Quantity_Ordered	int(11)	NO		NULL	
+Quantity_Received	int(11)	YES		0	
+Supplier_ID	int(11)	NO	MUL	NULL	
+User_ID	int(11)	NO	MUL	NULL	
+Cost_Price	decimal(10,2)	NO		NULL	
+Total_Cost	decimal(12,2)	NO		NULL	
+Order_Date	timestamp	NO		current_timestamp()	
+Expected_Date	date	YES		NULL	
+Received_Date	date	YES		NULL	
+Status	enum('PENDING','RECEIVED','CANCELLED','APPROVED','REJECTED')	YES		PENDING	
+Notes	text	YES		NULL	
