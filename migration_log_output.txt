@@ -1,0 +1,6 @@
+Running migrations...
+Modified sales.Status to VARCHAR(50)
+Modified activity.Status to VARCHAR(50)
+Note: sales.Order_Source column might already exist or error: SQLSTATE[42S21]: Column already exists: 1060 Duplicate column name 'Order_Source'
+Note: customer_orders.Order_Source column might already exist or error: SQLSTATE[42S21]: Column already exists: 1060 Duplicate column name 'Order_Source'
+Migrations completed.

@@ -1,0 +1,86 @@
+
+--- Table: customer_orders ---
+Order_ID - int(11) - Null: NO - Key: PRI - Default: 
+Customer_ID - int(11) - Null: NO - Key: MUL - Default: 
+Total_Amount - decimal(12,2) - Null: NO - Key:  - Default: 
+Status - varchar(50) - Null: YES - Key:  - Default: PENDING
+Created_At - datetime - Null: YES - Key:  - Default: current_timestamp()
+Payment_Method - varchar(50) - Null: YES - Key:  - Default: 
+Proof_Of_Payment - varchar(255) - Null: YES - Key:  - Default: 
+Delivery_Name - varchar(200) - Null: YES - Key:  - Default: 
+Delivery_Phone - varchar(50) - Null: YES - Key:  - Default: 
+Delivery_Address - text - Null: YES - Key:  - Default: 
+Transaction_Number - varchar(50) - Null: YES - Key:  - Default: 
+
+--- Table: customer_order_items ---
+Item_ID - int(11) - Null: NO - Key: PRI - Default: 
+Order_ID - int(11) - Null: NO - Key: MUL - Default: 
+Product_ID - int(11) - Null: NO - Key:  - Default: 
+Variant_ID - int(11) - Null: YES - Key:  - Default: 
+Quantity - int(11) - Null: NO - Key:  - Default: 
+Price - decimal(12,2) - Null: NO - Key:  - Default: 
+
+--- Table: sales ---
+Sale_ID - int(11) - Null: NO - Key: PRI - Default: 
+Transaction_Number - varchar(50) - Null: NO - Key: UNI - Default: 
+Customer_ID - int(11) - Null: YES - Key: MUL - Default: 
+User_ID - int(11) - Null: NO - Key: MUL - Default: 
+Subtotal - decimal(12,2) - Null: NO - Key:  - Default: 
+Amount_Paid - decimal(12,2) - Null: NO - Key:  - Default: 
+Change_Amount - decimal(10,2) - Null: YES - Key:  - Default: 
+is_Online - enum('Yes','No') - Null: NO - Key:  - Default: No
+Payment_Method - enum('CASH','GCASH','BANK TRANSFER') - Null: NO - Key:  - Default: 
+Reference_Number - varchar(50) - Null: YES - Key:  - Default: 
+Drawer_ID - int(11) - Null: YES - Key:  - Default: 
+Sale_Date - timestamp - Null: NO - Key:  - Default: current_timestamp()
+Status - enum('COMPLETED','PENDING','CANCELLED','REFUNDED','VOIDED','CONFIRMED','PREPARING','READY_FOR_PICKUP','OUT_FOR_DELIVERY','DELIVERED','AWAITING_RIDER') - Null: YES - Key:  - Default: 
+Discount - decimal(10,2) - Null: YES - Key:  - Default: 0.00
+Discount_Type - enum('PERCENT','FIXED') - Null: YES - Key:  - Default: FIXED
+Discount_Amount - decimal(10,2) - Null: YES - Key:  - Default: 0.00
+Promo_Discount - decimal(10,2) - Null: YES - Key:  - Default: 0.00
+Total - decimal(10,2) - Null: YES - Key:  - Default: 0.00
+Rider_Name - varchar(255) - Null: YES - Key:  - Default: 
+Rider_Contact - varchar(50) - Null: YES - Key:  - Default: 
+Rider_Vehicle - varchar(100) - Null: YES - Key:  - Default: 
+Est_Delivery_Time - datetime - Null: YES - Key:  - Default: 
+Delivery_Notes - text - Null: YES - Key:  - Default: 
+Is_Exchange - tinyint(4) - Null: NO - Key:  - Default: 0
+Exchange_Item_ID - int(11) - Null: YES - Key:  - Default: 
+Exchange_Credit - decimal(12,2) - Null: NO - Key:  - Default: 0.00
+Exchange_Difference - decimal(12,2) - Null: NO - Key:  - Default: 0.00
+
+--- Table: sales_item ---
+Item_ID - int(11) - Null: NO - Key: PRI - Default: 
+Sale_ID - int(11) - Null: NO - Key: MUL - Default: 
+Variant_ID - int(11) - Null: NO - Key: MUL - Default: 
+Quantity - int(11) - Null: NO - Key:  - Default: 
+Price - decimal(10,2) - Null: NO - Key:  - Default: 
+Subtotal - decimal(12,2) - Null: YES - Key:  - Default: 
+Status - enum('SOLD','EXCHANGED','RETURNED','VOIDED') - Null: YES - Key:  - Default: SOLD
+Exchange_Date - timestamp - Null: YES - Key:  - Default: 
+
+--- Table: activity ---
+Activity_ID - int(11) - Null: NO - Key: PRI - Default: 
+Activity_Type - enum('PURCHASE ORDER','SALE','EXCHANGE','RETURN_SUPPLIER','ADJUSTMENT','RETURN','VOID') - Null: NO - Key:  - Default: 
+Activity_Number - varchar(50) - Null: NO - Key: UNI - Default: 
+is_Online - enum('Yes','No') - Null: NO - Key:  - Default: No
+Transaction_Date - timestamp - Null: NO - Key:  - Default: current_timestamp()
+Processed_By - int(11) - Null: NO - Key: MUL - Default: 
+Approved_By - int(11) - Null: YES - Key: MUL - Default: 
+Received_By - int(11) - Null: NO - Key:  - Default: 
+Rider_Name - varchar(100) - Null: YES - Key:  - Default: 
+Reference_ID - int(11) - Null: YES - Key:  - Default: 
+Customer_ID - int(11) - Null: YES - Key: MUL - Default: 
+Supplier_ID - int(11) - Null: YES - Key: MUL - Default: 
+Status - enum('PENDING','COMPLETED','CANCELLED','CONFIRMED','PREPARING','READY_FOR_PICKUP','OUT_FOR_DELIVERY','DELIVERED') - Null: YES - Key:  - Default: PENDING
+Notes - text - Null: YES - Key:  - Default: 
+
+--- Table: activity_details ---
+Detail_ID - int(11) - Null: NO - Key: PRI - Default: 
+Activity_ID - int(11) - Null: NO - Key: MUL - Default: 
+Variant_ID - int(11) - Null: NO - Key: MUL - Default: 
+Quantity - int(11) - Null: NO - Key:  - Default: 
+Previous_Stock - int(11) - Null: NO - Key:  - Default: 
+New_Stock - int(11) - Null: NO - Key:  - Default: 
+Unit_Price - decimal(10,2) - Null: NO - Key:  - Default: 
+Subtotal - decimal(12,2) - Null: YES - Key:  - Default: 

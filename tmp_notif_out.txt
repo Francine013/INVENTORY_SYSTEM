@@ -1,0 +1,333 @@
+Array
+(
+    [0] => Array
+        (
+            [Notification_ID] => 65
+            [User_ID] => 8
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as CASHIER on Jul 19, 2026 10:32 PM.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-19 22:32:07
+        )
+
+    [1] => Array
+        (
+            [Notification_ID] => 64
+            [User_ID] => 1
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as ADMIN on Jul 19, 2026 10:31 PM.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-19 22:31:44
+        )
+
+    [2] => Array
+        (
+            [Notification_ID] => 63
+            [User_ID] => 8
+            [Target_Role] => CUSTOMER
+            [Type] => ORDER_UPDATE
+            [Message] => A delivery rider has been assigned to your order #INV-20260719-0001.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-19 22:21:10
+        )
+
+    [3] => Array
+        (
+            [Notification_ID] => 62
+            [User_ID] => 8
+            [Target_Role] => CUSTOMER
+            [Type] => ORDER_UPDATE
+            [Message] => Testing notification insert
+            [Is_Read] => 0
+            [Created_At] => 2026-07-19 22:11:23
+        )
+
+    [4] => Array
+        (
+            [Notification_ID] => 61
+            [User_ID] => 8
+            [Target_Role] => CUSTOMER
+            [Type] => ORDER_UPDATE
+            [Message] => Testing notification insert
+            [Is_Read] => 0
+            [Created_At] => 2026-07-19 22:10:18
+        )
+
+    [5] => Array
+        (
+            [Notification_ID] => 60
+            [User_ID] => 8
+            [Target_Role] => CUSTOMER
+            [Type] => ORDER_UPDATE
+            [Message] => Your order #INV-20260719-0001 has been packed and is now preparing for shipment.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-19 22:05:26
+        )
+
+    [6] => Array
+        (
+            [Notification_ID] => 59
+            [User_ID] => 
+            [Target_Role] => ADMIN
+            [Type] => LOW_STOCK
+            [Message] => 1 product(s) are OUT OF STOCK and 2 product(s) are running low on stock. Click to view details.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-19 21:10:46
+        )
+
+    [7] => Array
+        (
+            [Notification_ID] => 58
+            [User_ID] => 1
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as ADMIN on Jul 19, 2026 09:10 PM.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-19 21:10:46
+        )
+
+    [8] => Array
+        (
+            [Notification_ID] => 57
+            [User_ID] => 8
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as CASHIER on Jul 16, 2026 05:04 PM.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-16 17:04:24
+        )
+
+    [9] => Array
+        (
+            [Notification_ID] => 56
+            [User_ID] => 1
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as ADMIN on Jul 16, 2026 04:49 PM.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-16 16:49:12
+        )
+
+    [10] => Array
+        (
+            [Notification_ID] => 55
+            [User_ID] => 1
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as ADMIN on Jul 16, 2026 04:40 PM.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-16 16:40:37
+        )
+
+    [11] => Array
+        (
+            [Notification_ID] => 54
+            [User_ID] => 
+            [Target_Role] => ADMIN
+            [Type] => LOW_STOCK
+            [Message] => 1 product(s) are OUT OF STOCK and 3 product(s) are running low on stock. Click to view details.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-16 13:07:27
+        )
+
+    [12] => Array
+        (
+            [Notification_ID] => 53
+            [User_ID] => 1
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as ADMIN on Jul 16, 2026 01:07 PM.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-16 13:07:26
+        )
+
+    [13] => Array
+        (
+            [Notification_ID] => 52
+            [User_ID] => 8
+            [Target_Role] => CUSTOMER
+            [Type] => Order Completed
+            [Message] => Your order has been successfully completed. Thank you for shopping with us! Order #000007 | Status: Completed | Updated: 2026-07-15 21:31:07
+            [Is_Read] => 1
+            [Created_At] => 2026-07-15 21:31:07
+        )
+
+    [14] => Array
+        (
+            [Notification_ID] => 51
+            [User_ID] => 8
+            [Target_Role] => CUSTOMER
+            [Type] => To Ship
+            [Message] => Great news! Your order has been packed and is ready to be shipped. Order #000007 | Status: To Ship | Updated: 2026-07-15 21:19:18
+            [Is_Read] => 1
+            [Created_At] => 2026-07-15 21:19:18
+        )
+
+    [15] => Array
+        (
+            [Notification_ID] => 50
+            [User_ID] => 8
+            [Target_Role] => CUSTOMER
+            [Type] => Preparing Order
+            [Message] => Your order is now being prepared. We'll notify you once it is ready for shipment or pickup. Order #000007 | Status: Preparing Order | Updated: 2026-07-15 21:15:53
+            [Is_Read] => 1
+            [Created_At] => 2026-07-15 21:15:53
+        )
+
+    [16] => Array
+        (
+            [Notification_ID] => 49
+            [User_ID] => 1
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as ADMIN on Jul 15, 2026 08:12 PM.
+            [Is_Read] => 1
+            [Created_At] => 2026-07-15 20:12:03
+        )
+
+    [17] => Array
+        (
+            [Notification_ID] => 48
+            [User_ID] => 
+            [Target_Role] => ADMIN
+            [Type] => LOW_STOCK
+            [Message] => 1 product(s) are OUT OF STOCK and 3 product(s) are running low on stock. Click to view details.
+            [Is_Read] => 1
+            [Created_At] => 2026-07-15 20:48:54
+        )
+
+    [18] => Array
+        (
+            [Notification_ID] => 47
+            [User_ID] => 
+            [Target_Role] => ADMIN
+            [Type] => LOW_STOCK
+            [Message] => 2 product(s) are running low on stock. Click to view details.
+            [Is_Read] => 1
+            [Created_At] => 2026-07-14 14:19:27
+        )
+
+    [19] => Array
+        (
+            [Notification_ID] => 46
+            [User_ID] => 1
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as ADMIN on Jul 14, 2026 02:19 PM.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-14 14:19:27
+        )
+
+    [20] => Array
+        (
+            [Notification_ID] => 45
+            [User_ID] => 1
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as ADMIN on Jul 11, 2026 07:24 PM.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-11 19:24:55
+        )
+
+    [21] => Array
+        (
+            [Notification_ID] => 44
+            [User_ID] => 1
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as ADMIN on Jul 11, 2026 06:25 PM.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-11 18:25:46
+        )
+
+    [22] => Array
+        (
+            [Notification_ID] => 43
+            [User_ID] => 1
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as ADMIN on Jul 11, 2026 06:04 PM.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-11 18:04:37
+        )
+
+    [23] => Array
+        (
+            [Notification_ID] => 42
+            [User_ID] => 
+            [Target_Role] => ADMIN
+            [Type] => LOW_STOCK
+            [Message] => 2 product(s) are running low on stock. Click to view details.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-11 09:46:05
+        )
+
+    [24] => Array
+        (
+            [Notification_ID] => 41
+            [User_ID] => 1
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as ADMIN on Jul 11, 2026 09:46 AM.
+            [Is_Read] => 0
+            [Created_At] => 2026-07-11 09:46:05
+        )
+
+    [25] => Array
+        (
+            [Notification_ID] => 40
+            [User_ID] => 1
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as ADMIN on Jun 30, 2026 11:15 AM.
+            [Is_Read] => 0
+            [Created_At] => 2026-06-30 11:15:38
+        )
+
+    [26] => Array
+        (
+            [Notification_ID] => 39
+            [User_ID] => 
+            [Target_Role] => ADMIN
+            [Type] => LOW_STOCK
+            [Message] => 2 product(s) are running low on stock. Click to view details.
+            [Is_Read] => 0
+            [Created_At] => 2026-06-30 14:28:03
+        )
+
+    [27] => Array
+        (
+            [Notification_ID] => 38
+            [User_ID] => 
+            [Target_Role] => ADMIN
+            [Type] => PENDING_PO
+            [Message] => 1 purchase order(s) awaiting approval.
+            [Is_Read] => 0
+            [Created_At] => 2026-06-29 23:26:21
+        )
+
+    [28] => Array
+        (
+            [Notification_ID] => 37
+            [User_ID] => 
+            [Target_Role] => ADMIN
+            [Type] => LOW_STOCK
+            [Message] => 3 product(s) are OUT OF STOCK and 2 product(s) are running low on stock. Click to view details.
+            [Is_Read] => 0
+            [Created_At] => 2026-06-29 23:26:21
+        )
+
+    [29] => Array
+        (
+            [Notification_ID] => 36
+            [User_ID] => 1
+            [Target_Role] => 
+            [Type] => LOGIN
+            [Message] => You have logged in successfully as ADMIN on Jun 29, 2026 11:26 PM.
+            [Is_Read] => 0
+            [Created_At] => 2026-06-29 23:26:21
+        )
+
+)

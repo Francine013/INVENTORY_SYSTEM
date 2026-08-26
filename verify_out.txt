@@ -1,0 +1,12 @@
+sales.Status column type: varchar(50)
+sales.Order_Source column exists: YES (type: varchar(100))
+activity.Status column type: varchar(50)
+customer_orders.Status column type: varchar(50)
+customer_orders.Order_Source column exists: YES
+
+--- Last 5 Online Sales ---
+TxN: INV-20260716-0002 | Status: CANCELLED | Source:  | Online: Yes
+TxN: INV-20260716-0001 | Status: CANCELLED | Source:  | Online: Yes
+TxN: INV-20260715-0002 | Status: PENDING | Source:  | Online: Yes
+TxN: INV-20260715-0001 | Status: PENDING | Source:  | Online: Yes
+TxN: 062326-0002 | Status: CANCELLED | Source:  | Online: Yes
