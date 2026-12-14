@@ -14,6 +14,7 @@ $c_text = 'var(--text-primary)';
 $c_muted = 'var(--text-secondary)';
 
 try {
+    ensureHandledDateColumns($conn);
     $ordersSql = "
         SELECT 
             s.*,
@@ -27,7 +28,19 @@ try {
         LEFT JOIN activity act ON (act.Activity_Number = s.Transaction_Number AND act.Activity_Type = 'SALE')
         LEFT JOIN customer_addresses ca ON act.Customer_address_ID = ca.Address_ID
         WHERE s.is_Online = 'Yes'
-        ORDER BY s.Sale_Date DESC
+        /*
+          Must stay in step with the identical query in POS.php. This endpoint is
+          what re-renders the table straight after a status update, so it is the
+          one that decides whether an updated row visibly jumps to the top.
+          See the note in POS.php for why sales.Handled_Date is not enough.
+        */
+        ORDER BY GREATEST(
+            COALESCE(s.Handled_Date, s.Sale_Date),
+            COALESCE(co.Handled_Date, s.Sale_Date),
+            COALESCE(act.Transaction_Date, s.Sale_Date)
+        ) DESC,
+        s.Sale_Date DESC,
+        s.Sale_ID DESC
     ";
     $all_pos_orders = $conn->query($ordersSql)->fetchAll(PDO::FETCH_ASSOC);
 
@@ -60,6 +73,7 @@ if (empty($online_orders_active)): ?>
         $row_class = $is_awaiting_rider ? 'awaiting-rider' : '';
         ?>
         <tr class="<?php echo $row_class; ?>"
+            data-status="<?php echo htmlspecialchars($order['Status']); ?>"
             onclick="handleOrderRowClick(event, <?php echo $order['Sale_ID']; ?>, '<?php echo $order['Status']; ?>')">
             <td>
                 <div style="font-weight: 700; color: <?php echo $c_text; ?> !important; margin-bottom: 4px; font-size: 14px;">
@@ -113,11 +127,13 @@ if (empty($online_orders_active)): ?>
                 if ($has_proof && stripos($ref, 'http') !== 0) {
                     $proto = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
                     $host = $_SERVER['HTTP_HOST'];
-                    $appBase = "/INVENTORY_SYSTEM/";
+                    $docRoot = rtrim(str_replace("\\", "/", $_SERVER["DOCUMENT_ROOT"] ?? ''), "/");
+                    $scriptDir = rtrim(str_replace("\\", "/", __DIR__), "/");
+                    $appRelPath = trim(str_replace($docRoot, "", $scriptDir), "/");
+                    $appBase = $appRelPath ? "/" . $appRelPath . "/" : "/";
                     $cleanRef = ltrim(str_replace('\\', '/', $ref), '/');
-                    if (stripos($cleanRef, 'INVENTORY_SYSTEM') === 0) {
-                        $cleanRef = substr($cleanRef, strlen('INVENTORY_SYSTEM'));
-                        $cleanRef = ltrim($cleanRef, '/');
+                    if (stripos($cleanRef, 'INVENTORY_SYSTEM/') === 0) {
+                        $cleanRef = substr($cleanRef, strlen('INVENTORY_SYSTEM/'));
                     }
                     $fullProofUrl = $proto . '://' . $host . $appBase . $cleanRef;
                 } else {
@@ -125,11 +141,11 @@ if (empty($online_orders_active)): ?>
                 }
                 ?>
                 <?php if ($has_proof): ?>
-                    <button class="action-btn primary"
+                    <button class="action-btn btn-view-proof"
                         onclick="viewProofOfPayment('<?php echo htmlspecialchars($fullProofUrl, ENT_QUOTES); ?>', '<?php echo htmlspecialchars($order['Transaction_Number']); ?>')"
-                        title="View Proof of Payment"
-                        style="width: auto; padding: 0 12px; gap: 6px; font-size: 12px; font-weight: 600;">
-                        <i class="fas fa-receipt"></i> View
+                        title="View Proof of Payment">
+                        <svg xmlns="http://www.w3.org/2000/svg" height="15px" viewBox="0 -960 960 960" width="15px" fill="currentColor" style="display:inline-block; vertical-align:middle;"><path d="M240-80q-33 0-56.5-23.5T160-160v-640q0-33 23.5-56.5T240-880h480q33 0 56.5 23.5T800-800v640q0 33-23.5 56.5T720-80H240Zm0-80h480v-640H240v640Zm80-120h320v-80H320v80Zm0-160h320v-80H320v80Zm0-160h320v-80H320v80ZM240-160v-640 640Z"/></svg>
+                        <span>View</span>
                     </button>
                 <?php else: ?>
                     <span style="font-size: 12px; color: <?php echo $c_muted; ?>;">—</span>
@@ -137,9 +153,16 @@ if (empty($online_orders_active)): ?>
             </td>
             <td style="text-align: right;">
                 <div style="display: flex; gap: 8px; justify-content: flex-end;" onclick="event.stopPropagation()">
-                    <button class="action-btn primary"
+                    <button class="action-btn btn-action-chat"
+                        onclick="_openCashierChatFromOrder(<?php echo $order['Customer_ID'] ?? 0; ?>, <?php echo $order['Sale_ID']; ?>)"
+                        title="Chat with Customer">
+                        <svg xmlns="http://www.w3.org/2000/svg" height="16px" viewBox="0 -960 960 960" width="16px" fill="#2563eb"><path d="M240-400h480v-80H240v80Zm0-120h480v-80H240v80Zm0-120h480v-80H240v80ZM80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z"/></svg>
+                    </button>
+                    <button class="action-btn btn-action-status"
                         onclick="openOrderDetailsWithStatusSelector(<?php echo $order['Sale_ID']; ?>, '<?php echo $order['Status']; ?>')"
-                        title="Update Order Status"><i class="fas fa-pen"></i></button>
+                        title="Update Order Status">
+                        <svg xmlns="http://www.w3.org/2000/svg" height="16px" viewBox="0 -960 960 960" width="16px" fill="#2563eb"><path d="M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z"/></svg>
+                    </button>
                 </div>
             </td>
         </tr>

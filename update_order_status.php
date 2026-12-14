@@ -1,6 +1,9 @@
 <?php
 session_start();
+ignore_user_abort(true);
+set_time_limit(60);
 require_once 'config.php';
+require_once 'includes/mailer_config.php';
 
 header('Content-Type: application/json');
 
@@ -20,14 +23,15 @@ $rider_name = trim($_POST['rider_name'] ?? '');
 $rider_contact = trim($_POST['rider_contact'] ?? '');
 $rider_vehicle = trim($_POST['rider_vehicle'] ?? '');
 $is_delivery_retry = ($_POST['delivery_retry'] ?? '') === '1';
+$cancel_reason = trim($_POST['cancel_reason'] ?? '');
 
 $allowed = [
     'Payment Verification',
     'Payment Verified',
     'Re-upload Proof of Payment',
+    'Preparing Order',
     'Cancelled',
     'CANCELLED',
-    'Preparing Order',
     'Preparing to Ship',
     'Rider Assigned',
     'Shipped',
@@ -59,6 +63,9 @@ try {
     $conn->exec("ALTER TABLE customer_orders ADD COLUMN IF NOT EXISTS Handled_By INT NULL DEFAULT NULL");
     $conn->exec("ALTER TABLE sales ADD COLUMN IF NOT EXISTS Handled_Date TIMESTAMP NULL DEFAULT NULL AFTER Handled_By");
     $conn->exec("ALTER TABLE customer_orders ADD COLUMN IF NOT EXISTS Handled_Date TIMESTAMP NULL DEFAULT NULL AFTER Handled_By");
+    // Revenue recognition: set once when payment is confirmed, never changed afterwards.
+    $conn->exec("ALTER TABLE sales ADD COLUMN IF NOT EXISTS Payment_Verified_At TIMESTAMP NULL DEFAULT NULL");
+    $conn->exec("ALTER TABLE sales ADD COLUMN IF NOT EXISTS Revenue_Date TIMESTAMP GENERATED ALWAYS AS (COALESCE(Payment_Verified_At, Sale_Date)) VIRTUAL");
 
     $handledBy = (int) $_SESSION['User_id'];
     $conn->beginTransaction();
@@ -67,10 +74,21 @@ try {
     if ($new_status === 'CANCELLED' || $new_status === 'Cancelled') {
         // Get all items for this sale
         $itemsStmt = $conn->prepare("
-            SELECT Variant_ID, Quantity FROM sales_item WHERE Sale_ID = ?
+            SELECT Variant_ID, Quantity, Price, Supplier_ID FROM sales_item WHERE Sale_ID = ?
         ");
         $itemsStmt->execute([$sale_id]);
         $items = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        // Log the restore as stock movement rows so Inventory Movement stays
+        // in tally. Previously the restore wrote no activity_details, leaving
+        // phantom stock against the movement ledger.
+        $restoreActId = null;
+        $restoreActStmt = $conn->prepare("INSERT INTO activity (Activity_Type, Activity_Number, Processed_By, Reference_ID, Status, Notes) VALUES ('ADJUSTMENT', ?, ?, ?, 'COMPLETED', ?)");
+        $restoreDetStmt = $conn->prepare("INSERT INTO activity_details (Activity_ID, Variant_ID, Quantity, Previous_Stock, New_Stock, Unit_Price) VALUES (?, ?, ?, ?, ?, ?)");
+        $restorePrevStmt = $conn->prepare("SELECT Quantity_In_Stock FROM inventory WHERE Variant_ID = ?");
+        $restoreTransNum = $conn->prepare("SELECT Transaction_Number FROM sales WHERE Sale_ID = ? LIMIT 1");
+        $restoreTransNum->execute([$sale_id]);
+        $restoreTransLabel = '#' . ($restoreTransNum->fetchColumn() ?: $sale_id);
 
         // Restore stock for each item
         $restoreStmt = $conn->prepare("
@@ -79,7 +97,40 @@ try {
             WHERE Variant_ID = ?
         ");
         foreach ($items as $item) {
+            $oQty = (int) $item['Quantity'];
+            $oVarId = (int) $item['Variant_ID'];
+            $restorePrevStmt->execute([$oVarId]);
+            $prevStock = $restorePrevStmt->fetchColumn();
+            $prevStock = ($prevStock === false) ? 0 : (int) $prevStock;
+
             $restoreStmt->execute([$item['Quantity'], $item['Variant_ID']]);
+
+            if ($restoreActId === null) {
+                $restoreActStmt->execute([
+                    generateActivityNumber($conn),
+                    $handledBy,
+                    $sale_id,
+                    '[CANCELLED ORDER RESTORE] Stock returned for cancelled order ' . $restoreTransLabel . ' (' . count($items) . ' item(s)).'
+                ]);
+                $restoreActId = (int) $conn->lastInsertId();
+            }
+            $restoreDetStmt->execute([$restoreActId, $oVarId, $oQty, $prevStock, $prevStock + $oQty, (float) ($item['Price'] ?? 0)]);
+
+            // ── Also restore to supplier_inventory ──
+            $supId = !empty($item['Supplier_ID']) ? (int) $item['Supplier_ID'] : 0;
+            if ($supId <= 0) {
+                $resolved = resolve_variant_supplier($conn, $oVarId);
+                if ($resolved !== null) {
+                    $supId = (int) $resolved;
+                }
+            }
+            if ($supId > 0 && $oQty > 0) {
+                $conn->prepare("
+                    INSERT INTO supplier_inventory (Variant_ID, Supplier_ID, Quantity)
+                    VALUES (?, ?, ?)
+                    ON DUPLICATE KEY UPDATE Quantity = Quantity + VALUES(Quantity), Last_Updated = CURRENT_TIMESTAMP
+                ")->execute([$oVarId, $supId, $oQty]);
+            }
         }
 
         // Also update sales_item status
@@ -92,6 +143,30 @@ try {
     if ($is_delivery_retry && ($new_status !== 'Out for Delivery' || $rider_name === '' || $rider_contact === '' || $shipping_fee === null || $shipping_fee < 0)) {
         throw new Exception('Rider name, contact, and shipping fee are required for delivery retry.');
     }
+
+    // ── Is this actually a status change? ────────────────────────────────────
+    // Everything below (sales/customer_orders/activity updates, the audit row)
+    // is driven by the requested transition, not by whether one occurred. A
+    // client that re-sends the status an order already holds would therefore
+    // append a duplicate audit row and re-stamp activity.Transaction_Date to
+    // NOW(), which both invents a new event and rewrites the timestamp of the
+    // real one. Read the current status first and only treat this as a change
+    // when it genuinely differs.
+    //
+    // Comparison is case/whitespace-insensitive because the status vocabulary
+    // is a varchar written from many places ('COMPLETED', 'Completed'), while
+    // the caller has already been through the same normalisation at the
+    // whitelist check above.
+    $currentStatusStmt = $conn->prepare("SELECT Transaction_Number, is_Online, Status FROM sales WHERE Sale_ID = ?");
+    $currentStatusStmt->execute([$sale_id]);
+    $currentSale = $currentStatusStmt->fetch(PDO::FETCH_ASSOC);
+
+    if ($currentSale === false) {
+        throw new Exception('Order not found.');
+    }
+
+    $currentStatus = trim((string) ($currentSale['Status'] ?? ''));
+    $isStatusChange = (strcasecmp($currentStatus, trim($new_status)) !== 0);
 
     // Update sale status (and shipping fee if provided)
     if ($shipping_fee !== null && $shipping_fee >= 0) {
@@ -117,6 +192,40 @@ try {
         ")->execute([$new_status, $handledBy, $sale_id]);
     }
 
+    // ── Save the cashier's cancellation reason (shown to the customer) ──────
+    // Written only when the status is actually being set to Cancelled, and
+    // only when a reason was chosen in the POS cancel modal. Guarded by an
+    // information_schema check (prepared statement) so a missing column can
+    // never break the cancellation itself.
+    if (($new_status === 'CANCELLED' || $new_status === 'Cancelled') && $cancel_reason !== '') {
+        $reasonColStmt = $conn->prepare("
+            SELECT COUNT(*) FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'customer_orders' AND COLUMN_NAME = 'cancel_reason'
+        ");
+        $reasonColStmt->execute();
+        if ((int) $reasonColStmt->fetchColumn() > 0) {
+            $conn->prepare("
+                UPDATE customer_orders SET cancel_reason = ?
+                WHERE Transaction_Number = (SELECT Transaction_Number FROM sales WHERE Sale_ID = ?)
+            ")->execute([mb_substr($cancel_reason, 0, 255), $sale_id]);
+        }
+    }
+
+    // ── Revenue recognition timestamp ──────────────────────────────────────
+    // Records the exact moment payment is confirmed, and ONLY that moment.
+    // COALESCE guarantees it is written once: later status changes
+    // (Preparing to Ship, Shipped, Delivered, Completed)
+    // can never overwrite or re-trigger it, so revenue is never double counted.
+    // Deliberately NOT derived from Handled_Date, which changes on every transition.
+    $paymentConfirmedStatuses = ['payment verified'];
+    if (in_array(strtolower($new_status), $paymentConfirmedStatuses, true)) {
+        $conn->prepare("
+            UPDATE sales
+            SET Payment_Verified_At = COALESCE(Payment_Verified_At, NOW())
+            WHERE Sale_ID = ?
+        ")->execute([$sale_id]);
+    }
+
     // Fetch transaction number and online status for logging
     $saleMetaStmt = $conn->prepare("SELECT Transaction_Number, is_Online FROM sales WHERE Sale_ID = ?");
     $saleMetaStmt->execute([$sale_id]);
@@ -124,39 +233,49 @@ try {
     $transNum = $saleMeta['Transaction_Number'] ?? ('#' . $sale_id);
     $isOnline = ($saleMeta['is_Online'] ?? '') === 'Yes';
 
-    // UPDATE activity status, Processed_By, and timestamp
-    $conn->prepare("
-        UPDATE activity SET Status = ?, Processed_By = ?, Transaction_Date = NOW()
-        WHERE Activity_Number = ?
-    ")->execute([$new_status, $handledBy, $transNum]);
-
-    // Log action to system_audit_logs for Recent Activity feed
-    $auditAction = $isOnline ? 'ONLINE_ORDER_UPDATE' : 'ORDER_STATUS_UPDATE';
-    $auditDesc = "Updated order #{$transNum} status to '{$new_status}'";
-
-    if (strtolower($new_status) === 'payment verified') {
-        $auditAction = 'PAYMENT_VERIFIED';
-        $auditDesc = "Approved payment verification for online order #{$transNum}";
-    } elseif (strtolower($new_status) === 're-upload proof of payment') {
-        $auditAction = 'PAYMENT_REJECTED';
-        $auditDesc = "Requested payment proof re-upload for online order #{$transNum}";
-    } elseif ($is_delivery_retry) {
-        $auditAction = 'DELIVERY_RETRY';
-        $auditDesc = "Re-attempted delivery for online order #{$transNum} (Rider: {$rider_name})";
-    } elseif (in_array(strtolower($new_status), ['cancelled', 'voided'])) {
-        $auditAction = 'ORDER_CANCELLED';
-        $auditDesc = "Cancelled order #{$transNum}";
+    // UPDATE activity status, Processed_By, and timestamp.
+    // Transaction_Date is the moment the order actually reached this status, so
+    // it is only moved on a real transition. Re-sending the same status must
+    // leave the original timestamp alone, otherwise the event that really
+    // happened is re-dated to whenever the duplicate request arrived.
+    if ($isStatusChange) {
+        $conn->prepare("
+            UPDATE activity SET Status = ?, Processed_By = ?, Transaction_Date = NOW()
+            WHERE Activity_Number = ?
+        ")->execute([$new_status, $handledBy, $transNum]);
     }
 
-    $conn->prepare("
-        INSERT INTO system_audit_logs (User_ID, Action, Entity_ID, Description, Log_Date) 
-        VALUES (?, ?, ?, ?, NOW())
-    ")->execute([$handledBy, $auditAction, $sale_id, $auditDesc]);
+    // Log action to system_audit_logs for Recent Activity feed.
+    // Written only on a real transition, so re-submitting the current status
+    // cannot add a second row for an event that already has one.
+    if ($isStatusChange) {
+        $auditAction = $isOnline ? 'ONLINE_ORDER_UPDATE' : 'ORDER_STATUS_UPDATE';
+        $auditDesc = "Updated order #{$transNum} status to '{$new_status}'";
+
+        if (strtolower($new_status) === 'payment verified') {
+            $auditAction = 'PAYMENT_VERIFIED';
+            $auditDesc = "Approved payment verification for online order #{$transNum}";
+        } elseif (strtolower($new_status) === 're-upload proof of payment') {
+            $auditAction = 'PAYMENT_REJECTED';
+            $auditDesc = "Requested payment proof re-upload for online order #{$transNum}";
+        } elseif ($is_delivery_retry) {
+            $auditAction = 'DELIVERY_RETRY';
+            $auditDesc = "Re-attempted delivery for online order #{$transNum} (Rider: {$rider_name})";
+        } elseif (in_array(strtolower($new_status), ['cancelled', 'voided'])) {
+            $auditAction = 'ORDER_CANCELLED';
+            $auditDesc = "Cancelled order #{$transNum}";
+        }
+
+        $conn->prepare("
+            INSERT INTO system_audit_logs (User_ID, Action, Entity_ID, Description, Log_Date) 
+            VALUES (?, ?, ?, ?, NOW())
+        ")->execute([$handledBy, $auditAction, $sale_id, $auditDesc]);
+    }
 
     // ── Attribution stamps based on status ──────────────────────────────────
 
-    // 1. Payment Verified / Preparing Order / Preparing to Ship → stamp who handled & processed
-    if (in_array(strtolower($new_status), ['payment verified', 'preparing order', 'preparing to ship'])) {
+    // 1. Payment Verified / Preparing to Ship → stamp who handled & processed
+    if (in_array(strtolower($new_status), ['payment verified', 'preparing to ship'])) {
         $conn->prepare("
             UPDATE sales SET User_ID = COALESCE(User_ID, ?), Handled_By = ?
             WHERE Sale_ID = ?
@@ -230,9 +349,9 @@ try {
                 break;
             case 'CANCELLED':
                 $msg = "Unfortunately, your order #$orderNum has been cancelled. Please contact customer support if you believe this was a mistake.";
-                break;
-            case 'PREPARING ORDER':
-                $msg = "Your order #$orderNum is now being prepared.";
+                if ($cancel_reason !== '') {
+                    $msg .= " Reason: " . $cancel_reason;
+                }
                 break;
             case 'PREPARING TO SHIP':
                 $msg = "Your order #$orderNum has been packed and is now preparing for shipment.";
@@ -300,7 +419,27 @@ try {
     }
 
     $conn->commit();
-    echo json_encode(['success' => true]);
+
+    // Fast non-blocking response to browser so UI updates instantly!
+    $resStr = json_encode(['success' => true]);
+    if (ob_get_level() > 0) {
+        ob_end_clean();
+    }
+    header("Content-Type: application/json");
+    header("Content-Length: " . strlen($resStr));
+    header("Connection: close");
+    echo $resStr;
+    flush();
+
+    if (function_exists('fastcgi_finish_request')) {
+        fastcgi_finish_request();
+    }
+
+    // Send email in background after client receives success!
+    if (in_array(strtoupper($new_status), ['OUT FOR DELIVERY', 'OUT_FOR_DELIVERY'])) {
+        sendOutForDeliveryEmail($conn, $sale_id);
+    }
+    exit;
 
 } catch (Exception $e) {
     $conn->rollBack();

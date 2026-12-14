@@ -1,6 +1,7 @@
 <?php
 session_start();
 require_once __DIR__ . '/config.php';
+store_no_cache_headers();
 
 if (!store_is_logged_in()) {
     echo json_encode(['count' => 0, 'notifications' => []]);
@@ -12,23 +13,29 @@ $cust_id = $_SESSION['customer_id'];
 // Only generate the delivery confirmation prompt after 24 hours have passed since the order was DELIVERED
 // and only if the customer has not already responded to that order.
 try {
-    // Ensure Delivered_At column exists (add silently if missing)
+    // Ensure Delivered_At column exists — checked, not blindly run, so the
+    // 5-second header poll does not issue ALTER on every request.
     try {
-        $conn->exec("ALTER TABLE customer_orders ADD COLUMN IF NOT EXISTS Delivered_At DATETIME DEFAULT NULL");
+        $colCheck = $conn->query("SHOW COLUMNS FROM customer_orders LIKE 'Delivered_At'");
+        if (!$colCheck->fetch()) {
+            $conn->exec("ALTER TABLE customer_orders ADD COLUMN Delivered_At DATETIME DEFAULT NULL");
+        }
     } catch (Exception $e) { /* column may already exist */
     }
 
-    // Backfill: if an order is 'Delivered' but Delivered_At is NULL (old orders),
-    // set Delivered_At to 48 hours ago so the 24hr reminder fires immediately.
-    $conn->exec("
+    // Backfill (scoped to this customer only): old 'Delivered' orders get
+    // Delivered_At = 48 hours ago so the 24hr reminder fires immediately.
+    $conn->prepare("
         UPDATE customer_orders
         SET Delivered_At = DATE_SUB(NOW(), INTERVAL 48 HOUR)
         WHERE Status = 'Delivered'
           AND Delivered_At IS NULL
-    ");
+          AND Customer_ID = ?
+    ")->execute([$cust_id]);
 
-    // Cleanup: delete any delivery confirmation notifications for orders that are no longer in "Delivered" status.
-    $conn->exec("
+    // Cleanup (scoped to this customer only): delete stale delivery-confirmation
+    // notifications for orders no longer in "Delivered" status.
+    $conn->prepare("
         DELETE n FROM notifications n
         JOIN customer_orders o ON (
             n.Link LIKE CONCAT('%order_summary.php?id=', o.Order_ID, '%')
@@ -36,8 +43,9 @@ try {
         )
         WHERE n.Type = 'DELIVERY_CONFIRMATION'
           AND n.Target_Role = 'CUSTOMER'
+          AND n.User_ID = ?
           AND o.Status != 'Delivered'
-    ");
+    ")->execute([$cust_id]);
 
     $checkStmt = $conn->prepare("
         SELECT o.Order_ID, o.Transaction_Number
@@ -73,8 +81,8 @@ $stmt = $conn->prepare("SELECT COUNT(*) FROM notifications WHERE (User_ID = ? OR
 $stmt->execute([$cust_id]);
 $count = (int) $stmt->fetchColumn();
 
-// 2. Latest 10 notifications
-$stmt = $conn->prepare("SELECT * FROM notifications WHERE (User_ID = ? OR User_ID IS NULL) AND Target_Role = 'CUSTOMER' ORDER BY Created_At DESC, Notification_ID DESC LIMIT 10");
+// 2. Latest 30 notifications
+$stmt = $conn->prepare("SELECT * FROM notifications WHERE (User_ID = ? OR User_ID IS NULL) AND Target_Role = 'CUSTOMER' ORDER BY Created_At DESC, Notification_ID DESC LIMIT 30");
 $stmt->execute([$cust_id]);
 $notifs = $stmt->fetchAll(PDO::FETCH_ASSOC);
 

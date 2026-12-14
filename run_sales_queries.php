@@ -8,7 +8,7 @@ $dateFrom = '';
 $dateTo = '';
 $statusFilt = 'all';
 
-$where  = [];
+$where = [];
 $params = [];
 
 if ($dateFrom !== '') {
@@ -21,14 +21,14 @@ if ($dateTo !== '') {
 }
 
 if ($statusFilt !== 'all') {
-    $where[]           = "s.Status = :status";
+    $where[] = "s.Status = :status";
     $params[':status'] = $statusFilt;
 } else {
     $where[] = "s.Status IN ('COMPLETED','DELIVERED','REFUNDED','VOIDED','CANCELLED','CONFIRMED','PREPARING','READY_FOR_PICKUP','OUT_FOR_DELIVERY','AWAITING_RIDER')";
 }
 
 if ($search !== '') {
-    $where[]      = "(s.Transaction_Number LIKE :s OR COALESCE(c.FB_Name, CONCAT(c.First_Name,' ',c.Last_Name)) LIKE :s)";
+    $where[] = "(s.Transaction_Number LIKE :s OR COALESCE(c.FB_Name, CONCAT(c.First_Name,' ',c.Last_Name)) LIKE :s)";
     $params[':s'] = "%$search%";
 }
 
@@ -43,7 +43,7 @@ try {
         WHERE $whereSQL
     ");
     $countStmt->execute($params);
-    $totalRecords = (int)$countStmt->fetchColumn();
+    $totalRecords = (int) $countStmt->fetchColumn();
     echo "COUNT SUCCESS: $totalRecords\n\n";
 } catch (Exception $e) {
     echo "COUNT FAILED: " . $e->getMessage() . "\n\n";
@@ -64,8 +64,8 @@ try {
             s.Discount_Amount,
             s.Amount_Paid,
             s.Change_Amount,
-            CONCAT(u.First_Name, ' ', u.Last_Name) AS Cashier,
-            COALESCE(c.FB_Name, CONCAT(c.First_Name, ' ', c.Last_Name), 'Walk-in') AS Customer_Name,
+            CONCAT(MAX(u.First_Name), ' ', MAX(u.Last_Name)) AS Cashier,
+            COALESCE(MAX(c.FB_Name), MAX(CONCAT(c.First_Name, ' ', c.Last_Name)), 'Walk-in') AS Customer_Name,
             COUNT(si.Item_ID)            AS Item_Count,
             SUM(si.Quantity)             AS Total_Qty,
             SUM((si.Price - p.Cost_Price) * si.Quantity) AS Profit,
@@ -77,11 +77,12 @@ try {
         LEFT JOIN product_variants pv ON si.Variant_ID = pv.Variant_ID
         LEFT JOIN products p   ON pv.Product_ID   = p.Product_ID
         WHERE $whereSQL
-        GROUP BY s.Sale_ID
+        GROUP BY s.Sale_ID, u.User_ID, c.Customer_ID
         ORDER BY s.Sale_Date DESC
         LIMIT 20 OFFSET 0
     ");
-    foreach ($params as $k => $v) $stmt->bindValue($k, $v);
+    foreach ($params as $k => $v)
+        $stmt->bindValue($k, $v);
     $stmt->execute();
     $sales = $stmt->fetchAll(PDO::FETCH_ASSOC);
     echo "MAIN QUERY SUCCESS: " . count($sales) . " rows.\n\n";

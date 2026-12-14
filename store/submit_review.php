@@ -1,6 +1,7 @@
 <?php
 session_start();
 require_once __DIR__ . '/config.php';
+store_no_cache_headers();
 
 header('Content-Type: application/json');
 
@@ -13,6 +14,8 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     echo json_encode(['success' => false, 'error' => 'Invalid request method.']);
     exit;
 }
+
+store_require_csrf_json();
 
 $itemId = (int) ($_POST['item_id'] ?? 0);
 $rating = (int) ($_POST['rating'] ?? 0);
@@ -91,19 +94,32 @@ try {
 
         $targetDir = __DIR__ . '/../uploads/reviews/';
         if (!file_exists($targetDir)) {
-            mkdir($targetDir, 0777, true);
+            mkdir($targetDir, 0755, true);
         }
 
-        $allowedTypes = ['jpg', 'png', 'jpeg'];
+        $allowedExts = ['jpg', 'png', 'jpeg', 'webp'];
+        $extMap = [
+            'image/jpeg' => 'jpg',
+            'image/jpg'  => 'jpg',
+            'image/png'  => 'png',
+            'image/webp' => 'webp'
+        ];
         for ($i = 0; $i < $numOfFiles; $i++) {
             if ($files['error'][$i] !== UPLOAD_ERR_OK) {
                 continue;
             }
 
-            $fileName = basename($files['name'][$i]);
-            $fileType = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
+            $tmpFile = $files['tmp_name'][$i];
 
-            if (!in_array($fileType, $allowedTypes)) {
+            // Validate actual content, never the client-sent filename/MIME type.
+            if (!is_file($tmpFile) || !@getimagesize($tmpFile)) {
+                echo json_encode(['success' => false, 'error' => 'One of the uploaded files is not a valid image.']);
+                exit;
+            }
+
+            $finfo = new finfo(FILEINFO_MIME_TYPE);
+            $mimeType = $finfo->file($tmpFile);
+            if (!isset($extMap[$mimeType])) {
                 echo json_encode(['success' => false, 'error' => 'Sorry, only JPG, JPEG, and PNG files are allowed.']);
                 exit;
             }
@@ -114,10 +130,10 @@ try {
                 exit;
             }
 
-            $newFileName = uniqid() . '_' . preg_replace("/[^a-zA-Z0-9.]/", "", $fileName);
+            $newFileName = bin2hex(random_bytes(16)) . '.' . $extMap[$mimeType];
             $targetFilePath = $targetDir . $newFileName;
 
-            if (move_uploaded_file($files['tmp_name'][$i], $targetFilePath)) {
+            if (move_uploaded_file($tmpFile, $targetFilePath)) {
                 $uploadedPaths[] = 'uploads/reviews/' . $newFileName;
             } else {
                 echo json_encode(['success' => false, 'error' => 'Failed to upload review image(s).']);
@@ -161,5 +177,5 @@ try {
     if ($conn->inTransaction()) {
         $conn->rollBack();
     }
-    echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+    echo json_encode(['success' => false, 'error' => 'Your review could not be saved. Please try again.']);
 }

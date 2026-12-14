@@ -9,18 +9,15 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     exit;
 }
 
-// if (!store_is_logged_in()) {
-//     http_response_code(401);
-//     echo json_encode(['success' => false, 'error' => 'Please log in to continue.']);
-//     exit;
-// }
-
 $productId = intval($_POST['product_id'] ?? 0);
 $variantId = !empty($_POST['variant_id']) ? intval($_POST['variant_id']) : null;
 $qty = max(1, intval($_POST['qty'] ?? 1));
 
-$validation = store_validate_product_stock_request($conn, $productId, $variantId, $qty);
+if (!empty($_SESSION['customer_id'])) {
+    store_sync_customer_cart($conn, (int) $_SESSION['customer_id']);
+}
 
+$validation = store_validate_product_stock_request($conn, $productId, $variantId, $qty);
 if (!$validation['valid']) {
     http_response_code(422);
     echo json_encode([

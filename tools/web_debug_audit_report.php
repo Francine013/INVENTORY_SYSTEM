@@ -1,8 +1,10 @@
 <?php
 require_once __DIR__ . '/../config.php';
+no_cache_json_headers();
 header('Content-Type: application/json');
-$db = new Database();
-$conn = $db->getConnection();
+
+$conn = require_json_auth(['ADMIN', 'INVENTORY_STAFF']);
+
 $date_from = $_GET['date_from'] ?? date('Y-m-01');
 $date_to = $_GET['date_to'] ?? date('Y-m-d');
 try {
@@ -38,5 +40,6 @@ try {
     echo json_encode($reportData, JSON_PRETTY_PRINT);
 } catch (PDOException $e) {
     http_response_code(500);
-    echo json_encode(['error' => $e->getMessage()]);
+    error_log('web_debug_audit_report error: ' . $e->getMessage());
+    echo json_encode(['error' => 'Could not load the audit report.']);
 }

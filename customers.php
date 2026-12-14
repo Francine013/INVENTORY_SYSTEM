@@ -242,46 +242,59 @@ $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);
         }
 
         .modal-content {
-            background: #111111 !important;
-            color: #ffffff !important;
-            border: 1px solid #333333 !important;
-            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.8) !important;
+            background: #EEEEEE !important;
+            color: #111827 !important;
+            border: 1px solid #d1d5db !important;
+            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.35) !important;
             width: 600px;
             max-width: 90%;
             margin: 3% auto !important;
-            border-radius: 12px !important;
+            border-radius: 14px !important;
         }
 
         .modal-header {
-            border-bottom: 1px solid #333333 !important;
+            background: #EEEEEE !important;
+            border-bottom: 1px solid #d1d5db !important;
             padding: 20px !important;
         }
 
         .modal-header h2 {
-            color: #ffffff !important;
+            color: #111827 !important;
             margin: 0;
         }
 
         .modal-body,
         .modal-content form {
+            background: #EEEEEE !important;
             padding: 20px !important;
         }
 
         .modal-body label,
         .form-group label {
-            color: #eeeeee !important;
+            color: #1f2937 !important;
+            font-weight: 600 !important;
             margin-bottom: 8px;
             display: block;
         }
 
         .modal-content input,
-        .modal-content select,
+        .modal-content select {
+            background: #ffffff !important;
+            border: 1px solid #cccccc !important;
+            color: #111827 !important;
+            padding: 8px 14px;
+            border-radius: 20px !important;
+            width: 100%;
+            box-sizing: border-box;
+            height: 38px;
+        }
+
         .modal-content textarea {
-            background: #1a1a1a !important;
-            border: 1px solid #444444 !important;
-            color: #ffffff !important;
-            padding: 12px;
-            border-radius: 8px;
+            background: #ffffff !important;
+            border: 1px solid #cccccc !important;
+            color: #111827 !important;
+            padding: 10px 14px;
+            border-radius: 14px !important;
             width: 100%;
             box-sizing: border-box;
         }
@@ -289,33 +302,34 @@ $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);
         .modal-content input:focus,
         .modal-content select:focus,
         .modal-content textarea:focus {
-            border-color: #3498db !important;
+            border-color: #3b82f6 !important;
             outline: none;
         }
 
         #addModal .close,
         #editModal .close {
-            color: #ffffff !important;
-            font-size: 28px;
+            color: #4b5563 !important;
+            font-size: 24px;
             cursor: pointer;
             float: right;
         }
 
         .modal-content .btn-primary {
-            background: #ffffff !important;
-            color: #000000 !important;
+            background: var(--accent-primary) !important;
+            color: #ffffff !important;
             font-weight: 700 !important;
             border: none !important;
-            padding: 14px !important;
-            border-radius: 8px !important;
+            padding: 8px 20px !important;
+            height: 38px !important;
+            border-radius: 24px !important;
             transition: all 0.3s ease;
             width: 100%;
             cursor: pointer;
         }
 
         .modal-content .btn-primary:hover {
-            background: #dddddd !important;
-            transform: translateY(-2px);
+            background: var(--accent-hover) !important;
+            transform: translateY(-1px);
         }
 
         .modal-error,
@@ -411,13 +425,9 @@ $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);
             border-bottom: 1px solid #222;
         }
 
-        .order-history-table tr:hover {
-            background: #161616;
-        }
-
         .status-pill {
-            padding: 4px 10px;
-            border-radius: 4px;
+            padding: 3px 10px;
+            border-radius: 20px;
             font-size: 0.7rem;
             font-weight: 700;
             text-transform: uppercase;
@@ -488,13 +498,22 @@ $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
     <div class="main-content">
         <div class="page-header">
-            <p class="date"><?php echo date('l, F j, Y'); ?></p>
+            <div class="header-left">
+                <p class="date"><?php echo date('l, F j, Y'); ?></p>
+            </div>
             <h1 class="page-title">Customer Management</h1>
-            <div class="user-header-info">
+            <div class="header-right">
                 <?php include 'includes/notif_bell.php'; ?>
-                <span
-                    class="user-name"><?php echo htmlspecialchars($_SESSION['First_Name'] . ' ' . ($_SESSION['Last_Name'] ?? '')); ?></span>
-                <span class="role-badge <?php echo strtolower($Role); ?>"><?php echo $Role; ?></span>
+                <div class="user-profile-section user-header-info">
+                    <?php include 'includes/theme_toggle.php'; ?>
+                    <div class="user-profile-details">
+                        <span class="user-role <?php echo strtolower(str_replace(' ', '_', $Role)); ?>"><?php echo htmlspecialchars(str_replace('_', ' ', $Role)); ?></span>
+                        <span class="user-name"><?php echo htmlspecialchars($_SESSION['First_Name'] . ' ' . ($_SESSION['Last_Name'] ?? '')); ?></span>
+                    </div>
+                    <div class="user-avatar-circle <?php echo strtolower(str_replace(' ', '_', $Role)); ?>">
+                        <i class="fas fa-user"></i>
+                    </div>
+                </div>
             </div>
         </div>
 
@@ -523,10 +542,10 @@ $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);
                         value="<?php echo htmlspecialchars($search); ?>">
                 </div>
                 <div class="filter-group" style="display: flex; align-items: flex-end; gap: 10px;">
-                    <button type="submit" class="btn btn-secondary" style="height: 42px;"><i class="fas fa-search"></i>
+                    <button type="submit" class="btn btn-secondary" style="height: 38px; border-radius: 24px; padding: 0 18px;"><i class="fas fa-search"></i>
                         Search</button>
-                    <button type="button" onclick="openAddModal()" class="btn btn-primary" style="height: 42px;">
-                        <i class="fas fa-plus-circle"></i> Add Customer
+                    <button type="button" onclick="openAddModal()" class="btn btn-primary" style="height: 38px; border-radius: 24px; padding: 0 20px;">
+                        <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z"/></svg> Add Customer
                     </button>
                 </div>
             </div>
@@ -600,16 +619,16 @@ $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);
                                     <div class="action-btns">
                                         <button class="btn btn-sm btn-info" title="Edit Customer"
                                             onclick='openEditModal(<?php echo json_encode($c); ?>)'>
-                                            <i class="fas fa-edit"></i>
+                                            <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z"/></svg>
                                         </button>
                                         <button class="btn btn-sm btn-secondary" title="View Order History"
                                             onclick="viewOrderHistory(<?php echo $c['Customer_ID']; ?>, '<?php echo addslashes($c['First_Name'] . ' ' . $c['Last_Name']); ?>')">
-                                            <i class="fas fa-eye"></i>
+                                            <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M607.5-372.5Q660-425 660-500t-52.5-127.5Q555-680 480-680t-127.5 52.5Q300-575 300-500t52.5 127.5Q405-320 480-320t127.5-52.5Zm-204-51Q372-455 372-500t31.5-76.5Q435-608 480-608t76.5 31.5Q588-545 588-500t-31.5 76.5Q525-392 480-392t-76.5-31.5ZM214-281.5Q94-363 40-500q54-137 174-218.5T480-800q146 0 266 81.5T920-500q-54 137-174 218.5T480-200q-146 0-266-81.5ZM480-500Zm207.5 160.5Q782-399 832-500q-50-101-144.5-160.5T480-720q-113 0-207.5 59.5T128-500q50 101 144.5 160.5T480-280q113 0 207.5-59.5Z"/></svg>
                                         </button>
                                         <?php if ($c['Total_Orders'] == 0): ?>
                                             <button class="btn btn-sm btn-danger" title="Delete Customer"
                                                 onclick="confirmDelete(<?php echo $c['Customer_ID']; ?>)">
-                                                <i class="fas fa-trash"></i>
+                                                <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M600-240v-80h160v80H600Zm0-320v-80h280v80H600Zm0 160v-80h240v80H600ZM120-640H80v-80h160v-60h160v60h160v80h-40v360q0 33-23.5 56.5T440-200H200q-33 0-56.5-23.5T120-280v-360Zm80 0v360h240v-360H200Zm0 0v360-360Z"/></svg>
                                             </button>
                                         <?php endif; ?>
                                     </div>
@@ -857,7 +876,7 @@ $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);
             }
         }
         window.onclick = function (event) {
-            if (event.target.className === 'modal') event.target.style.display = "none";
+            // Intentionally no-op: outside clicks do not close modals
         }
 
         // AJAX Handling

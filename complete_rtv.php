@@ -60,6 +60,9 @@ if (!$rtv_id || !$token) {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title><?php echo $success ? 'RTV Received' : 'RTV Error'; ?> - Kicks on the South</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="jakarta-sans.css">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <style>
         * {
@@ -68,8 +71,11 @@ if (!$rtv_id || !$token) {
             box-sizing: border-box;
         }
         
+        body, button, input, select, textarea {
+            font-family: 'Jakarta Sans', sans-serif;
+        }
+        
         body {
-            font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
             background: linear-gradient(135deg, #111 0%, #1a1a1a 100%);
             min-height: 100vh;
             display: flex;

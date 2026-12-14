@@ -1,6 +1,9 @@
 <?php
 require_once "config.php";
+no_cache_json_headers();
 header('Content-Type: application/json');
+
+$conn = require_json_auth(['ADMIN', 'CASHIER', 'INVENTORY_STAFF']);
 
 if (!isset($_GET['barcode'])) {
     echo json_encode(['success' => false, 'error' => 'No barcode provided']);
@@ -8,8 +11,6 @@ if (!isset($_GET['barcode'])) {
 }
 
 $barcode = trim($_GET['barcode']);
-$db = new Database();
-$conn = $db->getConnection();
 
 try {
     if (isset($_GET['check_variant'])) {
@@ -74,6 +75,8 @@ try {
         echo json_encode(['success' => false, 'error' => 'Barcode not found.']);
     }
 } catch (PDOException $e) {
-    echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+    http_response_code(500);
+    error_log('fetch_product_by_barcode error: ' . $e->getMessage());
+    echo json_encode(['success' => false, 'error' => 'Could not look up the product.']);
 }
 ?>

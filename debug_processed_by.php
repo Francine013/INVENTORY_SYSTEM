@@ -1,7 +1,9 @@
 <?php
 require_once 'config.php';
-$db = new Database();
-$conn = $db->getConnection();
+no_cache_json_headers();
+
+$conn = require_json_auth(['ADMIN']);
+
 try {
     $sql = "SELECT t.Activity_ID, t.Activity_Type, t.Reference_ID, t.Processed_By AS raw_processed_by,
         COALESCE(CONCAT(u.First_Name, ' ', u.Last_Name), CONCAT(su.First_Name, ' ', su.Last_Name), CONCAT(pu.First_Name, ' ', pu.Last_Name), t.Processed_By, 'Unknown') AS Processed_By
@@ -19,5 +21,7 @@ try {
     header('Content-Type: application/json');
     echo json_encode($rows, JSON_PRETTY_PRINT);
 } catch (PDOException $e) {
-    echo json_encode(['error' => $e->getMessage()]);
+    http_response_code(500);
+    error_log('debug_processed_by error: ' . $e->getMessage());
+    echo json_encode(['error' => 'Query failed.']);
 }

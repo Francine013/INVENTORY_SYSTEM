@@ -33,8 +33,31 @@ function ensureSupplierIsActiveColumn(PDO $conn): void
 }
 
 ensureSupplierIsActiveColumn($conn);
+ensureSupplierInventoryTable($conn);
 
 checkAccess(['ADMIN', 'INVENTORY_STAFF']);
+
+if (($_GET['ajax'] ?? '') === 'check_supplier_field') {
+    header('Content-Type: application/json');
+    $field = $_GET['field'] ?? '';
+    $value = trim($_GET['value'] ?? '');
+    if (!in_array($field, ['name', 'email'], true) || $value === '') {
+        echo json_encode(['available' => false, 'message' => 'Enter a value to check.']);
+        exit;
+    }
+
+    try {
+        $column = $field === 'name' ? 'Supplier_Name' : 'Email';
+        $stmt = $conn->prepare("SELECT 1 FROM supplier WHERE LOWER(TRIM($column)) = LOWER(TRIM(?)) LIMIT 1");
+        $stmt->execute([$value]);
+        echo json_encode(['available' => !$stmt->fetchColumn()]);
+    } catch (PDOException $e) {
+        error_log('Supplier uniqueness validation failed: ' . $e->getMessage());
+        http_response_code(500);
+        echo json_encode(['available' => false, 'message' => 'Unable to validate this value right now.']);
+    }
+    exit;
+}
 
 // Handle success/error messages
 $successMsg = $_GET['successMsg'] ?? $_SESSION['successMsg'] ?? '';
@@ -73,7 +96,7 @@ function verifyUserPassword($conn, $user_id, $password)
     }
 }
 
-function generatePurchaseOrderArtifacts(PDO $conn, $po_number): void
+function generatePurchaseOrderArtifacts(PDO $conn, $po_number): bool
 {
     $stmt = $conn->prepare("
         SELECT 
@@ -156,17 +179,17 @@ function generatePurchaseOrderArtifacts(PDO $conn, $po_number): void
     $png_path = $uploads_dir . '/' . $po_number . '.png';
 
     $supplier_info = [
-        'name'    => $first_row['Supplier_Name'] ?? 'Supplier',
+        'name' => $first_row['Supplier_Name'] ?? 'Supplier',
         'contact' => $first_row['Supplier_Contact'] ?? '',
-        'email'   => $first_row['Supplier_Email'] ?? '',
+        'email' => $first_row['Supplier_Email'] ?? '',
         'address' => $first_row['Supplier_Address'] ?? '',
     ];
 
     $order_info = [
-        'po_number'     => $po_number,
-        'order_date'    => !empty($first_row['Order_Date']) ? date('F j, Y, g:i a', strtotime($first_row['Order_Date'])) : date('F j, Y, g:i a'),
+        'po_number' => $po_number,
+        'order_date' => !empty($first_row['Order_Date']) ? date('F j, Y, g:i a', strtotime($first_row['Order_Date'])) : date('F j, Y, g:i a'),
         'expected_date' => (!empty($first_row['Expected_Date']) && $first_row['Expected_Date'] !== '0000-00-00') ? date('F j, Y', strtotime($first_row['Expected_Date'])) : 'N/A',
-        'requested_by'  => trim(($first_row['First_Name'] ?? '') . ' ' . ($first_row['Last_Name'] ?? '')) ?: 'N/A',
+        'requested_by' => trim(($first_row['First_Name'] ?? '') . ' ' . ($first_row['Last_Name'] ?? '')) ?: 'N/A',
     ];
 
     generatePOImage($po_number, $supplier_info['name'], $po_items, $grand_total, $png_path);
@@ -182,8 +205,48 @@ function generatePurchaseOrderArtifacts(PDO $conn, $po_number): void
         $order_info
     );
 
-    if (!empty($first_row['Supplier_Email'])) {
-        sendPOEmail($po_number, $first_row['Supplier_Email'], $supplier_info['name'], $po_items, $grand_total, $pdf_path, $png_path);
+    // Email notification to the supplier is sent only after the purchase
+    // has been approved. Artifacts (PDF/PNG) are always generated, but the
+    // email is skipped while the PO is still PENDING. This also covers the
+    // rider-assigned auto-approved case: the email is sent only once the
+    // approval is completed (ADMIN-created orders are already APPROVED at
+    // generation time, so they send immediately; staff PENDING orders send
+    // later from the approve_po handler).
+    $statuses = array_unique(array_map('strtoupper', array_column($po_rows, 'Status')));
+    $has_pending = in_array('PENDING', $statuses, true);
+    $has_approved = in_array('APPROVED', $statuses, true) || in_array('RECEIVED', $statuses, true);
+    $is_approved = (!$has_pending && $has_approved);
+    if (!$is_approved) {
+        return false;
+    }
+
+    // Always use the supplier's registered email address from the supplier table.
+    $registered_email = trim((string) ($first_row['Supplier_Email'] ?? ''));
+    $registered_name = $supplier_info['name'];
+    try {
+        $regStmt = $conn->prepare("SELECT Email, Supplier_Name FROM supplier WHERE Supplier_ID = ? LIMIT 1");
+        $regStmt->execute([$first_row['Supplier_ID']]);
+        $regRow = $regStmt->fetch(PDO::FETCH_ASSOC);
+        if ($regRow) {
+            if (trim((string) ($regRow['Email'] ?? '')) !== '') {
+                $registered_email = trim((string) $regRow['Email']);
+            }
+            if (trim((string) ($regRow['Supplier_Name'] ?? '')) !== '') {
+                $registered_name = $regRow['Supplier_Name'];
+            }
+        }
+    } catch (Throwable $ignored) {
+    }
+
+    if ($registered_email === '') {
+        return false;
+    }
+
+    try {
+        return (bool) sendPOEmail($po_number, $registered_email, $registered_name, $po_items, $grand_total, $pdf_path, $png_path);
+    } catch (Throwable $e) {
+        error_log('PO Email Error: ' . $e->getMessage());
+        return false;
     }
 }
 
@@ -376,6 +439,7 @@ if (isset($_POST['request_po']) && ($Role == 'INVENTORY_STAFF' || $Role == 'ADMI
         $new_names = $_POST['new_product_names'] ?? [];
         $new_brands = $_POST['new_product_brands'] ?? [];
         $new_categories = $_POST['new_product_categories'] ?? [];
+        $new_category_names = $_POST['new_product_category_names'] ?? [];
         $new_colors = $_POST['new_product_colors'] ?? [];
         $new_sizes = $_POST['new_product_sizes'] ?? [];
 
@@ -390,6 +454,7 @@ if (isset($_POST['request_po']) && ($Role == 'INVENTORY_STAFF' || $Role == 'ADMI
                 $new_names = [];
                 $new_brands = [];
                 $new_categories = [];
+                $new_category_names = [];
                 $new_colors = [];
                 $new_sizes = [];
 
@@ -403,6 +468,7 @@ if (isset($_POST['request_po']) && ($Role == 'INVENTORY_STAFF' || $Role == 'ADMI
                         $new_names[] = $item['new_details']['name'] ?? '';
                         $new_brands[] = $item['new_details']['brand'] ?? '';
                         $new_categories[] = $item['new_details']['category_id'] ?? '';
+                        $new_category_names[] = $item['new_details']['category_name'] ?? '';
                         $new_colors[] = $item['new_details']['color'] ?? '';
                         $new_sizes[] = $item['new_details']['size'] ?? '';
                     }
@@ -429,6 +495,7 @@ if (isset($_POST['request_po']) && ($Role == 'INVENTORY_STAFF' || $Role == 'ADMI
                     $new_names = [$_POST['new_product_name'] ?? ''];
                     $new_brands = [$_POST['new_product_brand'] ?? ''];
                     $new_categories = [$_POST['new_product_category_id'] ?? ''];
+                    $new_category_names = [$_POST['new_product_category_name'] ?? ''];
                     $new_colors = [$_POST['new_product_color'] ?? ''];
                     $new_sizes = [$_POST['new_product_size'] ?? ''];
                 }
@@ -453,13 +520,46 @@ if (isset($_POST['request_po']) && ($Role == 'INVENTORY_STAFF' || $Role == 'ADMI
 
         $conn->beginTransaction();
 
+        if ($supplier_id === 'new') {
+            $new_sup_name = trim($_POST['new_supplier_name'] ?? '');
+            $new_sup_contact = preg_replace('/\D+/', '', $_POST['new_supplier_contact'] ?? '');
+            $new_sup_email = trim($_POST['new_supplier_email'] ?? '');
+
+            if ($new_sup_name === '') {
+                throw new Exception('Supplier name is required.');
+            }
+            if (!preg_match('/^639\d{9}$/', $new_sup_contact)) {
+                throw new Exception('Supplier contact must start with 639 and contain exactly 12 digits.');
+            }
+            $new_sup_address = trim($_POST['new_supplier_address'] ?? '');
+            if ($new_sup_address === '') {
+                throw new Exception('Supplier address is required.');
+            }
+            if ($new_sup_email === '') {
+                throw new Exception('Supplier email is required.');
+            }
+            if (!filter_var($new_sup_email, FILTER_VALIDATE_EMAIL)
+                || !preg_match('/@(gmail|yahoo)\.com$/i', $new_sup_email)) {
+                throw new Exception('Supplier email must be a valid @gmail.com or @yahoo.com address.');
+            }
+
+            $duplicateName = $conn->prepare("SELECT 1 FROM supplier WHERE LOWER(TRIM(Supplier_Name)) = LOWER(TRIM(?)) LIMIT 1");
+            $duplicateName->execute([$new_sup_name]);
+            if ($duplicateName->fetchColumn()) {
+                throw new Exception('Supplier name already exists. Please use the existing supplier instead.');
+            }
+            $duplicateEmail = $conn->prepare("SELECT 1 FROM supplier WHERE LOWER(TRIM(Email)) = LOWER(TRIM(?)) LIMIT 1");
+            $duplicateEmail->execute([$new_sup_email]);
+            if ($duplicateEmail->fetchColumn()) {
+                throw new Exception('Supplier email already exists.');
+            }
+        }
+
         // 1. Handle New Supplier
         if ($supplier_id === 'new') {
-            $new_sup_name = $_POST['new_supplier_name'] ?? 'Unknown Supplier';
-            $new_sup_contact = $_POST['new_supplier_contact'] ?? '';
-            $new_sup_email = $_POST['new_supplier_email'] ?? '';
-            $new_sup_address = $_POST['new_supplier_address'] ?? '';
-
+            $new_sup_name = trim($_POST['new_supplier_name'] ?? '');
+            $new_sup_contact = preg_replace('/\D+/', '', $_POST['new_supplier_contact'] ?? '');
+            $new_sup_email = trim($_POST['new_supplier_email'] ?? '');
             $stmt = $conn->prepare("INSERT INTO supplier (Supplier_Name, Contact_Number, Email, Address) VALUES (?, ?, ?, ?)");
             $stmt->execute([$new_sup_name, $new_sup_contact, $new_sup_email, $new_sup_address]);
             $supplier_id = $conn->lastInsertId();
@@ -491,19 +591,35 @@ if (isset($_POST['request_po']) && ($Role == 'INVENTORY_STAFF' || $Role == 'ADMI
                 $name = trim($new_names[$new_idx] ?? '');
                 $brand = trim($new_brands[$new_idx] ?? '');
                 $cat = trim($new_categories[$new_idx] ?? '');
+                $category_name = trim($new_category_names[$new_idx] ?? '');
                 $color_val = trim($new_colors[$new_idx] ?? '');
                 $size_val = trim($new_sizes[$new_idx] ?? '');
 
                 if (empty($name) || empty($brand) || empty($cat) || empty($color_val) || empty($size_val)) {
                     throw new Exception('New product details are required for new product purchase orders.');
                 }
+                if ($cat === 'new') {
+                    if ($category_name === '') {
+                        throw new Exception('Enter a category name or select an existing category.');
+                    }
+                    $findCategory = $conn->prepare("SELECT Category_ID FROM category WHERE LOWER(TRIM(Category_Name)) = LOWER(TRIM(?)) LIMIT 1");
+                    $findCategory->execute([$category_name]);
+                    $existingCategoryId = $findCategory->fetchColumn();
+                    if ($existingCategoryId) {
+                        $cat = (int) $existingCategoryId;
+                    } else {
+                        $insertCategory = $conn->prepare("INSERT INTO category (Category_Name) VALUES (?)");
+                        $insertCategory->execute([$category_name]);
+                        $cat = (int) $conn->lastInsertId();
+                    }
+                }
 
-                $brand_code = strtoupper(substr(preg_replace('/\s+/', '', $brand), 0, 3));
-                $color_code = strtoupper(substr(preg_replace('/\s+/', '', $color_val), 0, 3));
-                $sku = $brand_code . "-" . strtoupper(preg_replace('/\s+/', '', $size_val)) . "-" . $color_code;
+                // Generate product code name and find or create product immediately
+                $code_name = generateUniqueCodeName($conn, $brand, $name);
+                $product_id = findOrCreateProduct($conn, $name, $brand, $cat, $cost_price, $cost_price * 1.5, $code_name);
 
-                // Find or create product immediately
-                $product_id = findOrCreateProduct($conn, $name, $brand, $cat, $cost_price, $cost_price * 1.5, $sku);
+                // Generate standardized, human-readable, collision-resistant SKU
+                $sku = generateSKU($conn, $brand, $name, $size_val, $color_val, $product_id);
 
                 // Find or create size
                 $stmt_sz = $conn->prepare("SELECT Size_ID FROM sizes WHERE Size = ? LIMIT 1");
@@ -607,10 +723,18 @@ if (isset($_POST['approve_po']) && ($Role == 'ADMIN')) {
 
     try {
         $po_id = $_POST['po_id'];
+        $poNumStmt = $conn->prepare("SELECT PO_Number FROM purchase_orders WHERE Purchase_Order_ID = ?");
+        $poNumStmt->execute([$po_id]);
+        $targetPoNum = $poNumStmt->fetchColumn();
 
-        // Update PO Status
-        $stmt = $conn->prepare("UPDATE purchase_orders SET Status = 'APPROVED' WHERE Purchase_Order_ID = ?");
-        $stmt->execute([$po_id]);
+        // Update all line items belonging to this PO
+        if ($targetPoNum) {
+            $stmt = $conn->prepare("UPDATE purchase_orders SET Status = 'APPROVED' WHERE PO_Number = ?");
+            $stmt->execute([$targetPoNum]);
+        } else {
+            $stmt = $conn->prepare("UPDATE purchase_orders SET Status = 'APPROVED' WHERE Purchase_Order_ID = ?");
+            $stmt->execute([$po_id]);
+        }
 
         // UPDATE activity with Approved_By (but keep status as PENDING until received)
         $stmt = $conn->prepare("
@@ -620,7 +744,24 @@ if (isset($_POST['approve_po']) && ($Role == 'ADMIN')) {
         ");
         $stmt->execute([$User_id, $po_id]);
 
-        $_SESSION['successMsg'] = "Purchase Order approved successfully!";
+        // Send the supplier email notification only once the approval is completed,
+        // to the supplier's registered email address (handled inside
+        // generatePurchaseOrderArtifacts, which also covers the rider-assigned
+        // auto-approved case by checking the APPROVED status).
+        $email_sent = false;
+        $po_number_for_email = is_string($targetPoNum) ? trim($targetPoNum) : '';
+        if ($po_number_for_email !== '') {
+            try {
+                $email_sent = generatePurchaseOrderArtifacts($conn, $po_number_for_email);
+            } catch (Throwable $emailEx) {
+                error_log('PO Approval Email Error: ' . $emailEx->getMessage());
+                $email_sent = false;
+            }
+        }
+
+        $_SESSION['successMsg'] = $email_sent
+            ? "Purchase Order approved successfully! Notification email sent to supplier."
+            : "Purchase Order approved successfully! (Note: Supplier has no registered email or email could not be sent.)";
         header("Location: purchase_orders.php");
         exit;
     } catch (PDOException $e) {
@@ -642,10 +783,18 @@ if (isset($_POST['reject_po']) && ($Role == 'ADMIN')) {
     try {
         $po_id = $_POST['po_id'];
         $reject_reason = $_POST['reject_reason'] ?? 'No reason provided';
+        $poNumStmt = $conn->prepare("SELECT PO_Number FROM purchase_orders WHERE Purchase_Order_ID = ?");
+        $poNumStmt->execute([$po_id]);
+        $targetPoNum = $poNumStmt->fetchColumn();
 
-        // Update PO Status
-        $stmt = $conn->prepare("UPDATE purchase_orders SET Status = 'REJECTED', Notes = CONCAT(IFNULL(Notes, ''), '\nRejected: ', ?) WHERE Purchase_Order_ID = ?");
-        $stmt->execute([$reject_reason, $po_id]);
+        // Update all line items belonging to this PO
+        if ($targetPoNum) {
+            $stmt = $conn->prepare("UPDATE purchase_orders SET Status = 'REJECTED', Notes = CONCAT(IFNULL(Notes, ''), '\nRejected: ', ?) WHERE PO_Number = ?");
+            $stmt->execute([$reject_reason, $targetPoNum]);
+        } else {
+            $stmt = $conn->prepare("UPDATE purchase_orders SET Status = 'REJECTED', Notes = CONCAT(IFNULL(Notes, ''), '\nRejected: ', ?) WHERE Purchase_Order_ID = ?");
+            $stmt->execute([$reject_reason, $po_id]);
+        }
 
         // UPDATE activity
         $stmt = $conn->prepare("
@@ -678,14 +827,20 @@ if (isset($_POST['cancel_po']) && ($Role == 'INVENTORY_STAFF' || $Role == 'ADMIN
         $po_id = $_POST['po_id'];
 
         // Check if user owns this PO or is admin/owner
-        $stmt = $conn->prepare("SELECT User_ID, Status FROM purchase_orders WHERE Purchase_Order_ID = ?");
+        $stmt = $conn->prepare("SELECT User_ID, Status, PO_Number FROM purchase_orders WHERE Purchase_Order_ID = ?");
         $stmt->execute([$po_id]);
         $po = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if ($po && ($po['User_ID'] == $User_id || $Role == 'ADMIN')) {
             if ($po['Status'] == 'PENDING') {
-                $stmt = $conn->prepare("UPDATE purchase_orders SET Status = 'CANCELLED' WHERE Purchase_Order_ID = ?");
-                $stmt->execute([$po_id]);
+                $targetPoNum = $po['PO_Number'] ?? '';
+                if ($targetPoNum !== '') {
+                    $stmt = $conn->prepare("UPDATE purchase_orders SET Status = 'CANCELLED' WHERE PO_Number = ?");
+                    $stmt->execute([$targetPoNum]);
+                } else {
+                    $stmt = $conn->prepare("UPDATE purchase_orders SET Status = 'CANCELLED' WHERE Purchase_Order_ID = ?");
+                    $stmt->execute([$po_id]);
+                }
 
                 // UPDATE activity
                 $stmt = $conn->prepare("
@@ -728,11 +883,10 @@ if (isset($_POST['receive_stock']) && ($Role == 'ADMIN' || $Role == 'INVENTORY_S
         file_put_contents('debug_receive.log', "[" . date('Y-m-d H:i:s') . "] receive_stock start. POST keys: " . implode(', ', array_keys($_POST)) . "\n", FILE_APPEND);
         $rider_name = trim($_POST['rider_name'] ?? '');
         $return_reason = trim($_POST['return_reason'] ?? '');
-        $selling_price = floatval($_POST['selling_price'] ?? 0);
-
-        if ($selling_price <= 0) {
-            throw new Exception("Selling price is required and must be greater than zero.");
-        }
+        $item_selling_prices = is_array($_POST['item_selling_price'] ?? null)
+            ? $_POST['item_selling_price']
+            : (isset($_POST['item_selling_price']) ? [$_POST['item_selling_price']] : []);
+        $fallback_selling_price = floatval($_POST['selling_price'] ?? ($item_selling_prices[0] ?? 0));
 
         // Support both single-item and batch (arrays of po_ids / quantities)
         $po_ids = is_array($_POST['po_id']) ? $_POST['po_id'] : [$_POST['po_id']];
@@ -765,10 +919,14 @@ if (isset($_POST['receive_stock']) && ($Role == 'ADMIN' || $Role == 'INVENTORY_S
                     po.*,
                     po.Quantity_Ordered - po.Quantity_Received AS Remaining,
                     p.Brand,
-                    p.Product_ID
+                    p.Product_ID,
+                    p.Product_Name,
+                    pv.SKU,
+                    c.Category_Name
                 FROM purchase_orders po
                 LEFT JOIN product_variants pv ON po.Variant_ID = pv.Variant_ID
                 LEFT JOIN products p ON pv.Product_ID = p.Product_ID
+                LEFT JOIN category c ON p.Category_ID = c.Category_ID
                 WHERE po.Purchase_Order_ID = ?
             ");
             $stmt->execute([$po_id]);
@@ -779,9 +937,36 @@ if (isset($_POST['receive_stock']) && ($Role == 'ADMIN' || $Role == 'INVENTORY_S
             if ($po_number_used === '')
                 $po_number_used = $po['PO_Number'];
 
+            $remaining = max(0, floatval($po['Quantity_Ordered']) - floatval($po['Quantity_Received']));
+            if ($quantity_received < 0 || $quantity_returned < 0) {
+                throw new Exception("Received and returned quantities cannot be negative for PO item #$po_id.");
+            }
+            if ($quantity_received > $remaining + 0.001 || $quantity_returned > $remaining + 0.001 || ($quantity_received + $quantity_returned) > $remaining + 0.001) {
+                throw new Exception("Received and returned quantities cannot exceed the remaining quantity ({$remaining}) for PO item #$po_id.");
+            }
+
+            $cat_name = trim($po['Category_Name'] ?? '');
+            $prod_name = trim($po['Product_Name'] ?? '');
+            $brand_name = trim($po['Brand'] ?? '');
+            $is_sock_freebie = (stripos($cat_name, 'sock-freebies') !== false) ||
+                               (stripos($cat_name, 'sock freebie') !== false) ||
+                               (stripos($prod_name, 'sock-freebies') !== false) ||
+                               (stripos($brand_name, 'sock-freebies') !== false);
+
+            $row_selling_price = isset($item_selling_prices[$idx])
+                ? floatval($item_selling_prices[$idx])
+                : $fallback_selling_price;
+
             $po_cost_price = floatval($po['Cost_Price'] ?? 0);
-            if ($selling_price <= $po_cost_price) {
-                throw new Exception("Selling price must be greater than the PO cost price (₱" . number_format($po_cost_price, 2) . ").");
+            if ($is_sock_freebie) {
+                $row_selling_price = 0;
+            } elseif ($quantity_received > 0) {
+                if ($row_selling_price <= 0) {
+                    throw new Exception("Selling price is required and must be greater than zero for " . ($po['Product_Name'] ?: 'item') . ".");
+                }
+                if ($row_selling_price < $po_cost_price) {
+                    throw new Exception("Selling price must not be lower than the PO cost price (₱" . number_format($po_cost_price, 2) . ") for " . ($po['Product_Name'] ?: 'item') . ".");
+                }
             }
 
             // Expanded multi-color rows use the actual color/size variant for inventory.
@@ -809,9 +994,7 @@ if (isset($_POST['receive_stock']) && ($Role == 'ADMIN' || $Role == 'INVENTORY_S
                 $variantStmt->execute([$po['Product_ID'], $receive_size_id, $receive_color_id]);
                 $inventory_variant_id = (int) ($variantStmt->fetchColumn() ?: 0);
                 if (!$inventory_variant_id) {
-                    $baseSku = $po['SKU'] ?? ('PO-' . $po_id);
-                    $colorSku = strtoupper(substr(preg_replace('/[^A-Za-z0-9]+/', '', $receive_color), 0, 8));
-                    $variantSku = $baseSku . '-' . ($colorSku ?: 'COLOR');
+                    $variantSku = generateSKU($conn, $po['Brand'] ?? '', $po['Product_Name'] ?? '', $receive_size, $receive_color, $po['Product_ID'] ?? 0);
                     $inventory_variant_id = findOrCreateVariant($conn, $po['Product_ID'], $receive_size_id, $receive_color_id, $variantSku, null, false);
                 }
             }
@@ -857,6 +1040,9 @@ if (isset($_POST['receive_stock']) && ($Role == 'ADMIN' || $Role == 'INVENTORY_S
                 $bdTotalReceived = 0;
                 foreach ($breakdownRows as $bdRow) {
                     $bd_recv = isset($bdRow['qty_received']) ? floatval($bdRow['qty_received']) : floatval($bdRow['qty'] ?? 0);
+                    if ($bd_recv < 0) {
+                        throw new Exception("Received quantity cannot be negative for an assorted variant on PO item #$po_id.");
+                    }
                     $bdTotalReceived += max(0, $bd_recv);
                 }
                 $assortedReturnedQty = max(0, $orderedQty - $bdTotalReceived);
@@ -880,7 +1066,7 @@ if (isset($_POST['receive_stock']) && ($Role == 'ADMIN' || $Role == 'INVENTORY_S
                 $unit_cost = floatval($po['Cost_Price'] ?? $prodRow['Cost_Price']);
                 if (!empty($assorted_product_id)) {
                     $conn->prepare("UPDATE products SET Selling_Price = ? WHERE Product_ID = ?")
-                        ->execute([$selling_price, $assorted_product_id]);
+                        ->execute([$row_selling_price, $assorted_product_id]);
                 }
 
                 // Resolve Activity_ID — look up activity row by PO number (Reference_ID)
@@ -990,15 +1176,8 @@ if (isset($_POST['receive_stock']) && ($Role == 'ADMIN' || $Role == 'INVENTORY_S
                     }
 
                     if (!$bd_variant_id) {
-                        // Auto-generate a unique SKU for a genuinely new barcode variant.
-                        $sku_brand = strtoupper(substr(preg_replace('/\s+/', '', $prodRow['Brand']), 0, 3));
-                        $sku_size = strtoupper(preg_replace('/\s+/', '', $bd_size));
-                        $sku_color = strtoupper(substr(preg_replace('/\s+/', '', $bd_color), 0, 3));
-                        $base_sku = $sku_brand . '-' . $sku_size . '-' . $sku_color;
-                        $stmtSkuChk = $conn->prepare("SELECT COUNT(*) FROM product_variants WHERE SKU LIKE ?");
-                        $stmtSkuChk->execute([$base_sku . '%']);
-                        $sku_count = (int) $stmtSkuChk->fetchColumn();
-                        $final_sku = $sku_count > 0 ? $base_sku . '-' . ($sku_count + 1) : $base_sku;
+                        // Auto-generate a standardized, unique SKU for a genuinely new barcode variant.
+                        $final_sku = generateSKU($conn, $prodRow['Brand'] ?? '', $prodRow['Product_Name'] ?? '', $bd_size, $bd_color, $assorted_product_id);
 
                         $conn->prepare("
                             INSERT INTO product_variants (Product_ID, Size_ID, Color_ID, SKU, Barcode)
@@ -1018,6 +1197,15 @@ if (isset($_POST['receive_stock']) && ($Role == 'ADMIN' || $Role == 'INVENTORY_S
                             $bd_current_stock = 0;
                         }
                         $conn->prepare("UPDATE inventory SET Quantity_In_Stock = Quantity_In_Stock + ? WHERE Variant_ID = ?")->execute([$bd_qty_received, $bd_variant_id]);
+
+                        // Track in supplier_inventory for the ordered supplier
+                        if (!empty($po['Supplier_ID']) && $po['Supplier_ID'] > 0 && !empty($bd_variant_id)) {
+                            $conn->prepare("
+                                INSERT INTO supplier_inventory (Variant_ID, Supplier_ID, Quantity)
+                                VALUES (?, ?, ?)
+                                ON DUPLICATE KEY UPDATE Quantity = Quantity + VALUES(Quantity), Last_Updated = CURRENT_TIMESTAMP
+                            ")->execute([$bd_variant_id, $po['Supplier_ID'], $bd_qty_received]);
+                        }
 
                         // Log activity_details row
                         $conn->prepare("
@@ -1063,16 +1251,16 @@ if (isset($_POST['receive_stock']) && ($Role == 'ADMIN' || $Role == 'INVENTORY_S
                         INSERT INTO rtv_records (Variant_ID, Supplier_ID, Quantity, Reason, Processor, Created_At, Status, Authorized_by, Rider_Name, PO_ID)
                         VALUES (?, ?, ?, ?, ?, NOW(), ?, ?, ?, ?)
                     ")->execute([
-                        $po['Variant_ID'],
-                        $po['Supplier_ID'],
-                        $bd_total_returned,
-                        "Automatically returned from assorted PO delivery: " . $return_reason,
-                        $Full_Name,
-                        $rtv_status,
-                        $authorized_by,
-                        $rider_name,
-                        $po_id
-                    ]);
+                                $po['Variant_ID'],
+                                $po['Supplier_ID'],
+                                $bd_total_returned,
+                                "Automatically returned from assorted PO delivery: " . $return_reason,
+                                $Full_Name,
+                                $rtv_status,
+                                $authorized_by,
+                                $rider_name,
+                                $po_id
+                            ]);
                     $rtv_ids_to_email[] = $conn->lastInsertId();
                 }
 
@@ -1106,21 +1294,6 @@ if (isset($_POST['receive_stock']) && ($Role == 'ADMIN' || $Role == 'INVENTORY_S
             }
             // -- END ASSORTED BREAKDOWN PATH --
 
-            // Clamp inputs: ensure non-negative and do not exceed remaining quantity
-            $remaining = max(0, ($po['Quantity_Ordered'] - $po['Quantity_Received']));
-            if ($quantity_received < 0)
-                $quantity_received = 0;
-            if ($quantity_returned < 0)
-                $quantity_returned = 0;
-            if ($quantity_received > $remaining)
-                $quantity_received = $remaining;
-            if ($quantity_returned > $remaining)
-                $quantity_returned = $remaining;
-            // If the sum of inputs exceeds remaining, prioritize the explicitly provided received value and reduce returned
-            if (($quantity_received + $quantity_returned) > $remaining) {
-                $quantity_returned = max(0, $remaining - $quantity_received);
-            }
-
             $new_total_received = $po['Quantity_Received'] + $quantity_received;
             if ($new_total_received > $po['Quantity_Ordered']) {
                 $new_total_received = $po['Quantity_Ordered'];
@@ -1142,6 +1315,11 @@ if (isset($_POST['receive_stock']) && ($Role == 'ADMIN' || $Role == 'INVENTORY_S
             if ($quantity_received > 0) {
                 if ($barcode === '') {
                     throw new Exception("A barcode is required for the variant being received.");
+                }
+
+                if ($receive_color === '' && !$is_sock_freebie && !empty($po['Product_ID'])) {
+                    $conn->prepare("UPDATE products SET Selling_Price = ? WHERE Product_ID = ?")
+                        ->execute([$row_selling_price, $po['Product_ID']]);
                 }
 
                 // Resolve Activity_ID — look up activity row by PO number (Reference_ID)
@@ -1201,7 +1379,7 @@ if (isset($_POST['receive_stock']) && ($Role == 'ADMIN' || $Role == 'INVENTORY_S
                 // Update existing product row's selling price in place.
                 if (!empty($po['Product_ID'])) {
                     $conn->prepare("UPDATE products SET Selling_Price = ? WHERE Product_ID = ?")
-                        ->execute([$selling_price, $po['Product_ID']]);
+                        ->execute([$row_selling_price, $po['Product_ID']]);
                 }
                 $stmt = $conn->prepare("SELECT Quantity_In_Stock FROM inventory WHERE Variant_ID = ? FOR UPDATE");
                 $stmt->execute([$inventory_variant_id]);
@@ -1213,6 +1391,15 @@ if (isset($_POST['receive_stock']) && ($Role == 'ADMIN' || $Role == 'INVENTORY_S
                 }
                 $conn->prepare("UPDATE inventory SET Quantity_In_Stock = Quantity_In_Stock + ? WHERE Variant_ID = ?")
                     ->execute([$quantity_received, $inventory_variant_id]);
+
+                // Track in supplier_inventory for the ordered supplier
+                if (!empty($po['Supplier_ID']) && $po['Supplier_ID'] > 0 && !empty($inventory_variant_id)) {
+                    $conn->prepare("
+                        INSERT INTO supplier_inventory (Variant_ID, Supplier_ID, Quantity)
+                        VALUES (?, ?, ?)
+                        ON DUPLICATE KEY UPDATE Quantity = Quantity + VALUES(Quantity), Last_Updated = CURRENT_TIMESTAMP
+                    ")->execute([$inventory_variant_id, $po['Supplier_ID'], $quantity_received]);
+                }
 
                 // Record the receipt with the actual stock before and after values.
                 $conn->prepare("
@@ -1326,25 +1513,46 @@ if (isset($_POST['receive_stock']) && ($Role == 'ADMIN' || $Role == 'INVENTORY_S
 
 // ========== FETCH DATA ==========
 
-// Get filter status
-$filter_status = $_GET['status'] ?? 'all';
-$search = $_GET['search'] ?? '';
+// Get filter status (same filtering style as rtv.php)
+$filter_status = strtolower(trim($_GET['status'] ?? 'all'));
+$valid_statuses = ['all', 'pending', 'approved', 'completed', 'received', 'cancelled', 'rejected'];
+if (!in_array($filter_status, $valid_statuses, true)) {
+    $filter_status = 'all';
+}
+// 'completed' is an alias of the purchase 'received' (completed) state,
+// matching the Completed filter in rtv.php while preserving the existing Received filter.
+$filter_status_for_query = ($filter_status === 'completed') ? 'received' : $filter_status;
+$search = trim($_GET['search'] ?? '');
 
-// Build WHERE clause
+$poStatusExpr = "
+    CASE 
+        WHEN SUM(CASE WHEN po.Status = 'PENDING' THEN 1 ELSE 0 END) > 0 THEN 'PENDING'
+        WHEN SUM(CASE WHEN po.Status = 'CANCELLED' THEN 1 ELSE 0 END) = COUNT(*) THEN 'CANCELLED'
+        WHEN SUM(CASE WHEN po.Status = 'REJECTED' THEN 1 ELSE 0 END) = COUNT(*) THEN 'REJECTED'
+        WHEN SUM(CASE WHEN po.Status = 'RECEIVED' THEN 1 ELSE 0 END) = COUNT(*) THEN 'RECEIVED'
+        WHEN SUM(CASE WHEN po.Status = 'APPROVED' THEN 1 ELSE 0 END) > 0 THEN 'APPROVED'
+        ELSE COALESCE(NULLIF(MIN(po.Status), ''), 'PENDING')
+    END
+";
+
+// Build WHERE clause (row-level search by PO number, product, brand, supplier)
 $whereConditions = ["1=1"];
 $params = [];
 
-if ($filter_status != 'all') {
-    $whereConditions[] = "po.Status = :status";
-    $params[':status'] = strtoupper($filter_status);
-}
-
-if ($search) {
+if ($search !== '') {
     $whereConditions[] = "(po.PO_Number LIKE :search OR p.Product_Name LIKE :search OR p.Brand LIKE :search OR s.Supplier_Name LIKE :search)";
     $params[':search'] = "%$search%";
 }
 
 $whereSQL = implode(" AND ", $whereConditions);
+
+// Status filtering is applied at the unique Purchase Order level via HAVING
+$havingConditions = [];
+if ($filter_status_for_query !== 'all') {
+    $havingConditions[] = "({$poStatusExpr}) = :status";
+    $params[':status'] = strtoupper($filter_status_for_query);
+}
+$havingSQL = !empty($havingConditions) ? "HAVING " . implode(" AND ", $havingConditions) : "";
 
 // Fetch Purchase Orders
 try {
@@ -1356,7 +1564,7 @@ try {
             s.Supplier_Name,
             s.Contact_Number AS Supplier_Contact,
             CONCAT(u.First_Name, ' ', u.Last_Name) AS Requested_By,
-            COALESCE(NULLIF(MIN(po.Status), ''), 'PENDING') AS Status,
+            {$poStatusExpr} AS Status,
             MAX(po.Order_Date) AS Order_Date,
             MIN(po.Expected_Date) AS Expected_Date,
             SUM(po.Quantity_Ordered) AS Quantity_Ordered,
@@ -1377,7 +1585,7 @@ try {
             MIN(sz.Size) AS Size,
             MIN(sz.Size_Unit) AS Size_Unit,
             MIN(c.Color_Name) AS Color_Name,
-            MIN(t.Transaction_Date) AS Received_Date
+            MAX(po.Received_Date) AS Received_Date
         FROM purchase_orders po
         LEFT JOIN product_variants pv ON po.Variant_ID = pv.Variant_ID
         LEFT JOIN products p ON pv.Product_ID = p.Product_ID
@@ -1391,9 +1599,10 @@ try {
         LEFT JOIN users receiver ON t.Received_By = receiver.User_ID
         WHERE $whereSQL
         GROUP BY po.PO_Number
+        $havingSQL
         ORDER BY 
             DATE(MAX(po.Order_Date)) DESC,
-            CASE MIN(po.Status)
+            CASE {$poStatusExpr}
                 WHEN 'PENDING' THEN 1
                 WHEN 'APPROVED' THEN 2
                 WHEN 'RECEIVED' THEN 3
@@ -1404,16 +1613,23 @@ try {
             MAX(po.Order_Date) DESC
     ";
 
-    // Pagination Logic
+    // Pagination Logic based on unique Purchase Orders
     $records_per_page = 25;
-    $countSql = "SELECT COUNT(DISTINCT po.PO_Number) FROM purchase_orders po 
-                 LEFT JOIN product_variants pv ON po.Variant_ID = pv.Variant_ID
-                 LEFT JOIN products p ON pv.Product_ID = p.Product_ID
-                 INNER JOIN supplier s ON po.Supplier_ID = s.Supplier_ID
-                 WHERE $whereSQL";
+    $countSql = "
+        SELECT COUNT(*) FROM (
+            SELECT po.PO_Number
+            FROM purchase_orders po 
+            LEFT JOIN product_variants pv ON po.Variant_ID = pv.Variant_ID
+            LEFT JOIN products p ON pv.Product_ID = p.Product_ID
+            INNER JOIN supplier s ON po.Supplier_ID = s.Supplier_ID
+            WHERE $whereSQL
+            GROUP BY po.PO_Number
+            $havingSQL
+        ) AS filtered_pos
+    ";
     $countStmt = $conn->prepare($countSql);
     $countStmt->execute($params);
-    $total_records = $countStmt->fetchColumn();
+    $total_records = (int) $countStmt->fetchColumn();
     $total_pages = ceil($total_records / $records_per_page);
 
     $current_page = (isset($_GET['page']) && is_numeric($_GET['page'])) ? (int) $_GET['page'] : 1;
@@ -1491,7 +1707,7 @@ try {
     if (count($po_numbers) > 0) {
         $placeholders = implode(',', array_fill(0, count($po_numbers), '?'));
         $detailSql = "
-            SELECT po.*, pv.SKU, pv.Barcode, p.Product_Name, p.Brand, pv.Variant_ID, p.Product_ID, p.Cost_Price, p.Selling_Price, sz.Size, sz.Size_Unit, c.Color_Name, cat.Category_Name
+            SELECT po.*, pv.SKU, pv.Barcode, p.Product_Name, p.Brand, pv.Variant_ID, p.Product_ID, p.Cost_Price AS Current_Product_Cost, p.Selling_Price, sz.Size, sz.Size_Unit, c.Color_Name, cat.Category_Name
             FROM purchase_orders po
             LEFT JOIN product_variants pv ON po.Variant_ID = pv.Variant_ID
             LEFT JOIN products p ON pv.Product_ID = p.Product_ID
@@ -1627,11 +1843,27 @@ try {
 
     $purchase_orders = array_values($purchase_orders);
 
-    // Get stats
-    $totalPending = $conn->query("SELECT COUNT(*) FROM purchase_orders WHERE Status = 'PENDING'")->fetchColumn();
-    $totalApproved = $conn->query("SELECT COUNT(*) FROM purchase_orders WHERE Status = 'APPROVED'")->fetchColumn();
-    $totalReceived = $conn->query("SELECT COUNT(*) FROM purchase_orders WHERE Status = 'RECEIVED'")->fetchColumn();
-    $totalValue = $conn->query("SELECT COALESCE(SUM(Total_Cost), 0) FROM purchase_orders WHERE Status IN ('PENDING', 'APPROVED')")->fetchColumn();
+    // Get stats based on unique Purchase Order key (PO_Number)
+    $statsSql = "
+        SELECT 
+            COUNT(CASE WHEN PO_Status = 'PENDING' THEN 1 END) AS total_pending,
+            COUNT(CASE WHEN PO_Status = 'APPROVED' THEN 1 END) AS total_approved,
+            COUNT(CASE WHEN PO_Status = 'RECEIVED' THEN 1 END) AS total_received,
+            COALESCE(SUM(CASE WHEN PO_Status IN ('PENDING', 'APPROVED') THEN total_po_cost ELSE 0 END), 0) AS total_value
+        FROM (
+            SELECT 
+                po.PO_Number,
+                SUM(po.Total_Cost) AS total_po_cost,
+                {$poStatusExpr} AS PO_Status
+            FROM purchase_orders po
+            GROUP BY po.PO_Number
+        ) AS po_summary
+    ";
+    $statsRow = $conn->query($statsSql)->fetch(PDO::FETCH_ASSOC);
+    $totalPending = (int) ($statsRow['total_pending'] ?? 0);
+    $totalApproved = (int) ($statsRow['total_approved'] ?? 0);
+    $totalReceived = (int) ($statsRow['total_received'] ?? 0);
+    $totalValue = (float) ($statsRow['total_value'] ?? 0);
 
     // Get low stock items for quick request
     $lowStockItems = $conn->query("
@@ -1716,6 +1948,100 @@ try {
         html,
         body {
             min-height: 100vh;
+            overflow-x: hidden;
+        }
+
+        #receiveModal[style*="display: block"],
+        #receiveModal[style*="display: flex"] {
+            display: flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+        }
+
+        #requestModal[style*="display: block"],
+        #requestModal[style*="display: flex"] {
+            display: flex !important;
+            align-items: flex-start !important;
+            justify-content: center !important;
+            overflow: hidden !important;
+        }
+
+        html:has(#requestModal[style*="display: block"]),
+        html:has(#requestModal[style*="display: flex"]) {
+            scrollbar-gutter: stable;
+        }
+
+        #receiveModal .modal-content {
+            max-width: 700px !important;
+            width: 95% !important;
+            margin: auto !important;
+            max-height: calc(100vh - 30px) !important;
+            overflow-x: hidden !important;
+            overflow-y: auto !important;
+            -webkit-overflow-scrolling: touch;
+        }
+
+        #requestModal .modal-content {
+            max-width: 700px !important;
+            width: 95% !important;
+            margin: 0 auto !important;
+            max-height: 100% !important;
+            overflow: hidden !important;
+            display: flex !important;
+            flex-direction: column !important;
+        }
+
+        #requestModal .modal-content > .modal-header {
+            flex-shrink: 0;
+        }
+
+        #requestModal #poRequestForm {
+            display: flex;
+            flex-direction: column;
+            flex: 1 1 auto;
+            min-height: 0;
+        }
+
+        #requestModal #po_modal_error {
+            flex-shrink: 0;
+        }
+
+        #requestModal .po-modal-scrollarea {
+            flex: 1 1 auto;
+            min-height: 0;
+            overflow-y: auto;
+            -webkit-overflow-scrolling: touch;
+            scrollbar-width: thin;
+            scrollbar-color: #e74c3c transparent;
+        }
+
+        #requestModal .po-modal-scrollarea::-webkit-scrollbar {
+            width: 6px;
+        }
+
+        #requestModal .po-modal-scrollarea::-webkit-scrollbar-track {
+            background: transparent;
+        }
+
+        #requestModal .po-modal-scrollarea::-webkit-scrollbar-thumb {
+            background: #e74c3c;
+            border-radius: 10px;
+        }
+
+        #requestModal #poRequestForm > div:last-child {
+            flex-shrink: 0;
+        }
+
+        #receiveModal .bd-color,
+        #receiveModal .bd-size {
+            box-sizing: border-box !important;
+            width: 100% !important;
+            max-width: 100% !important;
+            min-width: 0 !important;
+        }
+
+        #receiveModal tbody tr:has(> .bd-color) > td:first-child {
+            vertical-align: middle;
         }
 
         .main-content {
@@ -1724,6 +2050,10 @@ try {
             flex-direction: column;
             box-sizing: border-box;
             padding-bottom: 30px;
+        }
+
+        .filter-tabs {
+            margin: 0 0 14px 0 !important;
         }
 
         .po-table-card {
@@ -1738,7 +2068,7 @@ try {
         .po-table-wrap {
             max-height: 680px;
             overflow-y: auto;
-            overflow-x: hidden;
+            overflow-x: auto;
         }
 
         .po-table-wrap table {
@@ -1848,30 +2178,37 @@ try {
         }
 
         .po-section-division {
-            background: rgba(230, 126, 34, 0.08);
-            border-top: 1px solid rgba(230, 126, 34, 0.25);
-            border-bottom: 1px solid rgba(230, 126, 34, 0.25);
-            padding: 14px 20px;
+            background: rgba(193, 27, 23, 0.08);
+            border: 1px solid rgba(193, 27, 23, 0.14);
+            border-radius: 4px;
+            padding: 4px 12px;
             display: flex;
             align-items: center;
             justify-content: space-between;
+            margin: 16px 0 10px;
+            box-sizing: border-box;
+        }
+
+        [data-theme='dark'] .po-section-division {
+            background-color: rgba(28, 28, 28, 0.30);
+            border-color: rgba(255, 255, 255, 0.06);
         }
 
         .po-section-division h3 {
             margin: 0;
-            font-size: 0.9rem;
+            font-size: 0.85rem;
             font-weight: 700;
-            color: #e67e22;
+            color: var(--text-primary);
             display: flex;
             align-items: center;
             gap: 8px;
             text-transform: uppercase;
-            letter-spacing: 0.05em;
+            letter-spacing: 0.8px;
         }
     </style>
 </head>
 
-<body>
+<body class="purchase-orders-page">
 
     <?php include 'includes/sidebar.php'; ?>
 
@@ -1880,15 +2217,33 @@ try {
 
         <!-- Page Header -->
         <div class="page-header">
-            <p class="date"><?php echo date('l, F j, Y'); ?></p>
+            <div class="header-left">
+                <form method="GET" action="purchase_orders.php" class="header-search-form">
+                    <input type="hidden" name="status" value="<?php echo htmlspecialchars($filter_status); ?>">
+                    <div class="header-search-wrap">
+                        <svg class="header-search-icon" xmlns="http://www.w3.org/2000/svg" height="18px" viewBox="0 -960 960 960" width="18px" fill="currentColor"><path d="M784-120 532-372q-30 24-69 38t-83 14q-109 0-184.5-75.5T120-580q0-109 75.5-184.5T380-840q109 0 184.5 75.5T640-580q0 44-14 83t-38 69l252 252-56 56ZM380-400q75 0 127.5-52.5T560-580q0-75-52.5-127.5T380-760q-75 0-127.5 52.5T200-580q0 75 52.5 127.5T380-400Z"/></svg>
+                        <input type="text" name="search" class="header-search-input" placeholder="Search PO, product, supplier..." value="<?php echo htmlspecialchars($search); ?>">
+                        <?php if (!empty($search)): ?>
+                            <a href="purchase_orders.php<?php echo $filter_status !== 'all' ? '?status=' . urlencode($filter_status) : ''; ?>" class="header-search-clear" title="Clear search">
+                                <svg xmlns="http://www.w3.org/2000/svg" height="16px" viewBox="0 -960 960 960" width="16px" fill="currentColor"><path d="m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z"/></svg>
+                            </a>
+                        <?php endif; ?>
+                    </div>
+                </form>
+            </div>
             <h1 class="page-title">Purchase Orders</h1>
-            <div class="user-header-info">
+            <div class="header-right">
                 <?php include 'includes/notif_bell.php'; ?>
-                <span class="user-name"><?php echo htmlspecialchars($First_Name . ' ' . $Last_Name); ?></span>
-                <span class="role-badge <?php echo strtolower($Role); ?>"><?php echo $Role; ?></span>
-                <?php if ($Role == 'INVENTORY_STAFF' || $Role == 'ADMIN'): ?>
-                        <?php
-                endif; ?>
+                <div class="user-profile-section user-header-info">
+                    <?php include 'includes/theme_toggle.php'; ?>
+                    <div class="user-profile-details">
+                        <span class="user-role <?php echo strtolower(str_replace(' ', '_', $Role)); ?>"><?php echo htmlspecialchars(str_replace('_', ' ', $Role)); ?></span>
+                        <span class="user-name"><?php echo htmlspecialchars($First_Name . ' ' . $Last_Name); ?></span>
+                    </div>
+                    <div class="user-avatar-circle <?php echo strtolower(str_replace(' ', '_', $Role)); ?>">
+                        <i class="fas fa-user"></i>
+                    </div>
+                </div>
             </div>
         </div>
 
@@ -1896,23 +2251,22 @@ try {
 
         <!-- Success/Error Messages -->
         <?php if ($successMsg): ?>
-    <?php if (strpos($successMsg, 'created successfully!') !== false): ?>
-            <!-- Professional Success Modal -->
-            <?php
-            // Extract PO number
-            preg_match('/(PO-\d+-\d+)/', $successMsg, $matches);
-            $po_num = $matches[1] ?? 'PO-Order';
+            <?php if (strpos($successMsg, 'created successfully!') !== false): ?>
+                <!-- Professional Success Modal -->
+                <?php
+                // Extract PO number
+                preg_match('/(PO-\d+-\d+)/', $successMsg, $matches);
+                $po_num = $matches[1] ?? 'PO-Order';
 
-            // Construct links
-            $pdf_link = "uploads/" . $po_num . ".pdf";
-            $print_link = "print_po.php?po_number=" . $po_num;
+                // Construct links
+                $pdf_link = "uploads/" . $po_num . ".pdf";
+                $print_link = "print_po.php?po_number=" . $po_num;
 
-            // Check if auto-approved
-            $is_auto_approved = (strpos($successMsg, 'Auto-Approved') !== false);
-            ?>
+                // Check if auto-approved
+                $is_auto_approved = (strpos($successMsg, 'Auto-Approved') !== false);
+                ?>
 
-            <div id="poSuccessModal" class="modal"
-                style="
+                <div id="poSuccessModal" class="modal" style="
                     display: flex;
                     position: fixed;
                     inset: 0;
@@ -1924,24 +2278,21 @@ try {
                     animation: poModalFadeIn .25s ease;
                 ">
 
-                <div class="modal-content"
-                    style="
-                        background: #111111;
-                        border: 1px solid #2a2a2a;
-                        border-top: 4px solid #b5121b;
+                    <div class="modal-content" style="
+                        background: #EEEEEE;
+                        border: 1px solid #dcdcdc;
                         border-radius: 14px;
                         width: 90%;
                         max-width: 460px;
                         padding: 34px 30px 28px;
-                        box-shadow: 0 20px 55px rgba(0, 0, 0, 0.65);
+                        box-shadow: 0 20px 55px rgba(0, 0, 0, 0.25);
                         text-align: center;
-                        color: #ffffff;
+                        color: #111111;
                         animation: poModalSlideIn .3s ease;
                     ">
 
-                    <!-- Success Icon -->
-                    <div
-                        style="
+                        <!-- Success Icon -->
+                        <div style="
                             background: rgba(181, 18, 27, 0.12);
                             color: #d71920;
                             width: 76px;
@@ -1954,166 +2305,155 @@ try {
                             align-items: center;
                             justify-content: center;
                         ">
-                        <i class="fas fa-check"></i>
-                    </div>
+                            <i class="fas fa-check"></i>
+                        </div>
 
-                    <!-- Title -->
-                    <h2
-                        style="
+                        <!-- Title -->
+                        <h2 style="
                             margin: 0 0 10px;
-                            color: #ffffff;
+                            color: #111111;
                             font-size: 1.55rem;
                             font-weight: 700;
                             letter-spacing: -0.3px;
                         ">
-                        PO Created Successfully!
-                    </h2>
+                            PO Created Successfully!
+                        </h2>
 
-                    <!-- Description -->
-                    <p
-                        style="
-                            color: #a8a8a8;
+                        <!-- Description -->
+                        <p style="
+                            color: #4b5563;
                             line-height: 1.6;
                             margin: 0 0 25px;
                             font-size: 0.94rem;
                         ">
-                        Purchase Order
-                        <strong style="color: #d71920;">
-                            <?php echo htmlspecialchars($po_num); ?>
-                        </strong>
-                        has been successfully
-                        created<?php echo $is_auto_approved ? ' and <strong style="color:#ffffff;">Auto-Approved</strong>' : ''; ?>.
-                    </p>
+                            Purchase Order
+                            <strong style="color: #d71920;">
+                                <?php echo htmlspecialchars($po_num); ?>
+                            </strong>
+                            has been successfully
+                            created<?php echo $is_auto_approved ? ' and <strong style="color:#111111;">Auto-Approved</strong>' : ''; ?>.
+                        </p>
 
-                    <!-- Action Buttons -->
-                    <div
-                        style="
+                        <!-- Action Buttons -->
+                        <div style="
                             display: flex;
                             flex-direction: column;
                             gap: 10px;
                             margin-bottom: 18px;
                         ">
 
-                        <!-- Download PDF -->
-                        <a href="<?php echo htmlspecialchars($pdf_link); ?>"
-                            target="_blank"
-                            class="btn"
-                            style="
+                            <!-- Download PDF -->
+                            <a href="<?php echo htmlspecialchars($pdf_link); ?>" target="_blank" class="btn" style="
                                 background: #b5121b;
                                 border: 1px solid #b5121b;
                                 color: #ffffff;
-                                padding: 12px 14px;
-                                border-radius: 8px;
+                                padding: 9px 16px;
+                                border-radius: 24px;
                                 font-weight: 600;
                                 text-decoration: none;
                                 display: flex;
                                 align-items: center;
                                 justify-content: center;
                                 gap: 9px;
-                                font-size: 0.94rem;
+                                font-size: 0.88rem;
                                 transition: all 0.2s ease;
-                            "
-                            onmouseover="this.style.background='#920e16';this.style.borderColor='#920e16'"
-                            onmouseout="this.style.background='#b5121b';this.style.borderColor='#b5121b'">
-                            <i class="fas fa-file-pdf"></i>
-                            Download PDF
-                        </a>
+                            " onmouseover="this.style.background='#920e16';this.style.borderColor='#920e16'"
+                                onmouseout="this.style.background='#b5121b';this.style.borderColor='#b5121b'">
+                                <i class="fas fa-file-pdf"></i>
+                                Download PDF
+                            </a>
 
-                        <!-- Print PO -->
-                        <a href="<?php echo htmlspecialchars($print_link); ?>"
-                            target="_blank"
-                            class="btn"
-                            style="
+                            <!-- Print PO -->
+                            <a href="<?php echo htmlspecialchars($print_link); ?>" target="_blank" class="btn" style="
                                 background: #ffffff;
-                                border: 1px solid #ffffff;
+                                border: 1px solid #cccccc;
                                 color: #111111;
-                                padding: 12px 14px;
-                                border-radius: 8px;
+                                padding: 9px 16px;
+                                border-radius: 24px;
                                 font-weight: 600;
                                 text-decoration: none;
                                 display: flex;
                                 align-items: center;
                                 justify-content: center;
                                 gap: 9px;
-                                font-size: 0.94rem;
+                                font-size: 0.88rem;
                                 transition: all 0.2s ease;
-                            "
-                            onmouseover="this.style.background='#e8e8e8';this.style.borderColor='#e8e8e8'"
-                            onmouseout="this.style.background='#ffffff';this.style.borderColor='#ffffff'">
-                            <i class="fas fa-print"></i>
-                            Print PO
-                        </a>
-                    </div>
+                            " onmouseover="this.style.background='#e0e0e0';this.style.borderColor='#cccccc'"
+                                onmouseout="this.style.background='#ffffff';this.style.borderColor='#cccccc'">
+                                <i class="fas fa-print"></i>
+                                Print PO
+                            </a>
+                        </div>
 
-                    <!-- Close Button -->
-                    <button
-                        onclick="document.getElementById('poSuccessModal').style.display='none'"
-                        class="btn"
-                        style="
-                            background: #1c1c1c;
-                            border: 1px solid #333333;
-                            color: #999999;
+                        <!-- Close Button -->
+                        <button onclick="document.getElementById('poSuccessModal').style.display='none'" class="btn" style="
+                            background: #dddddd;
+                            border: 1px solid #cccccc;
+                            color: #222222;
                             width: 100%;
-                            padding: 11px 14px;
-                            border-radius: 8px;
+                            padding: 8px 16px;
+                            border-radius: 24px;
                             font-weight: 600;
-                            font-size: 0.92rem;
+                            font-size: 0.88rem;
                             cursor: pointer;
                             transition: all 0.2s ease;
                         "
-                        onmouseover="this.style.background='#262626';this.style.color='#ffffff';this.style.borderColor='#444444'"
-                        onmouseout="this.style.background='#1c1c1c';this.style.color='#999999';this.style.borderColor='#333333'">
-                        Close
-                    </button>
+                            onmouseover="this.style.background='#cccccc';this.style.color='#000000';this.style.borderColor='#bbbbbb'"
+                            onmouseout="this.style.background='#dddddd';this.style.color='#222222';this.style.borderColor='#cccccc'">
+                            Close
+                        </button>
 
-                </div>
-            </div>
-
-    <?php else: ?>
-            <?php
-            $messageTitle = 'Success';
-            $messageIcon = 'fa-check-circle';
-            $messageColor = '#27ae60';
-            $messageBackground = 'rgba(39,174,96,.14)';
-            $messageButtonClass = 'btn-primary';
-            $messageButtonIcon = 'fa-check';
-
-            if (stripos($successMsg, 'rejected') !== false) {
-                $messageTitle = 'Rejected';
-                $messageIcon = 'fa-times-circle';
-                $messageColor = '#e74c3c';
-                $messageBackground = 'rgba(231,76,60,.14)';
-                $messageButtonClass = 'btn-danger';
-                $messageButtonIcon = 'fa-times';
-            } elseif (stripos($successMsg, 'cancelled') !== false) {
-                $messageTitle = 'Cancelled';
-                $messageIcon = 'fa-ban';
-                $messageColor = '#f39c12';
-                $messageBackground = 'rgba(243,156,18,.14)';
-                $messageButtonClass = 'btn-warning';
-                $messageButtonIcon = 'fa-ban';
-            }
-            ?>
-            <div id="poMessageModal" class="modal"
-                style="display:flex; position:fixed; inset:0; z-index:9999; background:rgba(0,0,0,.72); align-items:center; justify-content:center; padding:20px;"
-                onclick="if(event.target === this) this.style.display='none';">
-                <div class="modal-content"
-                    style="width:100%; max-width:430px; padding:30px 28px 24px; border-top:4px solid <?php echo $messageColor; ?>; text-align:center;">
-                    <div style="width:60px; height:60px; margin:0 auto 16px; border-radius:50%; display:flex; align-items:center; justify-content:center; background:<?php echo $messageBackground; ?>; color:<?php echo $messageColor; ?>; font-size:26px;">
-                        <i class="fas <?php echo $messageIcon; ?>"></i>
                     </div>
-                    <h2 style="margin:0 0 10px; color:var(--text-primary); font-size:1.35rem;"><?php echo $messageTitle; ?></h2>
-                    <p style="margin:0; color:var(--text-secondary); line-height:1.55;">
-                        <?php echo htmlspecialchars($successMsg); ?>
-                    </p>
-                    <button type="button" class="btn <?php echo $messageButtonClass; ?>" onclick="document.getElementById('poMessageModal').style.display='none'"
-                        style="margin-top:22px; min-width:110px;">
-                        <i class="fas <?php echo $messageButtonIcon; ?>"></i> Close
-                    </button>
                 </div>
-            </div>
-    <?php endif; ?>
-<?php endif; ?>
+
+            <?php else: ?>
+                <?php
+                $messageTitle = 'Success';
+                $messageIcon = 'fa-check-circle';
+                $messageColor = '#27ae60';
+                $messageBackground = 'rgba(39,174,96,.14)';
+                $messageButtonClass = 'btn-primary';
+                $messageButtonIcon = 'fa-check';
+
+                if (stripos($successMsg, 'rejected') !== false) {
+                    $messageTitle = 'Rejected';
+                    $messageIcon = 'fa-times-circle';
+                    $messageColor = '#e74c3c';
+                    $messageBackground = 'rgba(231,76,60,.14)';
+                    $messageButtonClass = 'btn-danger';
+                    $messageButtonIcon = 'fa-times';
+                } elseif (stripos($successMsg, 'cancelled') !== false) {
+                    $messageTitle = 'Cancelled';
+                    $messageIcon = 'fa-ban';
+                    $messageColor = '#c11b17';
+                    $messageBackground = 'rgba(193,27,23,.14)';
+                    $messageButtonClass = 'btn-danger';
+                    $messageButtonIcon = 'fa-ban';
+                }
+                ?>
+                <div id="poMessageModal" class="modal"
+                    style="display:flex; position:fixed; inset:0; z-index:9999; background:rgba(0,0,0,.72); align-items:center; justify-content:center; padding:20px;"
+                    onclick="if(event.target === this) this.style.display='none';">
+                    <div class="modal-content"
+                        style="width:100%; max-width:430px; padding:30px 28px 24px; border-top:4px solid <?php echo $messageColor; ?>; text-align:center;">
+                        <div
+                            style="width:60px; height:60px; margin:0 auto 16px; border-radius:50%; display:flex; align-items:center; justify-content:center; background:<?php echo $messageBackground; ?>; color:<?php echo $messageColor; ?>; font-size:26px;">
+                            <i class="fas <?php echo $messageIcon; ?>"></i>
+                        </div>
+                        <h2 style="margin:0 0 10px; color:var(--text-primary); font-size:1.35rem;"><?php echo $messageTitle; ?>
+                        </h2>
+                        <p style="margin:0; color:var(--text-secondary); line-height:1.55;">
+                            <?php echo htmlspecialchars($successMsg); ?>
+                        </p>
+                        <button type="button" class="btn <?php echo $messageButtonClass; ?>"
+                            onclick="document.getElementById('poMessageModal').style.display='none'"
+                            style="margin-top:22px; min-width:110px;">
+                            <i class="fas <?php echo $messageButtonIcon; ?>"></i> Close
+                        </button>
+                    </div>
+                </div>
+            <?php endif; ?>
+        <?php endif; ?>
 
         <?php if ($errorMsg): ?>
             <div id="poMessageModal" class="modal"
@@ -2121,14 +2461,16 @@ try {
                 onclick="if(event.target === this) this.style.display='none';">
                 <div class="modal-content"
                     style="width:100%; max-width:430px; padding:30px 28px 24px; border-top:4px solid #e74c3c; text-align:center;">
-                    <div style="width:60px; height:60px; margin:0 auto 16px; border-radius:50%; display:flex; align-items:center; justify-content:center; background:rgba(231,76,60,.14); color:#e74c3c; font-size:26px;">
+                    <div
+                        style="width:60px; height:60px; margin:0 auto 16px; border-radius:50%; display:flex; align-items:center; justify-content:center; background:rgba(231,76,60,.14); color:#e74c3c; font-size:26px;">
                         <i class="fas fa-exclamation-circle"></i>
                     </div>
                     <h2 style="margin:0 0 10px; color:var(--text-primary); font-size:1.35rem;">Unable to Complete</h2>
                     <p style="margin:0; color:var(--text-secondary); line-height:1.55;">
                         <?php echo htmlspecialchars($errorMsg); ?>
                     </p>
-                    <button type="button" class="btn btn-secondary" onclick="document.getElementById('poMessageModal').style.display='none'"
+                    <button type="button" class="btn btn-secondary"
+                        onclick="document.getElementById('poMessageModal').style.display='none'"
                         style="margin-top:22px; min-width:110px;">
                         <i class="fas fa-times"></i> Close
                     </button>
@@ -2137,297 +2479,281 @@ try {
         <?php endif; ?>
 
         <!-- Purchase Orders Main Content -->
+        <h2 class="section-title"><i class="fas fa-chart-pie"></i> Purchase Orders Overview</h2>
 
         <!-- Stats Grid -->
         <div class="stats-grid po-stats-grid">
-            <div class="stat-box pending">
-                <h3>Pending Approval</h3>
+            <div class="stat-box pending" onclick="window.location.href='?status=pending'" style="cursor:pointer;"
+                title="Filter by Pending">
                 <div class="number"><?php echo $totalPending; ?></div>
+                <h3>Pending Approval</h3>
             </div>
-            <div class="stat-box approved">
-                <h3>Approved</h3>
+            <div class="stat-box approved" onclick="window.location.href='?status=approved'" style="cursor:pointer;"
+                title="Filter by Approved">
                 <div class="number"><?php echo $totalApproved; ?></div>
+                <h3>Approved</h3>
             </div>
-            <div class="stat-box completed">
-                <h3>Received</h3>
+            <div class="stat-box completed" onclick="window.location.href='?status=completed'" style="cursor:pointer;"
+                title="Filter by Completed">
                 <div class="number"><?php echo $totalReceived; ?></div>
+                <h3>Received</h3>
             </div>
             <div class="stat-box value">
-                <h3>Outstanding Purchase Value</h3>
                 <div class="number">₱<?php echo number_format($totalValue, 2); ?></div>
+                <h3>Outstanding Purchase Value</h3>
             </div>
         </div>
 
-        <!-- Filter Tabs -->
-        <div class="filter-tabs">
-            <button class="filter-tab <?php echo $filter_status == 'all' ? 'active' : ''; ?>"
-                onclick="window.location.href='?status=all'">
-                All Orders
-            </button>
-            <button class="filter-tab <?php echo $filter_status == 'pending' ? 'active' : ''; ?>"
-                onclick="window.location.href='?status=pending'">
-                Pending
-            </button>
-            <button class="filter-tab <?php echo $filter_status == 'approved' ? 'active' : ''; ?>"
-                onclick="window.location.href='?status=approved'">
-                Approved
-            </button>
-            <button class="filter-tab <?php echo $filter_status == 'received' ? 'active' : ''; ?>"
-                onclick="window.location.href='?status=received'">
-                Received
-            </button>
-            <button class="filter-tab <?php echo $filter_status == 'cancelled' ? 'active' : ''; ?>"
-                onclick="window.location.href='?status=cancelled'">
-                Cancelled
-            </button>
-            <button class="filter-tab <?php echo $filter_status == 'rejected' ? 'active' : ''; ?>"
-                onclick="window.location.href='?status=rejected'">
-                Rejected
-            </button>
-        </div>
+        <h2 class="section-title"><i class="fas fa-file-invoice"></i> Orders List &amp; Management</h2>
 
-        <!-- Search -->
-        <form method="GET" action="">
-            <input type="hidden" name="status" value="<?php echo htmlspecialchars($filter_status); ?>">
-
-            <div class="filters po-filters-container">
-
-                <!-- LEFT SIDE -->
-                <div class="po-filters-left">
-                    <div class="filter-group">
-                        <label>Search</label>
-                        <input type="text" name="search" placeholder="PO number, product name, brand, supplier..."
-                            value="<?php echo htmlspecialchars($search); ?>">
-                    </div>
-
+        <!-- Purchase Order Filters & Action Bar -->
+        <div class="user-toolbar po-actions-row">
+            <form method="GET" action="purchase_orders.php" class="user-filter-controls" style="margin: 0;">
+                <?php if (!empty($search)): ?>
+                    <input type="hidden" name="search" value="<?php echo htmlspecialchars($search); ?>">
+                <?php endif; ?>
+                <div class="user-filter-group">
+                    <label for="po-filter-status">Status</label>
+                    <select id="po-filter-status" name="status" onchange="this.form.submit()">
+                        <option value="all" <?php echo $filter_status === 'all' ? 'selected' : ''; ?>>All Status</option>
+                        <option value="pending" <?php echo $filter_status === 'pending' ? 'selected' : ''; ?>>Pending</option>
+                        <option value="approved" <?php echo $filter_status === 'approved' ? 'selected' : ''; ?>>Approved</option>
+                        <option value="received" <?php echo $filter_status === 'received' ? 'selected' : ''; ?>>Received</option>
+                        <option value="cancelled" <?php echo $filter_status === 'cancelled' ? 'selected' : ''; ?>>Cancelled</option>
+                        <option value="rejected" <?php echo $filter_status === 'rejected' ? 'selected' : ''; ?>>Rejected</option>
+                    </select>
                 </div>
-
-                <!-- RIGHT SIDE -->
-                <div>
-                    <button type="button" onclick="openRequestModal()" class="btn btn-primary">
-                        <i class="fas fa-plus-circle"></i> Request Purchase Order
-                    </button>
-                </div>
-
+            </form>
+            <div class="user-toolbar-actions">
+                <button type="button" onclick="openRequestModal()" class="btn btn-primary">
+                    <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z"/></svg> Request Purchase Order
+                </button>
             </div>
-        </form>
+        </div>
 
 
         <!-- Purchase Orders & Quick Request Unified Card Container -->
         <div class="po-table-card">
             <?php if (count($purchase_orders) > 0): ?>
-                    <div class="po-table-wrap">
-                        <table>
-                            <colgroup>
-                                <col />
-                                <col />
-                                <col />
-                                <col />
-                                <col />
-                                <col />
-                                <col />
-                                <col />
-                                <col />
-                            </colgroup>
-                            <thead>
-                                <tr>
-                                    <th>PO #</th>
-                                    <th>Product</th>
-                                    <th>Supplier</th>
-                                    <th style="text-align:center;">Qty (Ord/Rec)</th>
-                                    <th>Total Cost</th>
-                                    <th>Users</th>
-                                    <th>Date</th>
-                                    <th>Status</th>
-                                    <th style="text-align:center;">Actions</th>
+                <div class="po-table-wrap">
+                    <table>
+                        <colgroup>
+                            <col />
+                            <col />
+                            <col />
+                            <col />
+                            <col />
+                            <col />
+                            <col />
+                            <col />
+                            <col />
+                        </colgroup>
+                        <thead>
+                            <tr>
+                                <th>PO #</th>
+                                <th>Product</th>
+                                <th>Supplier</th>
+                                <th style="text-align:center;">Qty (Ord/Rec)</th>
+                                <th>Total Cost</th>
+                                <th>Users</th>
+                                <th>Date</th>
+                                <th>Status</th>
+                                <th style="text-align:center;">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <?php foreach ($purchase_orders as $po): ?>
+                                <tr onclick="viewPODetails(<?php echo $po['Purchase_Order_ID']; ?>)" style="cursor: pointer;"
+                                    class="hover-row">
+                                    <td style="white-space: nowrap;"><strong
+                                            style="letter-spacing:-0.02em; font-size:11px;"><?php echo htmlspecialchars($po['PO_Number']); ?></strong>
+                                    </td>
+                                    <td>
+                                        <div class="po-table-product" style="line-height:1.2;">
+                                            <strong
+                                                style="font-size:11px; display:inline-block; font-weight:700; color:var(--text-primary);"><?php echo htmlspecialchars(trim($po['Brand'] . ' ' . $po['Product_Name'])); ?></strong>
+                                            <div
+                                                style="font-size:9.5px; color:var(--text-secondary); display:flex; align-items:center; gap:4px; margin-top:2px; flex-wrap:nowrap;">
+                                                <span class="stock-badge stock-good"
+                                                    style="font-size:8.5px; padding:0px 4px; white-space:nowrap;"><?php echo htmlspecialchars($po['SKU']); ?></span>
+                                                <span
+                                                    style="white-space:nowrap;"><?php echo htmlspecialchars($po['Size'] . $po['Size_Unit'] . ' / ' . $po['Color_Name']); ?></span>
+                                                <?php if (strtolower($po['Size'] ?? '') === 'assorted' || strtolower($po['Color_Name'] ?? '') === 'assorted'): ?>
+                                                    <span
+                                                        style="font-size:0.58rem; font-weight:700; color:#f39c12; background:rgba(243,156,18,0.15); border:1px solid rgba(243,156,18,0.35); padding:0px 3px; border-radius:4px; white-space:nowrap;">
+                                                        <i class="fas fa-palette" style="margin-right:2px;"></i>Assorted
+                                                    </span>
+                                                <?php endif; ?>
+                                            </div>
+                                        </div>
+                                    </td>
+                                    <td>
+                                        <strong
+                                            style="font-size:10.5px; display:block; font-weight:700;"><?php echo htmlspecialchars($po['Supplier_Name']); ?></strong>
+                                    </td>
+                                    <td style="text-align:center;">
+                                        <strong
+                                            style="color:var(--text-primary);"><?php echo floatval($po['Quantity_Ordered']); ?></strong>
+                                        <span style="color:var(--text-secondary); font-size:10px;">/</span>
+                                        <strong
+                                            style="color:#2ecc71;"><?php echo floatval($po['Quantity_Received']); ?></strong>
+                                    </td>
+                                    <td><strong>₱<?php echo number_format($po['Total_Cost'], 2); ?></strong></td>
+                                    <td>
+                                        <div style="font-size:9.5px; line-height:1.3;">
+                                            <div><span style="color:var(--text-secondary);">Req:</span>
+                                                <strong><?php echo htmlspecialchars($po['Requested_By']); ?></strong>
+                                            </div>
+                                            <?php if (!empty($po['Approved_By_Name']) && $po['Approved_By_Name'] !== '-'): ?>
+                                                <div><span style="color:var(--text-secondary);">Proc:</span>
+                                                    <?php echo htmlspecialchars($po['Approved_By_Name']); ?></div>
+                                            <?php endif; ?>
+                                            <?php if ($po['Status'] == 'RECEIVED' && !empty($po['Received_By_Name']) && $po['Received_By_Name'] !== '-'): ?>
+                                                <div><span style="color:var(--text-secondary);">Rec:</span>
+                                                    <?php echo htmlspecialchars($po['Received_By_Name']); ?></div>
+                                            <?php endif; ?>
+                                        </div>
+                                    </td>
+                                    <td style="font-size:10px;"><?php echo date('M d', strtotime($po['Order_Date'])); ?></td>
+                                    <td style="white-space:nowrap;">
+                                        <?php
+                                        $statusClass = '';
+                                        switch ($po['Status']) {
+                                            case 'PENDING':
+                                                $statusClass = 'status-pending';
+                                                break;
+                                            case 'APPROVED':
+                                                $statusClass = 'status-badge';
+                                                break;
+                                            case 'RECEIVED':
+                                                $statusClass = 'status-completed';
+                                                break;
+                                            case 'REJECTED':
+                                                $statusClass = 'status-inactive';
+                                                break;
+                                            case 'CANCELLED':
+                                                $statusClass = 'status-inactive';
+                                                break;
+                                        }
+                                        ?>
+                                        <span class="status-badge <?php echo $statusClass; ?>"
+                                            style="font-size:9.5px; padding:2px 6px;">
+                                            <?php echo $po['Status']; ?>
+                                        </span>
+                                    </td>
+                                    <td onclick="event.stopPropagation();" style="white-space:nowrap;">
+                                        <div class="action-btns"
+                                            style="display: flex; gap: 5px; flex-wrap: nowrap; align-items:center;">
+                                            <?php if ($po['Status'] == 'PENDING'): ?>
+                                                <?php if ($Role == 'ADMIN'): ?>
+                                                    <button class="btn-po-action btn-po-approve" data-tooltip="Approve"
+                                                        onclick="approvePO(<?php echo $po['Purchase_Order_ID']; ?>, '<?php echo $po['PO_Number']; ?>')">
+                                                        <i class="fas fa-check"></i>
+                                                    </button>
+                                                    <button class="btn-po-action btn-po-reject" data-tooltip="Reject"
+                                                        onclick="rejectPO(<?php echo $po['Purchase_Order_ID']; ?>, '<?php echo $po['PO_Number']; ?>')">
+                                                        <i class="fas fa-times"></i>
+                                                    </button>
+                                                <?php endif; ?>
+
+                                                <?php if ($po['User_ID'] == $User_id || $Role == 'ADMIN'): ?>
+                                                    <button class="btn-po-action btn-po-cancel" data-tooltip="Cancel"
+                                                        onclick="cancelPO(<?php echo $po['Purchase_Order_ID']; ?>, '<?php echo $po['PO_Number']; ?>')">
+                                                        <i class="fas fa-ban"></i>
+                                                    </button>
+                                                <?php endif; ?>
+
+                                            <?php elseif ($po['Status'] == 'APPROVED' && ($Role == 'ADMIN' || $Role == 'INVENTORY_STAFF')): ?>
+                                                <button class="btn-po-action btn-po-receive" data-tooltip="Receive Stock"
+                                                    onclick="openReceiveModal('<?php echo $po['PO_Number']; ?>')">
+                                                    <i class="fas fa-box-open"></i>
+                                                </button>
+                                            <?php endif; ?>
+                                        </div>
+                                    </td>
                                 </tr>
-                            </thead>
-                            <tbody>
-                                <?php foreach ($purchase_orders as $po): ?>
-                                        <tr onclick="viewPODetails(<?php echo $po['Purchase_Order_ID']; ?>)" style="cursor: pointer;"
-                                            class="hover-row">
-                                            <td style="white-space: nowrap;"><strong
-                                                    style="letter-spacing:-0.02em; font-size:11px;"><?php echo htmlspecialchars($po['PO_Number']); ?></strong>
-                                            </td>
-                                            <td>
-                                                <div class="po-table-product" style="line-height:1.2;">
-                                                    <strong
-                                                        style="font-size:11px; display:inline-block; font-weight:700; color:var(--text-primary);"><?php echo htmlspecialchars(trim($po['Brand'] . ' ' . $po['Product_Name'])); ?></strong>
-                                                    <div
-                                                        style="font-size:9.5px; color:var(--text-secondary); display:flex; align-items:center; gap:4px; margin-top:2px; flex-wrap:nowrap;">
-                                                        <span class="stock-badge stock-good"
-                                                            style="font-size:8.5px; padding:0px 4px; white-space:nowrap;"><?php echo htmlspecialchars($po['SKU']); ?></span>
-                                                        <span
-                                                            style="white-space:nowrap;"><?php echo htmlspecialchars($po['Size'] . $po['Size_Unit'] . ' / ' . $po['Color_Name']); ?></span>
-                                                        <?php if (strtolower($po['Size'] ?? '') === 'assorted' || strtolower($po['Color_Name'] ?? '') === 'assorted'): ?>
-                                                                <span
-                                                                    style="font-size:0.58rem; font-weight:700; color:#f39c12; background:rgba(243,156,18,0.15); border:1px solid rgba(243,156,18,0.35); padding:0px 3px; border-radius:4px; white-space:nowrap;">
-                                                                    <i class="fas fa-palette" style="margin-right:2px;"></i>Assorted
-                                                                </span>
-                                                        <?php endif; ?>
-                                                    </div>
-                                                </div>
-                                            </td>
-                                            <td>
-                                                <strong
-                                                    style="font-size:10.5px; display:block; font-weight:700;"><?php echo htmlspecialchars($po['Supplier_Name']); ?></strong>
-                                            </td>
-                                            <td style="text-align:center;">
-                                                <strong
-                                                    style="color:var(--text-primary);"><?php echo floatval($po['Quantity_Ordered']); ?></strong>
-                                                <span style="color:var(--text-secondary); font-size:10px;">/</span>
-                                                <strong
-                                                    style="color:#2ecc71;"><?php echo floatval($po['Quantity_Received']); ?></strong>
-                                            </td>
-                                            <td><strong>₱<?php echo number_format($po['Total_Cost'], 2); ?></strong></td>
-                                            <td>
-                                                <div style="font-size:9.5px; line-height:1.3;">
-                                                            <div><span style="color:var(--text-secondary);">Req:</span>
-                                                                <strong><?php echo htmlspecialchars($po['Requested_By']); ?></strong>
-                                                            </div>
-                                                            <?php if (!empty($po['Approved_By_Name']) && $po['Approved_By_Name'] !== '-'): ?>
-                                                                        <div><span style="color:var(--text-secondary);">Proc:</span>
-                                                                            <?php echo htmlspecialchars($po['Approved_By_Name']); ?></div>
-                                                            <?php endif; ?>
-                                                            <?php if ($po['Status'] == 'RECEIVED' && !empty($po['Received_By_Name']) && $po['Received_By_Name'] !== '-'): ?>
-                                                                        <div><span style="color:var(--text-secondary);">Rec:</span>
-                                                                            <?php echo htmlspecialchars($po['Received_By_Name']); ?></div>
-                                                            <?php endif; ?>
-                                                        </div>
-                                                    </td>
-                                                    <td style="font-size:10px;"><?php echo date('M d', strtotime($po['Order_Date'])); ?></td>
-                                                    <td style="white-space:nowrap;">
-                                                        <?php
-                                                        $statusClass = '';
-                                                        switch ($po['Status']) {
-                                                            case 'PENDING':
-                                                                $statusClass = 'status-pending';
-                                                                break;
-                                                            case 'APPROVED':
-                                                                $statusClass = 'status-badge';
-                                                                break;
-                                                            case 'RECEIVED':
-                                                                $statusClass = 'status-completed';
-                                                                break;
-                                                            case 'REJECTED':
-                                                                $statusClass = 'status-inactive';
-                                                                break;
-                                                            case 'CANCELLED':
-                                                                $statusClass = 'status-inactive';
-                                                                break;
-                                                        }
-                                                        ?>
-                                                        <span class="status-badge <?php echo $statusClass; ?>"
-                                                            style="font-size:9.5px; padding:2px 6px;">
-                                                            <?php echo $po['Status']; ?>
-                                                        </span>
-                                                    </td>
-                                                    <td onclick="event.stopPropagation();" style="white-space:nowrap;">
-                                                        <div class="action-btns"
-                                                            style="display: flex; gap: 5px; flex-wrap: nowrap; align-items:center;">
-                                                            <?php if ($po['Status'] == 'PENDING'): ?>
-                                                                        <?php if ($Role == 'ADMIN'): ?>
-                                                                                    <button class="btn-po-action btn-po-approve" data-tooltip="Approve"
-                                                                                        onclick="approvePO(<?php echo $po['Purchase_Order_ID']; ?>, '<?php echo $po['PO_Number']; ?>')">
-                                                                                        <i class="fas fa-check"></i>
-                                                                                    </button>
-                                                                                    <button class="btn-po-action btn-po-reject" data-tooltip="Reject"
-                                                                                        onclick="rejectPO(<?php echo $po['Purchase_Order_ID']; ?>, '<?php echo $po['PO_Number']; ?>')">
-                                                                                        <i class="fas fa-times"></i>
-                                                                                    </button>
-                                                                        <?php endif; ?>
-
-                                                                        <?php if ($po['User_ID'] == $User_id || $Role == 'ADMIN'): ?>
-                                                                                    <button class="btn-po-action btn-po-cancel" data-tooltip="Cancel"
-                                                                                        onclick="cancelPO(<?php echo $po['Purchase_Order_ID']; ?>, '<?php echo $po['PO_Number']; ?>')">
-                                                                                        <i class="fas fa-ban"></i>
-                                                                                    </button>
-                                                                        <?php endif; ?>
-
-                                                            <?php elseif ($po['Status'] == 'APPROVED' && ($Role == 'ADMIN' || $Role == 'INVENTORY_STAFF')): ?>
-                                                                        <button class="btn-po-action btn-po-receive" data-tooltip="Receive Stock"
-                                                                            onclick="openReceiveModal('<?php echo $po['PO_Number']; ?>')">
-                                                                            <i class="fas fa-box-open"></i>
-                                                                        </button>
-                                                            <?php endif; ?>
-                                                        </div>
-                                                    </td>
-                                                </tr>
-                                    <?php endforeach; ?>
-                                </tbody>
-                            </table>
-                        </div>
+                            <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                </div>
             <?php else: ?>
-                        <div class="empty-state" style="padding: 40px 20px; text-align: center;">
-                            <i class="fas fa-file-invoice"
-                                style="font-size: 2.5rem; opacity: 0.3; margin-bottom: 12px; display: block;"></i>
-                            <h3 style="margin: 0 0 6px;">No Purchase Orders Found</h3>
-                            <p style="color: var(--text-secondary); margin: 0;">Start by creating a purchase order request above.
-                            </p>
-                        </div>
+                <div class="empty-state" style="padding: 40px 20px; text-align: center;">
+                    <i class="fas fa-file-invoice"
+                        style="font-size: 2.5rem; opacity: 0.3; margin-bottom: 12px; display: block;"></i>
+                    <h3 style="margin: 0 0 6px;">No Purchase Orders Found</h3>
+                    <p style="color: var(--text-secondary); margin: 0;">Start by creating a purchase order request above.
+                    </p>
+                </div>
             <?php endif; ?>
 
             <!-- Low Stock Quick Request Division Bar -->
             <?php if (count($lowStockItems) > 0 && ($Role == 'INVENTORY_STAFF' || $Role == 'ADMIN')): ?>
-                        <div class="po-section-division" id="low-stock-section">
-                            <h3>
-                                <i class="fas fa-exclamation-triangle" style="color: #f39c12;"></i>
-                                Low Stock Items – Quick Request
-                            </h3>
-                            <span
-                                style="font-size: 0.75rem; font-weight: 700; color: #e67e22; background: rgba(230, 126, 34, 0.15); padding: 4px 12px; border-radius: 20px;">
-                                <?php echo count($lowStockItems); ?> Items Need Restock
-                            </span>
-                        </div>
-                        <div class="po-table-wrap" style="max-height: 350px;">
-                            <table>
-                                <thead>
-                                    <tr>
-                                        <th>SKU</th>
-                                        <th>Product</th>
-                                        <th>Variant</th>
-                                        <th>Current Stock</th>
-                                        <th>Quick Action</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    <?php foreach ($lowStockItems as $item): ?>
-                                                <tr>
-                                                    <td><strong><?php echo htmlspecialchars($item['SKU']); ?></strong></td>
-                                                    <td>
-                                                        <strong><?php echo htmlspecialchars($item['Brand']); ?></strong><br>
-                                                        <small><?php echo htmlspecialchars($item['Product_Name']); ?></small>
-                                                    </td>
-                                                    <td><?php echo htmlspecialchars($item['Size'] . $item['Size_Unit'] . ' / ' . $item['Color_Name']); ?>
-                                                    </td>
-                                                    <td>
-                                                        <span
-                                                            class="stock-badge <?php echo $item['Quantity_In_Stock'] == 0 ? 'stock-out' : 'stock-low'; ?>">
-                                                            <?php echo $item['Quantity_In_Stock']; ?> units
-                                                        </span>
-                                                    </td>
-                                                    <td>
-                                                        <button class="btn btn-sm btn-warning"
-                                                            onclick="quickRequestPO(<?php echo $item['Variant_ID']; ?>, '<?php echo htmlspecialchars($item['Product_Name']); ?>', <?php echo $item['Cost_Price']; ?>)">
-                                                            <i class="fas fa-shopping-cart"></i> Request PO
-                                                        </button>
-                                                    </td>
-                                                </tr>
-                                    <?php endforeach; ?>
-                                </tbody>
-                            </table>
-                        </div>
+                <div class="po-section-division" id="low-stock-section">
+                    <h3>
+                        <i class="fas fa-exclamation-triangle" style="color: #c11b17;"></i>
+                        Low Stock Items – Quick Request
+                    </h3>
+                    <span
+                        style="font-size: 0.75rem; font-weight: 700; color: #c11b17; background: rgba(193, 27, 23, 0.15); padding: 4px 12px; border-radius: 20px;">
+                        <?php echo count($lowStockItems); ?> Items Need Restock
+                    </span>
+                </div>
+                <div class="po-table-wrap po-low-stock-wrap" style="max-height: 380px; overflow-x: auto; overflow-y: auto; padding-bottom: 8px;">
+                    <table style="width: 100%; min-width: 680px; table-layout: auto; border-collapse: collapse;">
+                        <thead>
+                            <tr>
+                                <th style="width: 15%;">SKU</th>
+                                <th style="width: 32%;">Product</th>
+                                <th style="width: 23%;">Variant</th>
+                                <th style="width: 15%;">Current Stock</th>
+                                <th style="width: 15%; text-align: center;">Quick Action</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <?php foreach ($lowStockItems as $item): ?>
+                                <tr>
+                                    <td><strong><?php echo htmlspecialchars($item['SKU']); ?></strong></td>
+                                    <td>
+                                        <strong><?php echo htmlspecialchars($item['Brand']); ?></strong><br>
+                                        <small><?php echo htmlspecialchars($item['Product_Name']); ?></small>
+                                    </td>
+                                    <td><?php echo htmlspecialchars($item['Size'] . $item['Size_Unit'] . ' / ' . $item['Color_Name']); ?>
+                                    </td>
+                                    <td>
+                                        <span
+                                            class="stock-badge <?php echo $item['Quantity_In_Stock'] == 0 ? 'stock-out' : 'stock-low'; ?>">
+                                            <?php echo $item['Quantity_In_Stock']; ?> units
+                                        </span>
+                                    </td>
+                                    <td>
+                                        <button class="btn btn-sm btn-danger"
+                                            onclick="quickRequestPO(<?php echo $item['Variant_ID']; ?>, '<?php echo htmlspecialchars($item['Product_Name']); ?>', <?php echo $item['Cost_Price']; ?>)">
+                                            <i class="fas fa-shopping-cart"></i> Request PO
+                                        </button>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                </div>
             <?php endif; ?>
         </div>
 
     </div>
 
     <!-- REQUEST PO MODAL -->
-    <div id="requestModal" class="modal">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h2>Request Purchase Order</h2>
-                <span class="close" onclick="closeRequestModal()">&times;</span>
+    <div id="requestModal" class="modal"
+        style="display:none;align-items:center;justify-content:center;position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,0.75);backdrop-filter:blur(4px);padding:20px;overflow-y:auto;box-sizing:border-box;">
+        <div class="modal-content"
+            style="max-width:700px;width:95%;padding:14px 18px;max-height:82vh;overflow-y:auto;margin:auto;box-sizing:border-box;border-radius:12px;">
+            <div class="modal-header"
+                style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--border-color);">
+                <h2 style="margin:0;display:flex;align-items:center;gap:8px;font-size:1.15rem;">
+                    <i class="fas fa-file-signature" style="color:var(--primary-color);"></i>
+                    <span>Request Purchase Order</span>
+                </h2>
+                <span class="close" onclick="closeRequestModal()"
+                    style="line-height:1;font-size:1.35rem;">&times;</span>
             </div>
             <form id="poRequestForm" method="POST" action="" onsubmit="return validatePOForm()">
                 <input type="hidden" name="request_po" value="1">
@@ -2435,75 +2761,107 @@ try {
 
                 <!-- Client-side Validation Error Container -->
                 <div id="po_modal_error"
-                    style="display: none; background: #fee2e2; border: 1px solid #fca5a5; color: #b91c1c; padding: 12px 15px; border-radius: 8px; margin-bottom: 20px; font-size: 0.9rem; font-weight: 500;">
+                    style="display:none;background:#fee2e2;border:1px solid #fca5a5;color:#b91c1c;padding:8px 14px;border-radius:6px;margin-bottom:10px;font-size:0.85rem;font-weight:500;">
                 </div>
 
-                <div class="form-group">
-                    <label>Select Product Variant *</label>
-                    <select name="variant_id" id="variant_select" onchange="toggleQuickAddProduct(this)">
-                        <option value="">Choose a variant...</option>
-                        <option value="new" style="font-weight: bold; color: var(--primary-color);">[+] Add New Product
-                        </option>
-                        <?php foreach ($variants as $v): ?>
-                                    <option value="<?php echo $v['Variant_ID']; ?>" data-cost="<?php echo $v['Cost_Price']; ?>"
-                                        data-sku="<?php echo $v['SKU']; ?>"
-                                        data-stock="<?php echo $v['Quantity_In_Stock'] ?? 0; ?>">
-                                        <?php echo htmlspecialchars($v['Brand'] . ' - ' . $v['Product_Name'] . ' (' . $v['SKU'] . ') - Stock: ' . ($v['Quantity_In_Stock'] ?? 0)); ?>
-                                    </option>
-                                    <?php
-                        endforeach; ?>
-                    </select>
-                </div>
+                <div class="po-modal-scrollarea">
 
-                <!-- Quick Add Product Fields -->
-                <div id="quick_add_product_fields"
-                    style="display: none; background: var(--bg-secondary); padding: 15px; border-radius: 8px; margin-bottom: 20px; border: 1px solid var(--border-color);">
-                    <h4 style="margin-top: 0; margin-bottom: 10px; font-size: 0.9rem; color: var(--primary-color);">New
-                        Product Details</h4>
-                    <div class="form-row">
-                        <div class="form-group">
-                            <label>Product Name *</label>
-                            <input type="text" id="new_product_name" name="new_product_name"
-                                placeholder="e.g. Jordan 1 Retro">
-                        </div>
-                        <div class="form-group">
-                            <label>Brand *</label>
-                            <input type="text" id="new_product_brand" name="new_product_brand" placeholder="e.g. Nike">
-                        </div>
-                    </div>
-                    <div class="form-group">
-                        <label>Category *</label>
-                        <select id="new_product_category_id" name="new_product_category_id"
-                            onchange="handleCategoryAutoFillSize(this)">
-                            <option value="">Select Category</option>
-                            <?php foreach ($categories as $cat): ?>
-                                        <option value="<?php echo $cat['Category_ID']; ?>">
-                                            <?php echo htmlspecialchars($cat['Category_Name']); ?>
-                                        </option>
+                <!-- Row 1: Product Variant & Supplier -->
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label
+                            style="font-size:11px;text-transform:uppercase;font-weight:700;letter-spacing:0.04em;margin-bottom:5px;display:block;">Select
+                            Product Variant *</label>
+                        <select name="variant_id" id="variant_select" onchange="toggleQuickAddProduct(this)"
+                            style="height:36px;font-size:0.88rem;padding:4px 10px;">
+                            <option value="">Choose a variant...</option>
+                            <option value="new" style="font-weight: bold; color: var(--primary-color);">[+] Add New
+                                Product</option>
+                            <?php foreach ($variants as $v): ?>
+                                <option value="<?php echo $v['Variant_ID']; ?>" data-cost="<?php echo $v['Cost_Price']; ?>"
+                                    data-sku="<?php echo $v['SKU']; ?>"
+                                    data-stock="<?php echo $v['Quantity_In_Stock'] ?? 0; ?>">
+                                    <?php echo htmlspecialchars($v['Brand'] . ' - ' . $v['Product_Name'] . ' (' . $v['SKU'] . ') - Stock: ' . ($v['Quantity_In_Stock'] ?? 0)); ?>
+                                </option>
                             <?php endforeach; ?>
                         </select>
                     </div>
-                    <div class="form-row" style="margin-top: 15px;">
-                        <div class="form-group">
-                            <label>Color *</label>
-                            <div style="display: flex; gap: 8px;">
+
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label
+                            style="font-size:11px;text-transform:uppercase;font-weight:700;letter-spacing:0.04em;margin-bottom:5px;display:block;">Supplier
+                            *</label>
+                        <select name="supplier_id" id="supplier_select" required onchange="toggleQuickAddSupplier(this)"
+                            style="height:36px;font-size:0.88rem;padding:4px 10px;">
+                            <option value="">Choose a supplier...</option>
+                            <option value="new" style="font-weight: bold; color: var(--primary-color);">[+] Add New
+                                Supplier</option>
+                            <?php foreach ($suppliers as $s): ?>
+                                <option value="<?php echo $s['Supplier_ID']; ?>">
+                                    <?php echo htmlspecialchars($s['Supplier_Name'] . ' - ' . $s['Contact_Number']); ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                </div>
+
+                <!-- Quick Add Product Fields (Hidden by default) -->
+                <div id="quick_add_product_fields"
+                    style="display:none;background:var(--bg-secondary);padding:12px 14px;border-radius:8px;margin-bottom:12px;border:1px solid var(--border-color);">
+                    <h4 style="margin-top:0;margin-bottom:10px;font-size:0.88rem;color:var(--primary-color);">New
+                        Product Details</h4>
+                    <div class="form-row" style="margin-bottom:8px;">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label style="font-size:11px;text-transform:uppercase;font-weight:700;">Product Name
+                                *</label>
+                            <input type="text" id="new_product_name" name="new_product_name"
+                                placeholder="e.g. Jordan 1 Retro" style="height:34px;font-size:0.85rem;">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label style="font-size:11px;text-transform:uppercase;font-weight:700;">Brand *</label>
+                            <input type="text" id="new_product_brand" name="new_product_brand" placeholder="e.g. Nike"
+                                style="height:34px;font-size:0.85rem;">
+                        </div>
+                    </div>
+                    <div class="form-group" style="margin-bottom:8px;">
+                        <label style="font-size:11px;text-transform:uppercase;font-weight:700;">Category *</label>
+                        <select id="new_product_category_id" name="new_product_category_id"
+                            onchange="toggleNewCategoryInput(this); handleCategoryAutoFillSize(this)" style="height:34px;font-size:0.85rem;">
+                            <option value="">Select Category</option>
+                            <?php foreach ($categories as $cat): ?>
+                                <option value="<?php echo $cat['Category_ID']; ?>">
+                                    <?php echo htmlspecialchars($cat['Category_Name']); ?>
+                                </option>
+                            <?php endforeach; ?>
+                            <option value="new">+ Add New Category</option>
+                        </select>
+                        <input type="text" id="new_product_category_name" name="new_product_category_name"
+                            placeholder="Enter category name" oninput="handleCategoryAutoFillSize(document.getElementById('new_product_category_id'))"
+                            onblur="resolveExistingPOCategory(this)"
+                            style="display:none;height:34px;font-size:0.85rem;margin-top:6px;">
+                        <small id="new_product_category_status" style="display:none;font-size:10px;margin-top:2px;"></small>
+                    </div>
+                    <div class="form-row">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label style="font-size:11px;text-transform:uppercase;font-weight:700;">Color *</label>
+                            <div style="display:flex;gap:6px;">
                                 <input type="text" id="new_product_color" name="new_product_color"
-                                    placeholder="e.g. Black/White" style="flex: 1;">
+                                    placeholder="e.g. Black/White" style="flex:1;height:34px;font-size:0.85rem;">
                                 <button type="button" class="btn btn-sm btn-secondary"
                                     onclick="document.getElementById('new_product_color').value='Assorted'"
-                                    style="padding: 10px; white-space: nowrap; font-size: 13px;">
+                                    style="padding:0 10px;white-space:nowrap;font-size:12px;height:34px;">
                                     <i class="fas fa-palette"></i> Assorted
                                 </button>
                             </div>
                         </div>
-                        <div class="form-group">
-                            <label>Size *</label>
-                            <div style="display: flex; gap: 8px;">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label style="font-size:11px;text-transform:uppercase;font-weight:700;">Size *</label>
+                            <div style="display:flex;gap:6px;">
                                 <input type="text" id="new_product_size" name="new_product_size" placeholder="e.g. 10.5"
-                                    style="flex: 1;">
+                                    style="flex:1;height:34px;font-size:0.85rem;">
                                 <button type="button" class="btn btn-sm btn-secondary"
                                     onclick="document.getElementById('new_product_size').value='Assorted'"
-                                    style="padding: 10px; white-space: nowrap; font-size: 13px;">
+                                    style="padding:0 10px;white-space:nowrap;font-size:12px;height:34px;">
                                     <i class="fas fa-random"></i> Assorted
                                 </button>
                             </div>
@@ -2511,96 +2869,105 @@ try {
                     </div>
                 </div>
 
-                <div class="form-group">
-                    <label>Supplier *</label>
-                    <select name="supplier_id" id="supplier_select" required onchange="toggleQuickAddSupplier(this)">
-                        <option value="">Choose a supplier...</option>
-                        <option value="new" style="font-weight: bold; color: var(--primary-color);">[+] Add New Supplier
-                        </option>
-                        <?php foreach ($suppliers as $s): ?>
-                                    <option value="<?php echo $s['Supplier_ID']; ?>">
-                                        <?php echo htmlspecialchars($s['Supplier_Name'] . ' - ' . $s['Contact_Number']); ?>
-                                    </option>
-                                    <?php
-                        endforeach; ?>
-                    </select>
-                </div>
-
-                <!-- Quick Add Supplier Fields -->
+                <!-- Quick Add Supplier Fields (Hidden by default) -->
                 <div id="quick_add_supplier_fields"
-                    style="display: none; background: var(--bg-secondary); padding: 15px; border-radius: 8px; margin-bottom: 20px; border: 1px solid var(--border-color);">
-                    <h4 style="margin-top: 0; margin-bottom: 10px; font-size: 0.9rem; color: var(--primary-color);">New
+                    style="display:none;background:var(--bg-secondary);padding:12px 14px;border-radius:8px;margin-bottom:12px;border:1px solid var(--border-color);">
+                    <h4 style="margin-top:0;margin-bottom:10px;font-size:0.88rem;color:var(--primary-color);">New
                         Supplier Details</h4>
-                    <div class="form-group">
-                        <label>Supplier Name *</label>
-                        <input type="text" id="new_supplier_name" name="new_supplier_name" placeholder="Business Name">
+                    <div class="form-group" style="margin-bottom:8px;">
+                        <label style="font-size:11px;text-transform:uppercase;font-weight:700;">Supplier Name *</label>
+                        <input type="text" id="new_supplier_name" name="new_supplier_name" placeholder="Business Name" disabled
+                            style="height:34px;font-size:0.85rem;">
+                        <small id="new_supplier_name_status" style="display:block;min-height:14px;font-size:10px;margin-top:2px;"></small>
                     </div>
-                    <div class="form-row">
-                        <div class="form-group">
-                            <label>Contact Number</label>
-                            <input type="text" id="new_supplier_contact" name="new_supplier_contact">
+                    <div class="form-row" style="margin-bottom:8px;">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label style="font-size:11px;text-transform:uppercase;font-weight:700;">Contact Number *</label>
+                            <input type="text" id="new_supplier_contact" name="new_supplier_contact"
+                                inputmode="numeric" maxlength="12" pattern="639[0-9]{9}" disabled
+                                placeholder="639XXXXXXXXX"
+                                style="height:34px;font-size:0.85rem;">
+                            <small id="new_supplier_contact_status" style="display:block;min-height:14px;font-size:10px;margin-top:2px;"></small>
                         </div>
-                        <div class="form-group">
-                            <label>Email</label>
-                            <input type="email" id="new_supplier_email" name="new_supplier_email">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label style="font-size:11px;text-transform:uppercase;font-weight:700;">Email *</label>
+                            <input type="email" id="new_supplier_email" name="new_supplier_email"
+                                placeholder="Gmail or Yahoo address"
+                                disabled
+                                style="height:34px;font-size:0.85rem;">
+                            <small id="new_supplier_email_status" style="display:block;min-height:14px;font-size:10px;margin-top:2px;"></small>
                         </div>
                     </div>
-                    <div class="form-group">
-                        <label>Address</label>
-                        <textarea id="new_supplier_address" name="new_supplier_address" rows="2"></textarea>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label style="font-size:11px;text-transform:uppercase;font-weight:700;">Address *</label>
+                        <textarea id="new_supplier_address" name="new_supplier_address" rows="1"
+                            disabled
+                            style="font-size:0.85rem;height:34px;"></textarea>
                     </div>
                 </div>
 
-                <div class="form-row">
-                    <div class="form-group">
-                        <label>Quantity to Order *</label>
+                <!-- Row 2: Quantity, Cost Price, Expected Date -->
+                <div style="display:grid;grid-template-columns:1fr 1fr 1.2fr;gap:12px;margin-bottom:12px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label
+                            style="font-size:11px;text-transform:uppercase;font-weight:700;letter-spacing:0.04em;margin-bottom:5px;display:block;">Qty
+                            to Order *</label>
                         <input type="number" name="quantity" id="po_quantity" min="0.01" step="any"
-                            oninput="updateTotalCost()">
+                            oninput="updateTotalCost()" placeholder="Quantity"
+                            style="height:36px;font-size:0.88rem;padding:4px 10px;">
                     </div>
 
-                    <div class="form-group">
-                        <label>Cost Price per Unit *</label>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label
+                            style="font-size:11px;text-transform:uppercase;font-weight:700;letter-spacing:0.04em;margin-bottom:5px;display:block;">Cost
+                            Price / Unit *</label>
                         <input type="number" name="cost_price" id="cost_price" step="0.01" min="0"
-                            oninput="updateTotalCost()">
+                            oninput="updateTotalCost()" placeholder="0.00"
+                            style="height:36px;font-size:0.88rem;padding:4px 10px;">
+                    </div>
+
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label
+                            style="font-size:11px;text-transform:uppercase;font-weight:700;letter-spacing:0.04em;margin-bottom:5px;display:block;">Expected
+                            Delivery</label>
+                        <input type="date" name="expected_date" id="po_expected_date" min="<?php echo date('Y-m-d'); ?>"
+                            style="height:36px;font-size:0.88rem;padding:4px 10px;">
                     </div>
                 </div>
 
-                <div class="form-group">
-                    <label>Expected Delivery Date</label>
-                    <input type="date" name="expected_date" id="po_expected_date" min="<?php echo date('Y-m-d'); ?>">
-                </div>
-
+                <!-- PO Items (Cart) Table -->
                 <div class="po-cart-container"
-                    style="margin-top: 20px; border: 1px solid var(--border-color); border-radius: 8px; overflow: hidden;">
+                    style="margin-top:8px;border:1px solid var(--border-color);border-radius:8px;overflow:hidden;">
                     <div
-                        style="background: var(--bg-secondary); padding: 10px; font-weight: 600; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center;">
+                        style="background:var(--bg-secondary);padding:8px 12px;font-weight:600;font-size:0.88rem;border-bottom:1px solid var(--border-color);display:flex;justify-content:space-between;align-items:center;">
                         <span>PO Items (Cart)</span>
-                        <button type="button" onclick="addToPOCart()" class="btn btn-sm btn-secondary">
+                        <button type="button" onclick="addToPOCart()" class="btn btn-sm btn-secondary"
+                            style="height:28px;padding:0 10px;font-size:0.8rem;gap:5px;">
                             <i class="fas fa-plus"></i> Add to List
                         </button>
                     </div>
-                    <div style="max-height: 200px; overflow-y: auto;">
-                        <table class="po-cart-table" style="width: 100%; border-collapse: collapse; margin-bottom: 0;">
+                    <div style="max-height:160px;min-height:75px;overflow-y:auto;">
+                        <table class="po-cart-table"
+                            style="width:100%;border-collapse:collapse;margin-bottom:0;font-size:0.82rem;">
                             <thead>
-                                <tr style="background: var(--bg-hover); font-size: 0.85rem;">
-                                    <th style="padding: 8px;">Product/Variant</th>
-                                    <th style="padding: 8px; text-align: center;">Qty</th>
-                                    <th style="padding: 8px; text-align: right;">Cost</th>
-                                    <th style="padding: 8px; text-align: center;">Action</th>
+                                <tr style="background:var(--bg-hover);font-size:0.75rem;text-transform:uppercase;">
+                                    <th style="padding:6px 10px;text-align:left;">Product/Variant</th>
+                                    <th style="padding:6px 10px;text-align:center;width:70px;">Qty</th>
+                                    <th style="padding:6px 10px;text-align:right;width:100px;">Cost</th>
+                                    <th style="padding:6px 10px;text-align:center;width:50px;">Action</th>
                                 </tr>
                             </thead>
                             <tbody id="po_cart_body">
-                                <!-- Items will be added here via JS -->
                                 <tr>
                                     <td colspan="4"
-                                        style="text-align: center; color: var(--text-secondary); padding: 20px;">No
-                                        items added yet.</td>
+                                        style="text-align:center;color:var(--text-secondary);padding:16px;font-size:0.82rem;">
+                                        No items added yet.</td>
                                 </tr>
                             </tbody>
                         </table>
                     </div>
                     <div id="po_cart_footer"
-                        style="padding: 10px; background: var(--bg-secondary); border-top: 1px solid var(--border-color); text-align: right; display: none;">
+                        style="padding:8px 12px;background:var(--bg-secondary);border-top:1px solid var(--border-color);text-align:right;font-size:0.88rem;display:none;">
                         <strong>Total Batch Cost: ₱<span id="po_batch_total">0.00</span></strong>
                     </div>
                 </div>
@@ -2608,30 +2975,47 @@ try {
                 <!-- Hidden container for submitted array data -->
                 <div id="hidden_cart_inputs"></div>
 
-                <div class="form-group" style="margin-top: 15px;">
-                    <label>Shared Reason (Optional)</label>
-                    <textarea name="reason" rows="2" placeholder="Why is this batch needed?"></textarea>
+                <!-- Row 3: Shared Reason & Shared Notes -->
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px;margin-bottom:10px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label
+                            style="font-size:11px;text-transform:uppercase;font-weight:700;letter-spacing:0.04em;margin-bottom:4px;display:block;">Shared
+                            Reason (Optional)</label>
+                        <textarea name="reason" rows="2" placeholder="Why is this batch needed?"
+                            style="font-size:0.85rem;padding:6px 10px;height:44px;resize:vertical;"></textarea>
+                    </div>
+
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label
+                            style="font-size:11px;text-transform:uppercase;font-weight:700;letter-spacing:0.04em;margin-bottom:4px;display:block;">Shared
+                            Notes (Optional)</label>
+                        <textarea name="notes" rows="2" placeholder="Additional delivery notes..."
+                            style="font-size:0.85rem;padding:6px 10px;height:44px;resize:vertical;"></textarea>
+                    </div>
                 </div>
 
-                <div class="form-group">
-                    <label>Shared Notes (Optional)</label>
-                    <textarea name="notes" rows="2" placeholder="Additional delivery notes..."></textarea>
+                <div id="total_cost_display" class="po-total-cost-display" style="display:none;margin-top:6px;">
+                    <strong class="po-total-cost-value" style="font-size:0.88rem;">Total Cost: ₱<span
+                            id="total_cost_value">0.00</span></strong>
                 </div>
 
-                <div id="total_cost_display" class="po-total-cost-display" style="display: none;">
-                    <strong class="po-total-cost-value">Total Cost: ₱<span id="total_cost_value">0.00</span></strong>
                 </div>
 
-                <div class="form-group"
-                    style="margin-top: 15px; border-top: 1px solid var(--border-color); padding-top: 15px;">
-                    <label>Confirm with Password *</label>
-                    <input type="password" name="auth_password" required placeholder="Enter your password to confirm">
+                <!-- Row 4: Password & Submit Button -->
+                <div
+                    style="margin-top:12px;border-top:1px solid var(--border-color);padding-top:12px;display:grid;grid-template-columns:1.2fr 1fr;gap:12px;align-items:flex-end;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label
+                            style="font-size:11px;text-transform:uppercase;font-weight:700;letter-spacing:0.04em;margin-bottom:4px;display:block;">Confirm
+                            with Password *</label>
+                        <input type="password" name="auth_password" required placeholder="Enter your password"
+                            style="height:38px;font-size:0.88rem;padding:4px 10px;">
+                    </div>
+                    <button type="submit" id="submit_batch_po" class="btn btn-primary" onclick="renderPOCart()"
+                        style="height:38px;display:flex;align-items:center;justify-content:center;gap:8px;font-size:0.88rem;font-weight:600;margin:0;border-radius:6px;">
+                        <i class="fas fa-paper-plane"></i> Submit Batch Request
+                    </button>
                 </div>
-
-                <button type="submit" id="submit_batch_po" class="btn btn-primary" onclick="renderPOCart()"
-                    style="width: 100%; margin-top: 10px;">
-                    <i class="fas fa-paper-plane"></i> Submit Batch Request
-                </button>
             </form>
         </div>
     </div>
@@ -2652,100 +3036,90 @@ try {
 
 
     <!-- RECEIVE STOCK MODAL -->
-    <div id="receiveModal" class="modal">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h2 style="display: flex; align-items: center; gap: 8px;">
-                    <i class="fas fa-boxes" style="color: var(--accent-primary, #c11b17); font-size: 1.1rem;"></i>
-                    <span>Receive Stock</span>
-                </h2>
-                <span class="close" onclick="closeReceiveModal()">&times;</span>
+    <div id="receiveModal" class="modal"
+        style="display:none;align-items:center;justify-content:center;position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,0.75);backdrop-filter:blur(4px);padding:15px;overflow-y:auto;box-sizing:border-box;">
+        <div class="modal-content"
+            style="max-width:700px;width:95%;padding:10px 14px;max-height:86vh;overflow-y:auto;margin:auto;box-sizing:border-box;border-radius:12px;">
+            <div class="modal-header"
+                style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--border-color);">
+                <div style="display:flex;align-items:center;gap:10px;">
+                    <h2 style="margin:0;display:flex;align-items:center;gap:6px;font-size:1.05rem;">
+                        <i class="fas fa-boxes" style="color:var(--accent-primary, #c11b17);font-size:1rem;"></i>
+                        <span>Receive Stock</span>
+                    </h2>
+                    <span id="receive_po_number"
+                        style="font-size:0.8rem;color:var(--accent-primary);font-family:monospace;font-weight:700;background:rgba(193,27,23,0.1);padding:2px 8px;border-radius:4px;border:1px solid rgba(193,27,23,0.25);"></span>
+                </div>
+                <span class="close" onclick="closeReceiveModal()" style="line-height:1;font-size:1.3rem;">&times;</span>
             </div>
             <form id="poReceiveForm" method="POST" action="" onsubmit="return prepareReceiveSubmit()">
                 <input type="hidden" name="receive_stock" value="1">
                 <input type="hidden" name="po_id" id="receive_po_id">
 
-                <div
-                    style="display: flex; justify-content: space-between; align-items: center; background: var(--bg-primary, rgba(0,0,0,0.2)); padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border-color); margin-bottom: 12px;">
-                    <span
-                        style="font-size: 0.75rem; color: var(--text-secondary); font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;">PO
-                        NUMBER</span>
-                    <strong id="receive_po_number"
-                        style="font-size: 0.95rem; color: var(--accent-primary); font-family: monospace; letter-spacing: 0.03em;"></strong>
-                </div>
-
-                <div class="po-modal-stats-container">
-                    <div class="po-modal-stats-grid">
-                        <div>
-                            <div class="po-modal-stat-label">ORDERED</div>
-                            <div class="po-modal-stat-value ordered" id="receive_qty_ordered">0</div>
+                <div class="po-modal-stats-container" style="padding:8px 10px;margin:4px 0 8px;">
+                    <div class="po-modal-stats-grid" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;width:100%;">
+                        <div style="width:100%;box-sizing:border-box;padding:16px;min-height:100px;display:flex;flex-direction:column;justify-content:center;">
+                            <div class="po-modal-stat-label" style="font-size:10px;">ORDERED</div>
+                            <div class="po-modal-stat-value ordered" id="receive_qty_ordered"
+                                style="font-size:1.45rem;line-height:1.15;">0</div>
                         </div>
-                        <div>
-                            <div class="po-modal-stat-label">RECEIVED</div>
-                            <div class="po-modal-stat-value received" id="receive_qty_received">0</div>
+                        <div style="width:100%;box-sizing:border-box;padding:16px;min-height:100px;display:flex;flex-direction:column;justify-content:center;">
+                            <div class="po-modal-stat-label" style="font-size:10px;">RECEIVED</div>
+                            <div class="po-modal-stat-value received" id="receive_qty_received"
+                                style="font-size:1.45rem;line-height:1.15;">0</div>
                         </div>
-                        <div>
-                            <div class="po-modal-stat-label">REMAINING</div>
-                            <div class="po-modal-stat-value remaining" id="receive_qty_remaining">0</div>
+                        <div style="width:100%;box-sizing:border-box;padding:16px;min-height:100px;display:flex;flex-direction:column;justify-content:center;">
+                            <div class="po-modal-stat-label" style="font-size:10px;">REMAINING</div>
+                            <div class="po-modal-stat-value remaining" id="receive_qty_remaining"
+                                style="font-size:1.45rem;line-height:1.15;">0</div>
                         </div>
                     </div>
                 </div>
 
-                <div class="form-group">
-                    <label style="text-transform: uppercase; font-size: 11px; letter-spacing: 0.04em;">RIDER NAME <span
+                <div class="form-group" style="margin-bottom:6px;">
+                    <label style="text-transform:uppercase;font-size:10px;letter-spacing:0.04em;">RIDER NAME <span
                             style="color:#e74c3c;">*</span></label>
                     <input type="text" name="rider_name" id="rider_name" required
-                        placeholder="Name of rider who delivered" style="height: 32px;">
+                        placeholder="Name of rider who delivered" style="height:28px;font-size:0.85rem;">
                 </div>
 
-                <div class="form-group">
-                    <label style="text-transform: uppercase; font-size: 11px; letter-spacing: 0.04em;">COST
-                        PRICE</label>
-                    <input type="text" id="receive_cost_price" readonly placeholder="Cost price will appear here"
-                        style="height: 32px; background: rgba(255,255,255,0.04); color: var(--text-secondary); cursor: not-allowed;">
+                <div class="form-group" id="receive_single_price_group" style="display:none;margin-bottom:6px;">
+                    <label style="text-transform:uppercase;font-size:10px;letter-spacing:0.04em;">SELLING PRICE (₱)</label>
+                    <input type="number" id="selling_price" min="0" step="0.01"
+                        placeholder="Enter selling price" style="height:28px;font-size:0.85rem;">
                 </div>
 
-                <div class="form-group">
-                    <label style="text-transform: uppercase; font-size: 11px; letter-spacing: 0.04em;">SELLING PRICE
-                        <span style="color:#e74c3c;">*</span></label>
-                    <input type="number" name="selling_price" id="selling_price" step="0.01" min="0.01" required
-                        placeholder="Enter selling price" style="height: 32px;">
-                    <small
-                        style="color: var(--text-secondary); font-size: 0.78rem; display: block; margin-top: 3px;">Must
-                        be greater than the PO cost price.</small>
-                </div>
 
-                <!-- Assorted Breakdown Section (shown automatically when PO has Assorted items) -->
                 <div id="assorted_breakdown_section"
-                    style="display:none; margin-top:16px; border: 1px solid #f39c12; border-radius:10px; padding:14px; background: rgba(243,156,18,0.06);">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+                    style="display:none; margin-top:10px; border: 1px solid #c11b17; border-radius:8px; padding:10px; background: rgba(193,27,23,0.06);">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
                         <div>
                             <span
-                                style="font-size:0.85rem; font-weight:700; color:#f39c12; text-transform: uppercase; letter-spacing: 0.04em;">
-                                <i class="fas fa-palette" style="margin-right:6px;"></i>ASSORTED STOCK — SPECIFY
+                                style="font-size:0.78rem; font-weight:700; color:#c11b17; text-transform: uppercase; letter-spacing: 0.04em;">
+                                <i class="fas fa-palette" style="margin-right:5px;"></i>ASSORTED STOCK — SPECIFY
                                 VARIANTS
                             </span>
-                            <div style="font-size:0.78rem; color: var(--text-secondary); margin-top:3px;">
+                            <div style="font-size:0.72rem; color: var(--text-secondary); margin-top:2px;">
                                 Enter the actual Color, Size, and Quantity for each variant received.
                             </div>
                         </div>
                         <button type="button" onclick="addAssortedBreakdownRow()" class="btn btn-sm btn-secondary"
-                            style="white-space:nowrap; gap:5px; height: 32px; padding: 0 10px;">
+                            style="white-space:nowrap; gap:5px; height: 28px; padding: 0 8px; font-size:0.78rem;">
                             <i class="fas fa-plus"></i> Add Row
                         </button>
                     </div>
 
                     <div style="overflow-x:auto;">
-                        <table style="width:100%; border-collapse:collapse; font-size:0.88rem;"
+                        <table style="width:100%; border-collapse:collapse; font-size:0.78rem;"
                             id="assorted_breakdown_table">
                             <thead>
                                 <tr
-                                    style="border-bottom:1px solid var(--border-color); color:var(--text-secondary); font-size:0.75rem; text-transform:uppercase; letter-spacing:0.04em;">
-                                    <th style="padding:6px 8px; text-align:left;">COLOR *</th>
-                                    <th style="padding:6px 8px; text-align:left;">SIZE *</th>
-                                    <th style="padding:6px 8px; text-align:center; width:80px;">QTY *</th>
-                                    <th style="padding:6px 8px; text-align:left;">BARCODE</th>
-                                    <th style="padding:6px 8px; text-align:center; width:40px;"></th>
+                                    style="border-bottom:1px solid var(--border-color); color:var(--text-secondary); font-size:0.7rem; text-transform:uppercase; letter-spacing:0.04em;">
+                                    <th style="padding:5px 6px; text-align:left;">COLOR *</th>
+                                    <th style="padding:5px 6px; text-align:left;">SIZE *</th>
+                                    <th style="padding:5px 6px; text-align:center; width:70px;">QTY *</th>
+                                    <th style="padding:5px 6px; text-align:left;">BARCODE</th>
+                                    <th style="padding:5px 6px; text-align:center; width:36px;"></th>
                                 </tr>
                             </thead>
                             <tbody id="assorted_breakdown_body">
@@ -2756,7 +3130,7 @@ try {
 
                     <!-- Live qty validator -->
                     <div id="assorted_qty_status"
-                        style="margin-top:10px; padding:8px 12px; border-radius:6px; font-size:0.85rem; font-weight:600; display:none;">
+                        style="margin-top:8px; padding:6px 10px; border-radius:5px; font-size:0.78rem; font-weight:600; display:none;">
                     </div>
                 </div>
 
@@ -2794,17 +3168,17 @@ try {
                 </div>
 
                 <div class="form-group"
-                    style="margin-top: 15px; border-top: 1px solid var(--border-color); padding-top: 15px;">
-                    <label style="text-transform: uppercase; font-size: 11px; letter-spacing: 0.04em;">CONFIRM WITH
+                    style="margin-top: 10px; border-top: 1px solid var(--border-color); padding-top: 10px;">
+                    <label style="text-transform: uppercase; font-size: 10px; letter-spacing: 0.04em;">CONFIRM WITH
                         PASSWORD <span style="color:#e74c3c;">*</span></label>
                     <input type="password" name="auth_password" required placeholder="Enter your password to confirm"
-                        style="height: 32px;">
-                    <div id="po_auth_error" style="display: none; color: #e74c3c; font-size: 0.9rem; margin-top: 8px;">
+                        style="height: 28px;font-size:0.85rem;">
+                    <div id="po_auth_error" style="display: none; color: #e74c3c; font-size: 0.85rem; margin-top: 6px;">
                     </div>
                 </div>
 
                 <button type="submit" id="receive_submit_btn" class="btn btn-primary"
-                    style="width: 100%; height: 38px; display: flex; align-items: center; justify-content: center; gap: 8px; font-weight: 600; font-size: 0.9rem; border-radius: 6px;">
+                    style="width: 100%; height: 34px; display: flex; align-items: center; justify-content: center; gap: 6px; font-weight: 600; font-size: 0.85rem; border-radius: 6px; margin-top:10px;">
                     <i class="fas fa-check-circle"></i> Confirm Receipt
                 </button>
             </form>
@@ -2828,7 +3202,7 @@ try {
                     style="position:absolute; top:15%; right:12px; transform:translateY(-50%); line-height:1;">&times;</span>
             </div>
 
-            <div style="margin: 18px 0 20px; padding: 14px 16px; background: #f0f0f0; border-radius: 8px; border-left: 4px solid #c11b17; color: #1a1a1a; font-size: 0.93rem; line-height: 1.55;"
+            <div style="margin: 16px 0 18px; padding: 12px 14px; background: var(--secondary-bg, rgba(255,255,255,0.05)); border: 1px solid var(--border-color); border-radius: 8px; color: var(--text-primary); font-size: 0.88rem; line-height: 1.55;"
                 id="password_confirm_message">
                 Please enter your password to confirm this action.
             </div>
@@ -2875,6 +3249,15 @@ try {
         // Store PO Data for Modal
         const purchaseOrders = <?php echo json_encode($purchase_orders); ?>;
 
+        // Keep Request PO open on backdrop clicks before shared window handlers run.
+        document.addEventListener('click', function (event) {
+            const requestModal = document.getElementById('requestModal');
+            if (requestModal && event.target === requestModal) {
+                event.preventDefault();
+                event.stopPropagation();
+            }
+        }, true);
+
         function viewPODetails(id) {
             // Remove existing modal if any
             const existing = document.getElementById('poDetailsModal');
@@ -2886,7 +3269,7 @@ try {
             let statusColor = '';
             let statusIcon = '';
             switch (po.Status) {
-                case 'PENDING': statusColor = '#f39c12'; statusIcon = 'fa-clock'; break;
+                case 'PENDING': statusColor = '#c11b17'; statusIcon = 'fa-clock'; break;
                 case 'APPROVED': statusColor = '#3498db'; statusIcon = 'fa-check-circle'; break;
                 case 'RECEIVED': statusColor = '#2ecc71'; statusIcon = 'fa-box-open'; break;
                 case 'REJECTED': statusColor = '#e74c3c'; statusIcon = 'fa-times-circle'; break;
@@ -2894,45 +3277,46 @@ try {
             }
 
             const orderDate = new Date(po.Order_Date).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
-            const receivedDate = po.Received_Date ? new Date(po.Received_Date).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }) : '-';
+            const isReceived = Boolean(po.Received_Date && po.Received_Date !== '0000-00-00' && (po.Status === 'RECEIVED' || Number(po.Quantity_Received) > 0));
+            const receivedDate = isReceived ? new Date(po.Received_Date).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }) : '-';
             const expectedDate = po.Expected_Date && po.Expected_Date !== '0000-00-00' ? new Date(po.Expected_Date).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }) : '-';
 
             const modalHtml = `
             <div id="poDetailsModal" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.7);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;animation:poModalFadeIn .25s ease;" onclick="if(event.target===this)this.remove()">
-                <div style="background:#111;border:1px solid #2a2a2a;border-radius:16px;width:95%;max-width:880px;max-height:90vh;overflow-y:auto;box-shadow:0 25px 60px rgba(0,0,0,0.6);animation:poModalSlideIn .3s ease;scrollbar-width:thin;scrollbar-color:#333 transparent;" onclick="event.stopPropagation()">
+                <div style="background:#EEEEEE;border:1px solid #d1d5db;border-radius:14px;width:95%;max-width:680px;box-shadow:0 20px 50px rgba(0,0,0,0.4);animation:poModalSlideIn .3s ease;" onclick="event.stopPropagation()">
 
                     <!-- Header -->
-                    <div style="padding:24px 30px;border-bottom:1px solid #222;display:flex;justify-content:space-between;align-items:center;background:linear-gradient(135deg,#111,#1a1a1a);">
+                    <div style="padding:16px 20px;border-bottom:1px solid #d1d5db;display:flex;justify-content:space-between;align-items:center;background:#EEEEEE;border-radius:14px 14px 0 0;">
                         <div>
-                            <div style="display:flex;align-items:center;gap:12px;margin-bottom:6px;">
-                                <i class="fas fa-file-invoice" style="font-size:20px;color:${statusColor};"></i>
-                                <h2 style="margin:0;color:#fff;font-size:22px;font-weight:700;">${po.PO_Number}</h2>
-                                <span style="background:${statusColor}18;color:${statusColor};padding:4px 14px;border-radius:20px;font-size:12px;font-weight:700;border:1px solid ${statusColor}35;letter-spacing:.5px;">
-                                    <i class="fas ${statusIcon}" style="margin-right:4px;"></i>${po.Status}
+                            <div style="display:flex;align-items:center;gap:8px;margin-bottom:3px;">
+                                <i class="fas fa-file-invoice" style="font-size:15px;color:${statusColor};"></i>
+                                <h2 style="margin:0;color:#111827;font-size:16px;font-weight:700;">${po.PO_Number}</h2>
+                                <span style="background:${statusColor}18;color:${statusColor};padding:3px 10px;border-radius:20px;font-size:10px;font-weight:700;border:1px solid ${statusColor}35;letter-spacing:.5px;">
+                                    <i class="fas ${statusIcon}" style="margin-right:3px;"></i>${po.Status}
                                 </span>
                             </div>
-                            <p style="margin:0;color:#666;font-size:13px;">Ordered on ${orderDate}</p>
+                            <p style="margin:0;color:#4b5563;font-size:11px;">Ordered on ${orderDate}</p>
                         </div>
-                        <button onclick="document.getElementById('poDetailsModal').remove()" style="background:#1a1a1a;border:1px solid #333;color:#888;width:36px;height:36px;border-radius:10px;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all .2s;" onmouseover="this.style.background='#222';this.style.color='#fff'" onmouseout="this.style.background='#1a1a1a';this.style.color='#888'">&times;</button>
+                        <button onclick="document.getElementById('poDetailsModal').remove()" style="background:#ffffff;border:1px solid #d1d5db;color:#4b5563;width:28px;height:28px;border-radius:50%;font-size:15px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all .2s;" onmouseover="this.style.background='#e5e7eb';this.style.color='#111827'" onmouseout="this.style.background='#ffffff';this.style.color='#4b5563'">&times;</button>
                     </div>
 
                     <!-- Body -->
-                    <div style="padding:25px 30px;display:grid;grid-template-columns:1fr 1fr;gap:24px;">
+                    <div style="padding:16px 20px;display:grid;grid-template-columns:1fr 1fr;gap:14px;background:#EEEEEE;">
 
                         <!-- Product Items Table (spans full width) -->
-                        <div style="background:#1a1a1a;padding:18px 20px;border-radius:10px;border:1px solid #252525;grid-column:1/-1;">
-                            <h3 style="color:#666;font-size:10px;text-transform:uppercase;letter-spacing:1.2px;margin:0 0 14px 0;font-weight:600;"><i class="fas fa-box" style="margin-right:6px;color:#555;"></i>Product Information <span style="color:#3498db;font-weight:700;">(${po.Items ? po.Items.length : 1} item${(po.Items && po.Items.length > 1) ? 's' : ''})</span></h3>
+                        <div style="background:#ffffff;padding:12px 14px;border-radius:8px;border:1px solid #d1d5db;grid-column:1/-1;">
+                            <h3 style="color:#4b5563;font-size:9px;text-transform:uppercase;letter-spacing:1.2px;margin:0 0 10px 0;font-weight:600;"><i class="fas fa-box" style="margin-right:5px;color:#4b5563;"></i>Product Information <span style="color:#2563eb;font-weight:700;">(${po.Items ? po.Items.length : 1} item${(po.Items && po.Items.length > 1) ? 's' : ''})</span></h3>
                             <div style="overflow-x:auto;">
-                            <table style="width:100%;border-collapse:collapse;font-size:0.88rem;">
+                            <table style="width:100%;border-collapse:collapse;font-size:0.78rem;">
                                 <thead>
-                                    <tr style="border-bottom:1px solid #2a2a2a;">
-                                        <th style="padding:8px 10px;text-align:left;color:#555;font-weight:600;font-size:10px;text-transform:uppercase;letter-spacing:.5px;">Product</th>
-                                        <th style="padding:8px 10px;text-align:left;color:#555;font-weight:600;font-size:10px;text-transform:uppercase;letter-spacing:.5px;">SKU</th>
-                                        <th style="padding:8px 10px;text-align:center;color:#555;font-weight:600;font-size:10px;text-transform:uppercase;letter-spacing:.5px;">Size / Color</th>
-                                        <th style="padding:8px 10px;text-align:center;color:#555;font-weight:600;font-size:10px;text-transform:uppercase;letter-spacing:.5px;">Unit Cost</th>
-                                        <th style="padding:8px 10px;text-align:center;color:#555;font-weight:600;font-size:10px;text-transform:uppercase;letter-spacing:.5px;">Ordered</th>
-                                        <th style="padding:8px 10px;text-align:center;color:#555;font-weight:600;font-size:10px;text-transform:uppercase;letter-spacing:.5px;">Received</th>
-                                        <th style="padding:8px 10px;text-align:right;color:#555;font-weight:600;font-size:10px;text-transform:uppercase;letter-spacing:.5px;">Subtotal</th>
+                                    <tr style="border-bottom:1px solid #e5e7eb;">
+                                        <th style="padding:6px 8px;text-align:left;color:#4b5563;font-weight:600;font-size:9px;text-transform:uppercase;letter-spacing:.5px;">Product</th>
+                                        <th style="padding:6px 8px;text-align:left;color:#4b5563;font-weight:600;font-size:9px;text-transform:uppercase;letter-spacing:.5px;">SKU</th>
+                                        <th style="padding:6px 8px;text-align:center;color:#4b5563;font-weight:600;font-size:9px;text-transform:uppercase;letter-spacing:.5px;">Size / Color</th>
+                                        <th style="padding:6px 8px;text-align:center;color:#4b5563;font-weight:600;font-size:9px;text-transform:uppercase;letter-spacing:.5px;">Unit Cost</th>
+                                        <th style="padding:6px 8px;text-align:center;color:#4b5563;font-weight:600;font-size:9px;text-transform:uppercase;letter-spacing:.5px;">Ordered</th>
+                                        <th style="padding:6px 8px;text-align:center;color:#4b5563;font-weight:600;font-size:9px;text-transform:uppercase;letter-spacing:.5px;">Received</th>
+                                        <th style="padding:6px 8px;text-align:right;color:#4b5563;font-weight:600;font-size:9px;text-transform:uppercase;letter-spacing:.5px;">Subtotal</th>
                                     </tr>
                                 </thead>
                                 <tbody>
@@ -2947,7 +3331,7 @@ try {
                         const subtotal = parseFloat(item.Cost_Price || 0) * itemReceived; // Use received qty
 
                         const isFullyReceived = itemReceived >= itemOrdered;
-                        const receivedColor = isFullyReceived ? '#2ecc71' : (itemReceived > 0 ? '#f39c12' : '#888');
+                        const receivedColor = isFullyReceived ? '#16a34a' : (itemReceived > 0 ? '#c11b17' : '#6b7280');
 
                         actualTotalOrdered += itemOrdered;
                         actualTotalReceived += itemReceived;
@@ -2961,100 +3345,102 @@ try {
                                 subRows = children.map(bd => {
                                     const bdQty = parseInt(bd.Quantity || 0);
                                     return `
-                                        <tr style="border-bottom:1px solid #1a1a1a;background:#141414;">
+                                        <tr style="border-bottom:1px solid #f3f4f6;background:#f9fafb;">
                                             <td style="padding:6px 10px 6px 28px;">
-                                                <span style="color:#555;margin-right:4px;">↳</span>
-                                                <span style="color:#bbb;font-size:0.82rem;">${(bd.Brand || '') + (bd.Brand ? ' ' : '') + (bd.Product_Name || '')}</span>
+                                                <span style="color:#6b7280;margin-right:4px;">↳</span>
+                                                <span style="color:#374151;font-size:0.82rem;">${(bd.Brand || '') + (bd.Brand ? ' ' : '') + (bd.Product_Name || '')}</span>
                                             </td>
-                                            <td style="padding:6px 10px;color:#666;font-size:0.78rem;">${bd.SKU || '-'}</td>
-                                            <td style="padding:6px 10px;text-align:center;color:#999;font-size:0.82rem;">${bd.Size || '-'} ${bd.Size_Unit || ''} · ${bd.Color_Name || '-'}</td>
-                                            <td style="padding:6px 10px;text-align:center;color:#555;">-</td>
-                                            <td style="padding:6px 10px;text-align:center;color:#555;">-</td>
-                                            <td style="padding:6px 10px;text-align:center;"><span style="color:#2ecc71;font-weight:600;">${bdQty}</span></td>
-                                            <td style="padding:6px 10px;text-align:right;color:#555;">-</td>
+                                            <td style="padding:6px 10px;color:#6b7280;font-size:0.78rem;">${bd.SKU || '-'}</td>
+                                            <td style="padding:6px 10px;text-align:center;color:#4b5563;font-size:0.82rem;">${bd.Size || '-'} ${bd.Size_Unit || ''} · ${bd.Color_Name || '-'}</td>
+                                            <td style="padding:6px 10px;text-align:center;color:#6b7280;">-</td>
+                                            <td style="padding:6px 10px;text-align:center;color:#6b7280;">-</td>
+                                            <td style="padding:6px 10px;text-align:center;"><span style="color:#16a34a;font-weight:600;">${bdQty}</span></td>
+                                            <td style="padding:6px 10px;text-align:right;color:#6b7280;">-</td>
                                         </tr>`;
                                 }).join('');
                             }
                         }
 
                         return `
-                                        <tr style="border-bottom:1px solid #222;">
-                                            <td style="padding:10px 10px;">
-                                                <div style="font-weight:600;color:#eee;">${(item.Brand || '') + (item.Brand ? ' ' : '') + (item.Product_Name || 'New Product')}</div>
-                                                <div style="font-size:0.75rem;color:#666;margin-top:2px;">${item.Category_Name || ''}</div>
+                                        <tr style="border-bottom:1px solid #e5e7eb;">
+                                            <td style="padding:7px 8px;">
+                                                <div style="font-weight:600;color:#111827;font-size:0.8rem;">${(item.Brand || '') + (item.Brand ? ' ' : '') + (item.Product_Name || 'New Product')}</div>
+                                                <div style="font-size:0.7rem;color:#6b7280;margin-top:1px;">${item.Category_Name || ''}</div>
                                             </td>
-                                            <td style="padding:10px 10px;color:#888;font-size:0.82rem;">${item.SKU || '-'}</td>
-                                            <td style="padding:10px 10px;text-align:center;color:#ccc;font-size:0.85rem;">${item.Size || '-'} ${item.Size_Unit || ''} · ${item.Color_Name || '-'}</td>
-                                            <td style="padding:10px 10px;text-align:center;color:#ccc;">₱${parseFloat(item.Cost_Price || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
-                                            <td style="padding:10px 10px;text-align:center;color:#ccc;">${itemOrdered}</td>
-                                            <td style="padding:10px 10px;text-align:center;"><span style="color:${receivedColor};font-weight:600;">${itemReceived}</span></td>
-                                            <td style="padding:10px 10px;text-align:right;color:#3498db;font-weight:600;">₱${subtotal.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                                            <td style="padding:7px 8px;color:#4b5563;font-size:0.75rem;">${item.SKU || '-'}</td>
+                                            <td style="padding:7px 8px;text-align:center;color:#374151;font-size:0.78rem;">${item.Size || '-'} ${item.Size_Unit || ''} · ${item.Color_Name || '-'}</td>
+                                            <td style="padding:7px 8px;text-align:center;color:#374151;font-size:0.78rem;">₱${parseFloat(item.Cost_Price || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                                            <td style="padding:7px 8px;text-align:center;color:#374151;font-size:0.78rem;">${itemOrdered}</td>
+                                            <td style="padding:7px 8px;text-align:center;"><span style="color:${receivedColor};font-weight:600;font-size:0.78rem;">${itemReceived}</span></td>
+                                            <td style="padding:7px 8px;text-align:right;color:#2563eb;font-weight:600;font-size:0.78rem;">₱${subtotal.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
                                         </tr>${subRows}`;
                     }).join('');
 
                     return `
 ${rowsHtml}
                                 </tbody>
-                                <tfoot>
-                                    <tr style="border-top:1px solid #333;background:#141414;">
-                                        <td colspan="4" style="padding:12px 10px;color:#888;font-size:13px;">Grand Total</td>
-                                        <td style="padding:12px 10px;text-align:center;color:#eee;font-weight:700;">${actualTotalOrdered}</td>
-                                        <td style="padding:12px 10px;text-align:center;color:${actualTotalReceived >= actualTotalOrdered ? '#2ecc71' : (actualTotalReceived > 0 ? '#f39c12' : '#888')};font-weight:700;">${actualTotalReceived}</td>
-                                        <td style="padding:12px 10px;text-align:right;color:#3498db;font-size:16px;font-weight:700;">₱${actualGrandTotal.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                                <tfoot style="border-top:1px solid #d1d5db;background:#f3f4f6;">
+                                    <tr>
+                                        <td colspan="4" style="padding:8px 8px;color:#4b5563;font-size:11px;">Grand Total</td>
+                                        <td style="padding:8px 8px;text-align:center;color:#111827;font-weight:700;font-size:11px;">${actualTotalOrdered}</td>
+                                        <td style="padding:8px 8px;text-align:center;color:${actualTotalReceived >= actualTotalOrdered ? '#16a34a' : (actualTotalReceived > 0 ? '#d97706' : '#6b7280')};font-weight:700;font-size:11px;">${actualTotalReceived}</td>
+                                        <td style="padding:8px 8px;text-align:right;color:#2563eb;font-size:13px;font-weight:700;">₱${actualGrandTotal.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
                                     </tr>
                                 </tfoot>`;
                 })()}
                             </table>
                             </div>
                         </div>
-
                         <!-- Supplier -->
-                        <div style="background:#1a1a1a;padding:18px 20px;border-radius:10px;border:1px solid #252525;">
-                            <h3 style="color:#666;font-size:10px;text-transform:uppercase;letter-spacing:1.2px;margin:0 0 14px 0;font-weight:600;"><i class="fas fa-truck" style="margin-right:6px;color:#555;"></i>Supplier Details</h3>
-                            <h4 style="margin:0 0 6px 0;color:#eee;font-size:15px;font-weight:600;">${po.Supplier_Name}</h4>
-                            <p style="margin:0;color:#777;font-size:13px;"><i class="fas fa-phone-alt" style="margin-right:6px;color:#444;"></i>${po.Supplier_Contact || 'N/A'}</p>
+                        <div style="background:#ffffff;padding:12px 14px;border-radius:8px;border:1px solid #d1d5db;">
+                            <h3 style="color:#4b5563;font-size:9px;text-transform:uppercase;letter-spacing:1.2px;margin:0 0 8px 0;font-weight:600;"><i class="fas fa-truck" style="margin-right:5px;color:#4b5563;"></i>Supplier Details</h3>
+                            <h4 style="margin:0 0 4px 0;color:#111827;font-size:13px;font-weight:600;">${po.Supplier_Name}</h4>
+                            <p style="margin:0;color:#4b5563;font-size:11px;"><i class="fas fa-phone-alt" style="margin-right:5px;color:#4b5563;"></i>${po.Supplier_Contact || 'N/A'}</p>
                         </div>
 
                         <!-- Audit Trail -->
-                        <div style="background:#1a1a1a;padding:18px 20px;border-radius:10px;border:1px solid #252525;">
-                            <h3 style="color:#666;font-size:10px;text-transform:uppercase;letter-spacing:1.2px;margin:0 0 14px 0;font-weight:600;"><i class="fas fa-users" style="margin-right:6px;color:#555;"></i>Audit Trail</h3>
-                            <div style="display:flex;flex-direction:column;gap:10px;">
+                        <div style="background:#ffffff;padding:12px 14px;border-radius:8px;border:1px solid #d1d5db;">
+                            <h3 style="color:#4b5563;font-size:9px;text-transform:uppercase;letter-spacing:1.2px;margin:0 0 8px 0;font-weight:600;"><i class="fas fa-users" style="margin-right:5px;color:#4b5563;"></i>Audit Trail</h3>
+                            <div style="display:flex;flex-direction:column;gap:7px;">
                                 <div style="display:flex;justify-content:space-between;align-items:center;">
-                                    <span style="color:#666;font-size:12px;">Requested By</span>
-                                    <span style="color:#ddd;font-weight:500;font-size:13px;">${po.Requested_By}</span>
+                                    <span style="color:#6b7280;font-size:11px;">Requested By</span>
+                                    <span style="color:#111827;font-weight:500;font-size:11px;">${po.Requested_By}</span>
                                 </div>
                                 <div style="display:flex;justify-content:space-between;align-items:center;">
-                                    <span style="color:#666;font-size:12px;">Approved By</span>
-                                    <span style="color:#ddd;font-weight:500;font-size:13px;">${po.Approved_By_Name || '-'}</span>
+                                    <span style="color:#6b7280;font-size:11px;">Approved By</span>
+                                    <span style="color:#111827;font-weight:500;font-size:11px;">${po.Approved_By_Name || '-'}</span>
                                 </div>
                                 <div style="display:flex;justify-content:space-between;align-items:center;">
-                                    <span style="color:#666;font-size:12px;">Received By</span>
-                                    <span style="color:#ddd;font-weight:500;font-size:13px;">${po.Status === 'RECEIVED' && po.Received_By_Name ? po.Received_By_Name : '-'}</span>
+                                    <span style="color:#6b7280;font-size:11px;">Received By</span>
+                                    <span style="color:#111827;font-weight:500;font-size:11px;">${po.Status === 'RECEIVED' && po.Received_By_Name ? po.Received_By_Name : '-'}</span>
                                 </div>
                             </div>
-                            ${po.Reason ? `<div style="margin-top:10px;border-top:1px solid #252525;padding-top:10px;">
-                                <span style="display:block;color:#555;font-size:10px;text-transform:uppercase;margin-bottom:3px;">Reason</span>
-                                <span style="color:#999;font-size:12px;font-style:italic;">"${po.Reason}"</span>
-                            </div>`: ''}
+                            ${po.Reason ? `<div style="margin-top:8px;border-top:1px solid #e5e7eb;padding-top:8px;">
+                                <span style="display:block;color:#6b7280;font-size:9px;text-transform:uppercase;margin-bottom:2px;">Reason</span>
+                                <span style="color:#374151;font-size:11px;font-style:italic;">"${po.Reason}"</span>
+                            </div>` : ''}
                         </div>
 
                     </div>
 
                     <!-- Dates Footer -->
-                    <div style="padding:14px 30px;border-top:1px solid #222;display:flex;gap:30px;background:#0d0d0d;border-radius:0 0 16px 16px;">
+                    <div style="padding:10px 20px;border-top:1px solid #d1d5db;display:flex;gap:20px;background:#EEEEEE;border-radius:0 0 14px 14px;">
                         <div>
-                            <span style="color:#555;font-size:10px;text-transform:uppercase;letter-spacing:.5px;">Order Date</span>
-                            <p style="margin:3px 0 0;color:#aaa;font-size:12px;font-weight:500;">${orderDate}</p>
+                            <span style="color:#6b7280;font-size:9px;text-transform:uppercase;letter-spacing:.5px;">Order Date</span>
+                            <p style="margin:2px 0 0;color:#111827;font-size:11px;font-weight:500;">${orderDate}</p>
                         </div>
                         <div>
-                            <span style="color:#555;font-size:10px;text-transform:uppercase;letter-spacing:.5px;">Expected Date</span>
-                            <p style="margin:3px 0 0;color:#aaa;font-size:12px;font-weight:500;">${expectedDate}</p>
+                            <span style="color:#6b7280;font-size:9px;text-transform:uppercase;letter-spacing:.5px;">Expected Date</span>
+                            <p style="margin:2px 0 0;color:#111827;font-size:11px;font-weight:500;">${expectedDate}</p>
                         </div>
                         <div>
-                            <span style="color:#555;font-size:10px;text-transform:uppercase;letter-spacing:.5px;">Received Date</span>
-                            <p style="margin:3px 0 0;color:${po.Received_Date ? '#2ecc71' : '#aaa'};font-size:12px;font-weight:500;">${receivedDate}</p>
+                            <span style="color:#6b7280;font-size:9px;text-transform:uppercase;letter-spacing:.5px;">Received Date</span>
+                            <p style="margin:2px 0 0;color:${isReceived ? '#16a34a' : '#111827'};font-size:11px;font-weight:500;">${receivedDate}</p>
                         </div>
                     </div>
+
+                </div>
+            </div>
 
                 </div>
             </div>
@@ -3064,6 +3450,41 @@ ${rowsHtml}
                 #poDetailsModal > div::-webkit-scrollbar { width:6px }
                 #poDetailsModal > div::-webkit-scrollbar-track { background:transparent }
                 #poDetailsModal > div::-webkit-scrollbar-thumb { background:#333;border-radius:3px }
+                [data-theme='dark'] #poDetailsModal > div {
+                    background:#111214 !important;
+                    border-color:#303238 !important;
+                }
+                [data-theme='dark'] #poDetailsModal > div > div:nth-child(1),
+                [data-theme='dark'] #poDetailsModal > div > div:nth-child(2),
+                [data-theme='dark'] #poDetailsModal > div > div:nth-child(3) {
+                    background:#111214 !important;
+                    border-color:#303238 !important;
+                }
+                [data-theme='dark'] #poDetailsModal > div > div:nth-child(2) > div {
+                    background:#181a1e !important;
+                    border-color:#303238 !important;
+                }
+                [data-theme='dark'] #poDetailsModal [style*="background:#ffffff"],
+                [data-theme='dark'] #poDetailsModal [style*="background:#f9fafb"],
+                [data-theme='dark'] #poDetailsModal [style*="background:#f3f4f6"] {
+                    background:#202226 !important;
+                }
+                [data-theme='dark'] #poDetailsModal [style*="border-bottom:1px solid #e5e7eb"],
+                [data-theme='dark'] #poDetailsModal [style*="border-bottom:1px solid #f3f4f6"],
+                [data-theme='dark'] #poDetailsModal [style*="border-top:1px solid #d1d5db"],
+                [data-theme='dark'] #poDetailsModal [style*="border-top:1px solid #e5e7eb"] {
+                    border-color:#303238 !important;
+                }
+                [data-theme='dark'] #poDetailsModal [style*="color:#111827"] { color:#f3f4f6 !important; }
+                [data-theme='dark'] #poDetailsModal [style*="color:#4b5563"],
+                [data-theme='dark'] #poDetailsModal [style*="color:#374151"] { color:#c4c7ce !important; }
+                [data-theme='dark'] #poDetailsModal [style*="color:#6b7280"] { color:#9ca3af !important; }
+                [data-theme='dark'] #poDetailsModal thead tr { background:#25272c; }
+                [data-theme='dark'] #poDetailsModal button {
+                    background:#202226 !important;
+                    border-color:#3b3e45 !important;
+                    color:#d1d5db !important;
+                }
             </style>
             `;
             document.body.insertAdjacentHTML('beforeend', modalHtml);

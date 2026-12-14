@@ -1,16 +1,9 @@
 <?php
-session_start();
-if (empty($_SESSION['User_id'])) {
-    http_response_code(401);
-    echo json_encode(['error' => 'Unauthorized']);
-    exit;
-}
-
 require_once "config.php";
-require_once "includes/loyalty_helper.php";
+no_cache_json_headers();
 
-$db = new Database();
-$conn = $db->getConnection();
+$conn = require_json_auth(['ADMIN', 'CASHIER']);
+require_once "includes/loyalty_helper.php";
 
 $query = $_GET['query'] ?? '';
 
@@ -21,7 +14,8 @@ if (strlen($query) < 2) {
 
 try {
     $stmt = $conn->prepare("
-        SELECT * FROM customer 
+        SELECT Customer_ID, First_Name, Last_Name, Email, Gender, FB_Name, Contact_Number, FB_Link, Delivery_Address, Address
+        FROM customer 
         WHERE First_Name LIKE :q 
            OR Last_Name LIKE :q 
            OR CONCAT(First_Name, ' ', Last_Name) LIKE :q
@@ -47,6 +41,6 @@ try {
     echo json_encode($customers);
 } catch (PDOException $e) {
     http_response_code(500);
-    echo json_encode(['error' => $e->getMessage()]);
+    error_log('fetch_customers error: ' . $e->getMessage());
+    echo json_encode(['error' => 'Could not search customers.']);
 }
-?>

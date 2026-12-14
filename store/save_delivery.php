@@ -1,5 +1,6 @@
 <?php
 require_once __DIR__ . '/config.php';
+store_no_cache_headers();
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     header('Location: checkout.php');
@@ -12,6 +13,17 @@ if (!store_is_logged_in()) {
 }
 
 $isAjax = !empty($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest';
+if (!store_verify_csrf()) {
+    $_SESSION['store_msg'] = 'Your session expired. Please try again.';
+    if ($isAjax) {
+        http_response_code(403);
+        header('Content-Type: application/json');
+        echo json_encode(['success' => false, 'message' => $_SESSION['store_msg']]);
+    } else {
+        header('Location: checkout.php');
+    }
+    exit;
+}
 $full = trim($_POST['full_name'] ?? '');
 $phone = trim($_POST['phone'] ?? '');
 $addr_street = trim($_POST['addr_street'] ?? '');
@@ -56,8 +68,17 @@ try {
     $existing = $check->fetch(PDO::FETCH_ASSOC) ?: [];
     $existingDelivery = !empty(trim($existing['Address_Street'] ?? '')) || !empty(trim($existing['Address_Barangay'] ?? '')) || !empty(trim($existing['Address_City'] ?? '')) || !empty(trim($existing['Address_Province'] ?? '')) || !empty(trim($existing['Address_Postal'] ?? ''));
 
-    $st = $conn->prepare("UPDATE customer SET Full_Name = ?, Contact_Number = ?, Address = ?, Delivery_Address = ?, Address_Street = ?, Address_Barangay = ?, Address_City = ?, Address_Province = ?, Address_Postal = ? WHERE Customer_ID = ?");
-    $st->execute([$full, $phone, $address, $address, $addr_street, $addr_barangay, $addr_city, $addr_province, $addr_postal, $_SESSION['customer_id']]);
+    $parts = array_values(array_filter(explode(' ', $full)));
+    if (count($parts) > 1) {
+        $lastName = array_pop($parts);
+        $firstName = implode(' ', $parts);
+    } else {
+        $firstName = $full;
+        $lastName = '';
+    }
+
+    $st = $conn->prepare("UPDATE customer SET First_Name = ?, Last_Name = ?, Full_Name = ?, Contact_Number = ?, Address = ?, Delivery_Address = ?, Address_Street = ?, Address_Barangay = ?, Address_City = ?, Address_Province = ?, Address_Postal = ? WHERE Customer_ID = ?");
+    $st->execute([$firstName, $lastName, $full, $phone, $address, $address, $addr_street, $addr_barangay, $addr_city, $addr_province, $addr_postal, $_SESSION['customer_id']]);
     $_SESSION['customer_name'] = $full;
     $_SESSION['store_msg'] = $existingDelivery ? 'Delivery information updated successfully.' : 'Delivery information saved successfully.';
     $_SESSION['store_msg_type'] = 'success';

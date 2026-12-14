@@ -104,8 +104,14 @@ try {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Products - Kicks on the South</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="jakarta-sans.css">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 <style>
+body, button, input, select, textarea, table, th, td {
+    font-family: 'Jakarta Sans', sans-serif;
+}
 .page-header {
     display: flex;
     justify-content: space-between;
@@ -228,9 +234,7 @@ tbody tr {
     border-bottom: 1px solid #dee2e6;
     transition: background 0.2s;
 }
-tbody tr:hover {
-    background: #f8f9fa;
-}
+tbody tr:hover { background: transparent; }
 td {
     padding: 12px;
     font-size: 0.9em;
@@ -299,12 +303,12 @@ td {
 .alert-success {
     background: #d4edda;
     color: #155724;
-    border-left: 4px solid #28a745;
+    border: 1px solid #28a745;
 }
 .alert-error {
     background: #f8d7da;
     color: #721c24;
-    border-left: 4px solid #dc3545;
+    border: 1px solid #dc3545;
 }
 
 /* Modal Styles */
@@ -400,7 +404,7 @@ td {
         </div>
         <div>
             <a href="#" onclick="openAddModal(); return false;" class="btn btn-primary">
-                <i class="fas fa-plus"></i> Add Product
+                <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z"/></svg> Add Product
             </a>
         </div>
     </div>
@@ -536,16 +540,16 @@ td {
                             <div class="action-btns">
                                 <button class="btn btn-sm btn-secondary" 
                                         onclick="viewVariants(<?php echo $product['Product_ID']; ?>)">
-                                    <i class="fas fa-list"></i>
+                                    <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M607.5-372.5Q660-425 660-500t-52.5-127.5Q555-680 480-680t-127.5 52.5Q300-575 300-500t52.5 127.5Q405-320 480-320t127.5-52.5Zm-204-51Q372-455 372-500t31.5-76.5Q435-608 480-608t76.5 31.5Q588-545 588-500t-31.5 76.5Q525-392 480-392t-76.5-31.5ZM214-281.5Q94-363 40-500q54-137 174-218.5T480-800q146 0 266 81.5T920-500q-54 137-174 218.5T480-200q-146 0-266-81.5ZM480-500Zm207.5 160.5Q782-399 832-500q-50-101-144.5-160.5T480-720q-113 0-207.5 59.5T128-500q50 101 144.5 160.5T480-280q113 0 207.5-59.5Z"/></svg>
                                 </button>
                                 <button class="btn btn-sm btn-info" 
                                         onclick="editProduct(<?php echo $product['Product_ID']; ?>)">
-                                    <i class="fas fa-edit"></i>
+                                    <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z"/></svg>
                                 </button>
                                 <?php if($product['Status'] == 'ACTIVE'): ?>
                                 <button class="btn btn-sm btn-danger" 
                                         onclick="deactivateProduct(<?php echo $product['Product_ID']; ?>)">
-                                    <i class="fas fa-times"></i>
+                                    <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M791-55 686-160H160v-112q0-34 17.5-62.5T224-378q45-23 91.5-37t94.5-21L55-791l57-57 736 736-57 57ZM240-240h366L486-360h-6q-56 0-111 13.5T260-306q-9 5-14.5 14t-5.5 20v32Zm496-138q29 14 46 42.5t18 61.5L666-408q18 7 35.5 14t34.5 16ZM568-506l-59-59q23-9 37-29.5t14-45.5q0-33-23.5-56.5T480-720q-25 0-45.5 14T405-669l-59-59q23-34 58-53t76-19q66 0 113 47t47 113q0 41-19 76t-53 58Zm38 266H240h366ZM457-617Z"/></svg>
                                 </button>
                                 <?php else: ?>
                                 <button class="btn btn-sm btn-primary" 
@@ -731,17 +735,9 @@ function deactivateProduct(productId) {
     }
 }
 
-// Close modals when clicking outside
+// Modals do not close on outside click to prevent accidental dismissal
 window.onclick = function(event) {
-    const addModal = document.getElementById('addModal');
-    const variantsModal = document.getElementById('variantsModal');
-    
-    if (event.target == addModal) {
-        closeAddModal();
-    }
-    if (event.target == variantsModal) {
-        closeVariantsModal();
-    }
+    // Intentionally no-op: outside clicks do not close modals
 }
 </script>
 

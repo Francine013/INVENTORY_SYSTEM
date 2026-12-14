@@ -406,7 +406,7 @@ try {
                 Chart.register(ChartDataLabels);
 
                 // Shared Chart.js Defaults
-                Chart.defaults.font.family = "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
+                Chart.defaults.font.family = "'Plus Jakarta Sans', 'Jakarta Sans', sans-serif";
                 Chart.defaults.color = '#7f8c8d';
 
                 // Sales Trend Chart
@@ -526,7 +526,7 @@ try {
                                     labels: {
                                         usePointStyle: true,
                                         pointStyle: 'circle',
-                                        font: { family: 'Inter', size: 12 },
+                                        font: { family: "'Plus Jakarta Sans', 'Jakarta Sans', sans-serif", size: 12 },
                                         color: '#a2a3b7',
                                         padding: 20
                                     }

@@ -2,7 +2,10 @@
 session_start();
 date_default_timezone_set('Asia/Manila');
 
+require_once "config.php";
+
 header('Content-Type: application/json');
+no_cache_json_headers();
 
 // Check if user is logged in
 if (empty($_SESSION['User_id'])) {
@@ -11,11 +14,29 @@ if (empty($_SESSION['User_id'])) {
     exit;
 }
 
-require_once "config.php";
+if (!verify_app_csrf()) {
+    http_response_code(403);
+    echo json_encode(['success' => false, 'message' => 'Invalid or missing security token.']);
+    exit;
+}
+
 $db = new Database();
 $conn = $db->getConnection();
 
 $User_id = $_SESSION['User_id'];
+
+// Rate limit: max 10 verification attempts per 5-minute window per session.
+$now = time();
+if (empty($_SESSION['pw_verify_window']) || ($now - (int) $_SESSION['pw_verify_window']) > 300) {
+    $_SESSION['pw_verify_window'] = $now;
+    $_SESSION['pw_verify_count'] = 0;
+}
+if ((int) ($_SESSION['pw_verify_count'] ?? 0) >= 10) {
+    http_response_code(429);
+    echo json_encode(['success' => false, 'message' => 'Too many attempts. Please wait a few minutes before trying again.']);
+    exit;
+}
+$_SESSION['pw_verify_count'] = (int) ($_SESSION['pw_verify_count'] ?? 0) + 1;
 
 // Get the POST data (JSON or form)
 $input = json_decode(file_get_contents('php://input'), true);
@@ -45,6 +66,9 @@ try {
 
     // Verify password against the hash
     if (password_verify($provided_password, $user['Password_Hash'])) {
+        // Successful verification resets the attempt counter.
+        $_SESSION['pw_verify_count'] = 0;
+
         // Log all password-confirmed actions for audit history
         if ($action_type !== 'UNKNOWN') {
             log_cart_action($conn, $User_id, $action_type, $item_details);
@@ -62,6 +86,7 @@ try {
     }
 } catch (Exception $e) {
     http_response_code(500);
-    echo json_encode(['success' => false, 'message' => 'Server error: ' . $e->getMessage()]);
+    error_log('verify_password error: ' . $e->getMessage());
+    echo json_encode(['success' => false, 'message' => 'Could not verify your password right now. Please try again.']);
 }
 ?>

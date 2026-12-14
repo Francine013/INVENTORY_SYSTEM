@@ -7,6 +7,14 @@ if (!isset($_SESSION['User_id'])) {
 }
 
 require_once "config.php";
+no_cache_json_headers();
+
+if (!verify_app_csrf()) {
+    http_response_code(403);
+    echo json_encode(['error' => 'Invalid or missing security token.']);
+    exit;
+}
+
 $db = new Database();
 $conn = $db->getConnection();
 
@@ -25,7 +33,8 @@ try {
         $stmt->execute([$theme]);
         echo json_encode(['success' => true, 'theme' => $theme]);
     } catch (PDOException $e2) {
-        echo json_encode(['success' => false, 'error' => $e2->getMessage()]);
+        http_response_code(500);
+        echo json_encode(['success' => false, 'error' => 'Could not save the theme.']);
     }
 }
 ?>

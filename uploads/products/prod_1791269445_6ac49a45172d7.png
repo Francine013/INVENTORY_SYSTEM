@@ -1,0 +1,27 @@
+def encrypt_char(c):
+    """Encrypt a single character according to specified rules."""
+    vowels = 'AEIOU'
+    if c.upper() in vowels:
+        return chr(ord(c) + 3)
+    else:
+        return chr(ord(c) - 1)
+ 
+def encrypt_text(plain_text):
+    """Encrypt the entire plain text string."""
+    cipher_text = ""
+    for char in plain_text:
+        cipher_text += encrypt_char(char)
+    return cipher_text
+ 
+def main():
+    # Input plain text from the user
+    plain_text = input("Enter plain text: ")
+    
+    # Encrypt the plain text
+    cipher_text = encrypt_text(plain_text)
+    
+    # Output the cipher text
+    print("Cipher text:", cipher_text)
+ 
+if __name__ == "__main__":
+    main()

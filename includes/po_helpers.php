@@ -350,7 +350,7 @@ function generatePOPDF($po_number, $supplier, $items, $total, $notes = '', $reas
 }
 
 /**
- * Sends Email with PNG and PDF Attachments.
+ * Sends Email with a PDF Attachment.
  */
 function sendPOEmail($po_number, $supplier_email, $supplier_name, $items, $total, $pdf_path, $png_path) {
     if (empty($supplier_email)) return false;
@@ -364,9 +364,6 @@ function sendPOEmail($po_number, $supplier_email, $supplier_name, $items, $total
         // Attachments
         if (file_exists($pdf_path)) {
             $mail->addAttachment($pdf_path, "$po_number.pdf");
-        }
-        if (file_exists($png_path)) {
-            $mail->addAttachment($png_path, "PO_Summary_$po_number.png");
         }
 
         // Email Body
@@ -396,7 +393,7 @@ function sendPOEmail($po_number, $supplier_email, $supplier_name, $items, $total
         $generated_date = date('F j, Y, g:i a');
 
         $mail->Body = "
-            <div style='margin:0;background:#f4f4f4;padding:28px 12px;font-family:Arial,Helvetica,sans-serif;color:#333;'>
+            <div style='margin:0;background:#f4f4f4;padding:28px 12px;font-family:'Plus Jakarta Sans',Arial,Helvetica,sans-serif;color:#333;'>
                 <table role='presentation' style='width:100%;max-width:760px;margin:0 auto;border-collapse:collapse;background:#fff;'>
                     <tr>
                         <td style='padding:24px 28px 10px;border-bottom:3px solid #c11b17;width:55%;vertical-align:bottom;'>
@@ -412,7 +409,7 @@ function sendPOEmail($po_number, $supplier_email, $supplier_name, $items, $total
                         <td colspan='2' style='padding:22px 28px 8px;color:#333;font-size:13px;'>Hello $supplier_name_html,</td>
                     </tr>
                     <tr>
-                        <td colspan='2' style='padding:0 28px 20px;color:#666;font-size:13px;line-height:1.5;'>Please find the purchase order details below. The PDF and PNG copies are attached for your reference.</td>
+                        <td colspan='2' style='padding:0 28px 20px;color:#666;font-size:13px;line-height:1.5;'>Please find the purchase order details below. A PDF copy is attached for your reference.</td>
                     </tr>
                     <tr>
                         <td style='padding:0 14px 20px 28px;width:50%;vertical-align:top;'>
@@ -468,12 +465,13 @@ function sendPOEmail($po_number, $supplier_email, $supplier_name, $items, $total
 /**
  * Sends Email to Supplier for Returning Products (RTV).
  */
-function sendRTVEmail($supplier_email, $supplier_name, $returned_items, $rider_name, $po_number = '') {
+function sendRTVEmail($supplier_email, $supplier_name, $returned_items, $rider_name, $po_number = '', $store_info = []) {
     if (empty($supplier_email)) {
         error_log("sendRTVEmail: Skipping - supplier email is empty");
         return false;
     }
 
+    $pdf_path = null;
     try {
         $mail = getMailer();
         if (!$mail) {
@@ -483,43 +481,26 @@ function sendRTVEmail($supplier_email, $supplier_name, $returned_items, $rider_n
 
         $mail->addAddress($supplier_email, $supplier_name);
 
+        $store_name = $store_info['store_name'] ?? 'KICKS ON THE SOUTH';
+        $store_address = $store_info['store_address'] ?? 'South City';
+        $store_contact = $store_info['store_contact'] ?? 'N/A';
+
         $mail->isHTML(true);
         $mail->Subject = "Returning Products Notice" . ($po_number ? " (PO: $po_number)" : "") . " - Kicks on the South";
 
         $rows_html = '';
         foreach ($returned_items as $item) {
-            $sku = htmlspecialchars($item['sku'] ?? 'N/A');
-            $name = htmlspecialchars($item['product_name'] ?? 'Product');
+            $sku = htmlspecialchars($item['sku'] ?? 'N/A', ENT_QUOTES, 'UTF-8');
+            $name = htmlspecialchars($item['product_name'] ?? 'Product', ENT_QUOTES, 'UTF-8');
             $qty = floatval($item['quantity']);
-            $reason = htmlspecialchars($item['reason'] ?? '');
-            
-            $rtv_id = $item['rtv_id'];
-            $token = md5($rtv_id . 'rtv_complete_secure_salt');
-            
-            $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
-            $protocol = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
-            $base_url = "$protocol://$host/INVENTORY_SYSTEM";
-            $confirm_url = "$base_url/complete_rtv.php?id=$rtv_id&token=$token";
-
-            // Determine button state based on status
-            $status = $item['status'] ?? 'RETURNED';
-            if ($status === 'COMPLETED') {
-                // Show disabled button for completed items
-                $action_html = "<button style='padding: 8px 14px; background-color: #95a5a6; color: #fff; border: none; border-radius: 6px; font-weight: bold; font-size: 0.85em; cursor: not-allowed; box-shadow: 0 2px 4px rgba(0,0,0,0.15);' disabled>✓ Received</button>";
-            } else {
-                // Show clickable button for pending/returned items
-                $action_html = "<a href='$confirm_url' style='display: inline-block; padding: 8px 14px; background-color: #27ae60; color: #fff; text-decoration: none; border-radius: 6px; font-weight: bold; font-size: 0.85em; box-shadow: 0 2px 4px rgba(0,0,0,0.15); transition: background-color 0.2s;'>Received</a>";
-            }
+            $reason = htmlspecialchars($item['reason'] ?? '', ENT_QUOTES, 'UTF-8');
 
             $rows_html .= "
                 <tr>
-                    <td style='padding: 10px; border: 1px solid #ddd;'>$sku</td>
-                    <td style='padding: 10px; border: 1px solid #ddd;'>$name</td>
-                    <td style='padding: 10px; border: 1px solid #ddd; text-align: center; font-weight: bold;'>$qty</td>
-                    <td style='padding: 10px; border: 1px solid #ddd;'>$reason</td>
-                    <td style='padding: 10px; border: 1px solid #ddd; text-align: center;'>
-                        $action_html
-                    </td>
+                    <td style='padding:10px 8px;border:1px solid #d9d9d9;font-weight:700;color:#222;'>$sku</td>
+                    <td style='padding:10px 8px;border:1px solid #d9d9d9;color:#333;'>$name</td>
+                    <td style='padding:10px 8px;border:1px solid #d9d9d9;text-align:center;color:#333;'>$qty</td>
+                    <td style='padding:10px 8px;border:1px solid #d9d9d9;color:#333;'>$reason</td>
                 </tr>
             ";
         }
@@ -527,13 +508,83 @@ function sendRTVEmail($supplier_email, $supplier_name, $returned_items, $rider_n
         $supplier_name_html = htmlspecialchars($supplier_name, ENT_QUOTES, 'UTF-8');
         $rider_html = htmlspecialchars($rider_name ?: 'N/A', ENT_QUOTES, 'UTF-8');
         $po_number_html = htmlspecialchars($po_number ?: 'N/A', ENT_QUOTES, 'UTF-8');
+        $store_name_html = htmlspecialchars($store_name, ENT_QUOTES, 'UTF-8');
+        $store_address_html = htmlspecialchars($store_address, ENT_QUOTES, 'UTF-8');
+        $store_contact_html = htmlspecialchars($store_contact ?: 'N/A', ENT_QUOTES, 'UTF-8');
+        $return_date = date('F j, Y, g:i a');
+
+        ensureFPDF();
+        if (!class_exists('FPDF')) {
+            require_once dirname(__DIR__) . '/lib/fpdf/fpdf.php';
+        }
+        if (!class_exists('FPDF')) {
+            throw new RuntimeException('FPDF is unavailable; RTV email PDF could not be generated.');
+        }
+
+        $pdf = new FPDF('P', 'mm', 'A4');
+        $pdf->SetMargins(15, 15, 15);
+        $pdf->SetAutoPageBreak(true, 18);
+        $pdf->AddPage();
+        $pdf->SetTextColor(193, 27, 23);
+        $pdf->SetFont('Arial', 'B', 18);
+        $pdf->Cell(100, 8, strtoupper(substr($store_name, 0, 30)), 0, 0, 'L');
+        $pdf->SetTextColor(40, 40, 40);
+        $pdf->SetFont('Arial', 'B', 15);
+        $pdf->Cell(80, 8, 'RETURN NOTICE', 0, 1, 'R');
+        $pdf->SetDrawColor(193, 27, 23);
+        $pdf->SetLineWidth(0.8);
+        $pdf->Line(15, 25, 195, 25);
+        $pdf->SetLineWidth(0.2);
+        $pdf->Ln(7);
+
+        $pdf->SetFont('Arial', 'B', 9);
+        $pdf->SetTextColor(50, 50, 50);
+        $pdf->Cell(85, 6, 'STORE DETAILS', 0, 0, 'L');
+        $pdf->Cell(95, 6, 'RETURN INFORMATION', 0, 1, 'L');
+        $pdf->SetDrawColor(220, 220, 220);
+        $pdf->Line(15, $pdf->GetY(), 195, $pdf->GetY());
+        $pdf->Ln(2);
+        $pdf->SetFont('Arial', '', 8);
+        $details_y = $pdf->GetY();
+        $store_details_pdf = "Store: $store_name\nAddress: $store_address\nContact: " . ($store_contact ?: 'N/A');
+        $return_details_pdf = "Purchase Order: " . ($po_number ?: 'N/A') . "\nDate: $return_date\nRider/Courier: " . ($rider_name ?: 'N/A') . "\nStatus: RETURN TO SELLER";
+        $pdf->SetXY(15, $details_y);
+        $pdf->MultiCell(85, 5, $store_details_pdf);
+        $store_details_end_y = $pdf->GetY();
+        $pdf->SetXY(110, $details_y);
+        $pdf->MultiCell(85, 5, $return_details_pdf);
+        $return_details_end_y = $pdf->GetY();
+        $pdf->SetY(max($store_details_end_y, $return_details_end_y));
+        $pdf->Ln(6);
+
+        $pdf->SetFillColor(245, 245, 245);
+        $pdf->SetFont('Arial', 'B', 8);
+        $pdf->Cell(30, 8, 'SKU', 1, 0, 'L', true);
+        $pdf->Cell(65, 8, 'PRODUCT DESCRIPTION', 1, 0, 'L', true);
+        $pdf->Cell(15, 8, 'QTY', 1, 0, 'C', true);
+        $pdf->Cell(70, 8, 'REASON', 1, 1, 'L', true);
+        $pdf->SetFont('Arial', '', 8);
+        foreach ($returned_items as $item) {
+            $pdf->Cell(30, 8, substr((string)($item['sku'] ?? 'N/A'), 0, 18), 1, 0, 'L');
+            $pdf->Cell(65, 8, substr((string)($item['product_name'] ?? 'Product'), 0, 38), 1, 0, 'L');
+            $pdf->Cell(15, 8, (string)floatval($item['quantity'] ?? 0), 1, 0, 'C');
+            $pdf->Cell(70, 8, substr((string)($item['reason'] ?? ''), 0, 40), 1, 1, 'L');
+        }
+
+        $pdf_path = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rtv_' . uniqid('', true) . '.pdf';
+        $pdf->Output('F', $pdf_path);
+        if (!file_exists($pdf_path)) {
+            throw new RuntimeException('RTV PDF could not be saved.');
+        }
+        $attachment_ref = preg_replace('/[^A-Za-z0-9_-]/', '_', $po_number ?: 'return_notice');
+        $mail->addAttachment($pdf_path, 'RTV_' . $attachment_ref . '.pdf');
 
         $mail->Body = "
-            <div style='margin:0;background:#f4f4f4;padding:28px 12px;font-family:Arial,Helvetica,sans-serif;color:#333;'>
+            <div style='margin:0;background:#f4f4f4;padding:28px 12px;font-family:'Plus Jakarta Sans',Arial,Helvetica,sans-serif;color:#333;'>
                 <table role='presentation' style='width:100%;max-width:760px;margin:0 auto;border-collapse:collapse;background:#fff;'>
                     <tr>
                         <td style='padding:24px 28px 10px;border-bottom:3px solid #c11b17;width:55%;vertical-align:bottom;'>
-                            <div style='font-size:25px;line-height:1;color:#c11b17;font-weight:800;letter-spacing:1px;'>KICKS ON THE SOUTH</div>
+                            <div style='font-size:25px;line-height:1;color:#c11b17;font-weight:800;letter-spacing:1px;'>$store_name_html</div>
                             <div style='margin-top:6px;color:#777;font-size:10px;text-transform:uppercase;'>Premium Sneakers &amp; Streetwear Store</div>
                         </td>
                         <td style='padding:24px 28px 10px;border-bottom:3px solid #c11b17;text-align:right;vertical-align:bottom;'>
@@ -545,19 +596,25 @@ function sendRTVEmail($supplier_email, $supplier_name, $returned_items, $rider_n
                         <td colspan='2' style='padding:22px 28px 8px;color:#333;font-size:13px;'>Hello $supplier_name_html,</td>
                     </tr>
                     <tr>
-                        <td colspan='2' style='padding:0 28px 20px;color:#666;font-size:13px;line-height:1.5;'>The following products are being returned to you. Please confirm receipt using the button in the Action column.</td>
+                        <td colspan='2' style='padding:0 28px 20px;color:#666;font-size:13px;line-height:1.5;'>The following products are being returned to you. Please find the return details in this email and the attached PDF.</td>
                     </tr>
                     <tr>
                         <td style='padding:0 14px 20px 28px;width:50%;vertical-align:top;'>
-                            <div style='padding-bottom:7px;border-bottom:1px solid #d9d9d9;color:#555;font-size:11px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;'>Return Details</div>
+                            <div style='padding-bottom:7px;border-bottom:1px solid #d9d9d9;color:#555;font-size:11px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;'>Store Details</div>
                             <div style='padding-top:10px;font-size:12px;line-height:1.7;'>
-                                <strong>Purchase Order:</strong> $po_number_html<br>
-                                <strong>Rider/Courier:</strong> $rider_html
+                                <strong>Store:</strong> $store_name_html<br>
+                                <strong>Address:</strong> $store_address_html<br>
+                                <strong>Contact:</strong> $store_contact_html
                             </div>
                         </td>
                         <td style='padding:0 28px 20px 14px;width:50%;vertical-align:top;'>
-                            <div style='padding-bottom:7px;border-bottom:1px solid #d9d9d9;color:#555;font-size:11px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;'>Status</div>
-                            <div style='padding-top:10px;font-size:12px;line-height:1.7;color:#d97706;font-weight:700;'>RETURN TO SELLER</div>
+                            <div style='padding-bottom:7px;border-bottom:1px solid #d9d9d9;color:#555;font-size:11px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;'>Return Information</div>
+                            <div style='padding-top:10px;font-size:12px;line-height:1.7;'>
+                                <strong>Purchase Order:</strong> $po_number_html<br>
+                                <strong>Date:</strong> $return_date<br>
+                                <strong>Rider/Courier:</strong> $rider_html<br>
+                                <strong>Status:</strong> <span style='color:#d97706;font-weight:700;'>RETURN TO SELLER</span>
+                            </div>
                         </td>
                     </tr>
                     <tr>
@@ -569,7 +626,6 @@ function sendRTVEmail($supplier_email, $supplier_name, $returned_items, $rider_n
                             <th style='padding:10px 8px;border:1px solid #d9d9d9;text-align:left;color:#555;font-size:10px;text-transform:uppercase;'>Product Description</th>
                             <th style='padding:10px 8px;border:1px solid #d9d9d9;text-align:center;color:#555;font-size:10px;text-transform:uppercase;'>Qty</th>
                             <th style='padding:10px 8px;border:1px solid #d9d9d9;text-align:left;color:#555;font-size:10px;text-transform:uppercase;'>Reason</th>
-                            <th style='padding:10px 8px;border:1px solid #d9d9d9;text-align:center;color:#555;font-size:10px;text-transform:uppercase;'>Action</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -592,6 +648,10 @@ function sendRTVEmail($supplier_email, $supplier_name, $returned_items, $rider_n
     } catch (Exception $e) {
         error_log("RTV Email Exception to " . $supplier_email . ": " . $e->getMessage());
         return false;
+    } finally {
+        if ($pdf_path && file_exists($pdf_path)) {
+            @unlink($pdf_path);
+        }
     }
 }
 
@@ -661,9 +721,24 @@ function triggerRTVEmail($conn, $rtv_id) {
         }
 
         $rider_name = $rtv['Rider_Name'] ?? null;
+        $store_info = [
+            'store_name' => 'KICKS ON THE SOUTH',
+            'store_address' => 'South City',
+            'store_contact' => 'N/A',
+        ];
+        try {
+            $settingsStmt = $conn->query("SELECT store_name, store_address, store_contact FROM settings WHERE id = 1");
+            $settings = $settingsStmt ? $settingsStmt->fetch(PDO::FETCH_ASSOC) : false;
+            if ($settings) {
+                $store_info = array_merge($store_info, array_filter($settings, static function ($value) {
+                    return $value !== null && $value !== '';
+                }));
+            }
+        } catch (Throwable $ignored) {
+        }
 
         error_log("triggerRTVEmail: Attempting to send RTV ID $rtv_id to " . $rtv['Email'] . " (Supplier: " . $rtv['Supplier_Name'] . ", Status: " . $rtv['Status'] . ", Rider: " . ($rider_name ?: 'N/A') . ")");
-        $result = sendRTVEmail($rtv['Email'], $rtv['Supplier_Name'], $items, $rider_name, $po_number);
+        $result = sendRTVEmail($rtv['Email'], $rtv['Supplier_Name'], $items, $rider_name, $po_number, $store_info);
 
         if ($result) {
             error_log("triggerRTVEmail: Successfully sent email for RTV ID $rtv_id to " . $rtv['Email']);

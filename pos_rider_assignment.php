@@ -1,35 +1,39 @@
 <?php
-session_start();
 require_once 'config.php';
-
-header('Content-Type: application/json');
-
-if (empty($_SESSION['User_id'])) {
-    echo json_encode(['success' => false, 'error' => 'Unauthorized']);
-    exit;
-}
+no_cache_json_headers();
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     echo json_encode(['success' => false, 'error' => 'Invalid request method']);
     exit;
 }
 
-$sale_id = $_POST['sale_id'] ?? null;
-$rider_name = $_POST['rider_name'] ?? null;
-$rider_contact = $_POST['rider_contact'] ?? null;
-$rider_vehicle = $_POST['rider_vehicle'] ?? null;
-$est_delivery = $_POST['est_delivery_time'] ?? null;
-$notes = $_POST['delivery_notes'] ?? null;
+$conn = require_json_auth(['ADMIN', 'CASHIER']);
+
+if (!verify_app_csrf()) {
+    http_response_code(403);
+    echo json_encode(['success' => false, 'error' => 'Invalid or missing security token.']);
+    exit;
+}
+
+$sale_id = (int)($_POST['sale_id'] ?? 0);
+$rider_name = trim($_POST['rider_name'] ?? '');
+$rider_contact = trim($_POST['rider_contact'] ?? '');
+$rider_vehicle = trim($_POST['rider_vehicle'] ?? '');
+$est_delivery = trim($_POST['est_delivery_time'] ?? '');
+$notes = trim($_POST['delivery_notes'] ?? '');
 
 if (!$sale_id || !$rider_name || !$rider_contact) {
     echo json_encode(['success' => false, 'error' => 'Missing required fields']);
     exit;
 }
 
-try {
-    $db = new Database();
-    $conn = $db->getConnection();
+// Length caps keep audit-log descriptions and DB columns within sane limits.
+$rider_name = mb_substr($rider_name, 0, 100);
+$rider_contact = mb_substr($rider_contact, 0, 50);
+$rider_vehicle = mb_substr($rider_vehicle, 0, 100);
+$notes = mb_substr($notes, 0, 500);
 
+try {
     $conn->beginTransaction();
 
     $stmt = $conn->prepare("
@@ -109,5 +113,6 @@ try {
     if (isset($conn) && $conn->inTransaction()) {
         $conn->rollBack();
     }
-    echo json_encode(['success' => false, 'error' => 'Database error: ' . $e->getMessage()]);
+    error_log('pos_rider_assignment error: ' . $e->getMessage());
+    echo json_encode(['success' => false, 'error' => 'Could not assign the rider. Please try again.']);
 }

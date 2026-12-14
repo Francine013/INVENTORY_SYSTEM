@@ -1,13 +1,9 @@
 <?php
-session_start();
 require_once "config.php";
-
+no_cache_json_headers();
 header('Content-Type: application/json');
 
-if (empty($_SESSION['User_id'])) {
-    echo json_encode(['success' => false, 'error' => 'Unauthorized']);
-    exit;
-}
+$conn = require_json_auth(['ADMIN', 'CASHIER']);
 
 $trans = trim($_GET['trans'] ?? '');
 if (empty($trans)) {
@@ -15,15 +11,18 @@ if (empty($trans)) {
     exit;
 }
 
-$db = new Database();
-$conn = $db->getConnection();
+try {
+    $stmt = $conn->prepare("SELECT Sale_ID, Status FROM sales WHERE Transaction_Number = ? LIMIT 1");
+    $stmt->execute([$trans]);
+    $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
-$stmt = $conn->prepare("SELECT Sale_ID, Status FROM sales WHERE Transaction_Number = ? LIMIT 1");
-$stmt->execute([$trans]);
-$row = $stmt->fetch(PDO::FETCH_ASSOC);
-
-if ($row) {
-    echo json_encode(['success' => true, 'sale_id' => (int) $row['Sale_ID'], 'status' => $row['Status']]);
-} else {
-    echo json_encode(['success' => false, 'error' => 'Not found']);
+    if ($row) {
+        echo json_encode(['success' => true, 'sale_id' => (int) $row['Sale_ID'], 'status' => $row['Status']]);
+    } else {
+        echo json_encode(['success' => false, 'error' => 'Not found']);
+    }
+} catch (PDOException $e) {
+    http_response_code(500);
+    error_log('lookup_sale error: ' . $e->getMessage());
+    echo json_encode(['success' => false, 'error' => 'Could not look up the sale.']);
 }

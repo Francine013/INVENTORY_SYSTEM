@@ -4,6 +4,12 @@
  * Calculates loyalty points, points redeemed, and badges based on completed transactions.
  */
 
+// Pesos of completed-order spend that earn one loyalty point.
+// Matches the lifetime-points rule used below (FLOOR(Total / 100)).
+if (!defined('LOYALTY_PESOS_PER_POINT')) {
+    define('LOYALTY_PESOS_PER_POINT', 100);
+}
+
 function getCustomerLoyalty($customer_id, $conn)
 {
     $default = [
@@ -25,15 +31,15 @@ function getCustomerLoyalty($customer_id, $conn)
     }
 
     try {
-        // Ensure Points_Redeemed column exists in sales table safely
-        try {
-            $conn->exec("ALTER TABLE sales ADD COLUMN IF NOT EXISTS Points_Redeemed INT DEFAULT 0");
-        } catch (Exception $e) {
+        // Ensure Points_Redeemed columns exist safely — check first to avoid DDL
+        // (ALTER TABLE triggers MySQL implicit commit, which would break an
+        //  active transaction's atomicity and PDO's transaction state).
+        if (!$conn->query("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'sales' AND COLUMN_NAME = 'Points_Redeemed'")->fetchColumn()) {
+            try { $conn->exec("ALTER TABLE sales ADD COLUMN Points_Redeemed INT DEFAULT 0"); } catch (Exception $e) { }
         }
 
-        try {
-            $conn->exec("ALTER TABLE customer_orders ADD COLUMN IF NOT EXISTS Points_Redeemed INT DEFAULT 0");
-        } catch (Exception $e) {
+        if (!$conn->query("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'customer_orders' AND COLUMN_NAME = 'Points_Redeemed'")->fetchColumn()) {
+            try { $conn->exec("ALTER TABLE customer_orders ADD COLUMN Points_Redeemed INT DEFAULT 0"); } catch (Exception $e) { }
         }
 
         // Calculate lifetime points (1 point per ₱100 spent, per completed order),

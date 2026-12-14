@@ -20,13 +20,12 @@ if (empty($cart)) {
         Your Cart is Empty
       </h3>
 
-      <p
-        style="color:var(--text-secondary); margin-bottom:24px; font-size:0.85rem;">
+      <p style="color:var(--text-secondary); margin-bottom:24px; font-size:0.85rem;">
         Looks like you haven't added any kicks to your cart yet. Discover our premium collection.
       </p>
 
       <a class="btn" href="index.php"
-        style="display:inline-flex; width:20%; border-radius:20px; box-sizing:border-box; padding:12px 16px; font-size:0.85rem; font-weight:700; text-transform:uppercase; justify-content:center;">
+        style="display:inline-flex; width:auto; min-width:200px; max-width:100%; border-radius:20px; box-sizing:border-box; padding:12px 24px; font-size:0.85rem; font-weight:700; text-transform:uppercase; justify-content:center; align-items:center; gap:8px;">
         <i class="fas fa-arrow-left"></i> Continue Shopping
       </a>
     </div>
@@ -58,7 +57,7 @@ if (!empty($ids)) {
       ) first_variant ON first_variant.Variant_ID = pv.Variant_ID
     ) vimg ON vimg.Product_ID = p.Product_ID
     WHERE p.Product_ID IN ($placeholders)");
-  $stmt->execute($ids);
+  $stmt->execute(array_values($ids));
   $items = $stmt->fetchAll(PDO::FETCH_ASSOC | PDO::FETCH_UNIQUE);
 } else {
   $items = [];
@@ -66,6 +65,7 @@ if (!empty($ids)) {
 
 $available_items = [];
 $out_of_stock_items = [];
+$stockClamped = false;
 
 foreach ($cart as $item) {
   if (!isset($item['cart_index']))
@@ -109,7 +109,7 @@ foreach ($cart as $item) {
   if ($stock > 0 && $qty > $stock) {
     $_SESSION['cart'][$idx]['qty'] = $stock;
     $qty = $stock;
-    $_SESSION['store_msg'] = 'The quantity has been updated because only ' . $stock . ' item(s) are currently available.';
+    $stockClamped = true;
   }
 
   $data = [
@@ -119,7 +119,8 @@ foreach ($cart as $item) {
     'variant_id' => $item['variant_id'] ?? null,
     'variant_label' => $variantLabel,
     'variant_image' => $variantImage ?? '',
-    'stock' => $stock
+    'stock' => $stock,
+    'is_b1t1' => (!empty($item['product_id']) && in_array((int) $item['product_id'], store_b1t1_product_ids($conn), true)) || (!empty($item['variant_id']) && in_array((int) $item['variant_id'], store_b1t1_variant_ids($conn), true)),
   ];
 
   if ($stock > 0) {
@@ -127,6 +128,10 @@ foreach ($cart as $item) {
   } else {
     $out_of_stock_items[] = $data;
   }
+}
+
+if ($stockClamped && !empty($_SESSION['customer_id'])) {
+  store_save_customer_cart($conn, (int) $_SESSION['customer_id'], $_SESSION['cart']);
 }
 ?>
 
@@ -144,75 +149,56 @@ foreach ($cart as $item) {
   </div>
   <style>
     .cart-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 280px;
-    gap: 24px;
-    align-items: start;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 280px;
+      gap: 24px;
+      align-items: start;
     }
 
     .cart-items-scroll {
-    grid-column: 1;
-    height: 400px;
-    overflow-y: auto;
-    min-width: 0;
-    }
-
-    .cart-items-scroll::-webkit-scrollbar {
-        border-radius: 10px;
-        width: 8px;
-    }
-
-    .cart-items-scroll::-webkit-scrollbar-thumb {
-        background: #CFCFCF;
-        border-radius: 10px;
-        height: 30px;
-    }
-
-    .cart-items-scroll::-webkit-scrollbar-thumb:hover {
-        background: #D10A2C;
-    }
-
-    .cart-items-scroll::-webkit-scrollbar-track {
-        background: transparent;
-        margin: 20px 0;
+      grid-column: 1;
+      height: auto;
+      min-width: 0;
     }
 
     .cart-grid .store-card {
-        width: 100%;
-        box-sizing: border-box;
+      width: 100%;
+      box-sizing: border-box;
     }
 
     .cart-grid .cart-summary {
-        width: 100%;
-        margin-top: 0 !important;
-        box-sizing: border-box;
+      width: 100%;
+      margin-top: 0 !important;
+      box-sizing: border-box;
+      position: sticky;
+      top: 90px;
     }
 
     @media (max-width: 768px) {
-        .cart-grid {
-            grid-template-columns: 1fr;
-        }
+      .cart-grid {
+        grid-template-columns: 1fr;
+      }
     }
 
     .cart-group-title {
-      font-size: 1.1rem;
+      font-size: 1rem;
       font-weight: 800;
       text-transform: uppercase;
       letter-spacing: 0.1em;
       color: var(--text-secondary);
-      margin-bottom: 16px;
+      margin-bottom: 10px;
       transform: translate(7px);
       border-bottom: 2px solid var(--border-color);
-      padding-top: 10px;
-      padding-bottom: 10px;
+      padding-top: 8px;
+      padding-bottom: 8px;
     }
 
     .cart-item-row {
       display: grid;
-      grid-template-columns: 40px 70px 1fr auto auto;
-      gap: 20px;
+      grid-template-columns: 40px 60px 1fr auto auto;
+      gap: 14px;
       align-items: center;
-      padding: 16px 0;
+      padding: 10px 0;
       border-bottom: 1px solid var(--border-light);
     }
 
@@ -234,11 +220,11 @@ foreach ($cart as $item) {
     }
 
     .cart-item-img {
-      width: 70px;
-      height: 95px;
+      width: 60px;
+      height: 72px;
       background: var(--bg-secondary);
       border: 1px solid var(--border-color);
-      padding: 6px;
+      padding: 4px;
     }
 
     .cart-item-img img {
@@ -261,7 +247,7 @@ foreach ($cart as $item) {
     }
 
     .cart-item-price {
-      font-size: 1.2rem;
+      font-size: 1rem;
       font-weight: 800;
       color: var(--text-primary);
     }
@@ -339,15 +325,16 @@ foreach ($cart as $item) {
       bottom: 20px;
       background: rgba(20, 20, 20, 0.95);
       color: #fff;
-      border-radius: var(--radius-sm);
-      padding: 12px 16px;
-      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
+      border-radius: 20px;
+      padding: 6px 14px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
       opacity: 0;
       pointer-events: none;
       transform: translateY(12px);
       transition: all 0.24s ease;
       z-index: 1000;
-      font-weight: 700;
     }
 
     .store-toast.show {
@@ -426,15 +413,15 @@ foreach ($cart as $item) {
       justify-content: flex-start;
       margin-left: auto;
       width: 250px;
-      height: 400px;
-      padding: 20px 24px;
+      height: 320px;
+      padding: 16px 18px;
       background: #080304;
       border: 1px solid #4D4D4F;
       border-radius: var(--radius-md);
       display: flex;
       flex-direction: column;
       align-items: flex-end;
-      gap: 16px;
+      gap: 10px;
       box-sizing: border-box;
     }
 
@@ -459,27 +446,119 @@ foreach ($cart as $item) {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      font-size: 1.3rem;
+      font-size: 1.1rem;
       font-weight: 700;
       color: var(--text-primary);
       letter-spacing: -0.04em;
       margin-top: -5px;
     }
 
+    @media (max-width: 1024px) {
+      .cart-grid {
+        grid-template-columns: 1fr;
+        gap: 16px;
+      }
+
+      .cart-summary {
+        width: 100% !important;
+        height: auto !important;
+        margin-left: 0 !important;
+        margin-top: 14px !important;
+        position: sticky !important;
+        bottom: 12px !important;
+        z-index: 99 !important;
+        padding: 12px 14px !important;
+        background: rgba(8, 3, 4, 0.94) !important;
+        backdrop-filter: blur(12px) !important;
+        -webkit-backdrop-filter: blur(12px) !important;
+        border: 1px solid #4D4D4F !important;
+        border-radius: 14px !important;
+        box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.6) !important;
+        gap: 8px !important;
+      }
+
+      .cart-summary-title {
+        font-size: 0.9rem !important;
+        margin-bottom: 8px !important;
+        padding-bottom: 4px !important;
+        letter-spacing: 0.08em !important;
+      }
+
+      .cart-total {
+        font-size: 1rem !important;
+        margin-top: 0 !important;
+        margin-bottom: 2px !important;
+      }
+
+      .cart-summary .btn {
+        padding: 9px 14px !important;
+        font-size: 0.8rem !important;
+        border-radius: 18px !important;
+      }
+
+      .cart-summary .btn.secondary {
+        padding: 7px 14px !important;
+        font-size: 0.78rem !important;
+      }
+    }
+
     @media (max-width: 768px) {
       .cart-item-row {
-        grid-template-columns: 40px 80px 1fr;
-        grid-template-rows: auto auto;
+        grid-template-columns: 32px 64px 1fr;
+        gap: 10px;
+        padding: 12px 0;
+      }
+
+      .cart-item-img {
+        width: 64px;
+        height: 76px;
+      }
+
+      .cart-item-info h4 {
+        font-size: 0.85rem;
       }
 
       .cart-item-price {
-        grid-column: 3;
-        grid-row: 2;
+        font-size: 0.95rem;
       }
 
       .cart-item-actions {
         grid-column: 1 / -1;
-        justify-content: flex-end;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        width: 100%;
+        margin-top: 6px;
+        padding-top: 6px;
+        border-top: 1px dashed var(--border-light);
+      }
+    }
+
+    @media (max-width: 480px) {
+      .cart-item-row {
+        grid-template-columns: 28px 52px 1fr;
+        gap: 8px;
+      }
+
+      .cart-item-img {
+        width: 52px;
+        height: 62px;
+      }
+
+      .qty-controls {
+        gap: 4px;
+        padding: 2px;
+      }
+
+      .qty-btn {
+        width: 26px;
+        height: 26px;
+        font-size: 0.85rem;
+      }
+
+      .qty-num {
+        width: 24px;
+        font-size: 0.85rem;
       }
     }
   </style>
@@ -496,12 +575,23 @@ foreach ($cart as $item) {
         <!-- AVAILABLE ITEMS -->
         <?php if (!empty($available_items)): ?>
           <div class="store-card">
-            <div class="cart-group-title">SHOPPING CART</div>
+            <div class="cart-group-title"
+              style="display:flex; justify-content:space-between; align-items:center; transform:none; padding-right:10px;">
+              <span>SHOPPING CART</span>
+              <label
+                style="display:inline-flex; align-items:center; gap:8px; font-size:0.8rem; font-weight:700; text-transform:none; letter-spacing:normal; cursor:pointer; color:var(--text-primary);">
+                <input type="checkbox" id="selectAllCart" class="cart-chk" checked style="width:18px; height:18px;">
+                Select All
+              </label>
+            </div>
             <?php foreach ($available_items as $item):
-              $it = $item['product'];
-              $q = min($item['qty'], $item['stock']); // Safely clamp visually
+              $it = $item['product'] ?? [];
+              $q = min((int)($item['qty'] ?? 0), (int)($item['stock'] ?? 0)); // Safely clamp visually
+              $isB1t1 = !empty($item['is_b1t1']);
               ?>
-              <div class="cart-item-row" data-index="<?= $item['cart_index'] ?>" data-price="<?= $it['Selling_Price'] ?>">
+              <div class="cart-item-row" data-index="<?= (int) ($item['cart_index'] ?? 0) ?>"
+                data-product-id="<?= (int) ($item['product_id'] ?? 0) ?>"
+                data-price="<?= number_format((float) ($it['Selling_Price'] ?? 0), 2, '.', '') ?>"<?= $isB1t1 ? ' data-b1t1="1"' : '' ?>>
                 <div class="cart-checkbox-wrap">
                   <input type="checkbox" name="selected_items[]" value="<?= $item['cart_index'] ?>"
                     class="cart-chk item-checkbox" checked>
@@ -509,12 +599,17 @@ foreach ($cart as $item) {
                 <div class="cart-item-img">
                   <?php $img = store_resolve_product_image_url($item['variant_image'] ?? '', $it['display_image'] ?? $it['Image_Path'] ?? ''); ?>
                   <img src="<?= htmlspecialchars($img) ?>" alt="Product"
-                    onerror="this.onerror=null;this.src='/INVENTORY_SYSTEM/IMAGES/placeholder.png';">
+                    onerror="this.onerror=null;this.src='../IMAGES/placeholder.png';">
                 </div>
                 <div class="cart-item-info">
                   <h4><?= htmlspecialchars($it['Product_Name']) ?></h4>
                   <?php if ($item['variant_label']): ?>
                     <div class="cart-item-variant">Variant: <?= htmlspecialchars($item['variant_label']) ?></div>
+                  <?php endif; ?>
+                  <?php if ($isB1t1): ?>
+                    <div style="font-size: 0.72rem; color:#e74c3c; font-weight:800; margin-top:4px;">
+                      <i class="fas fa-tag"></i> Buy 1 Take 1<?= ($q >= 2) ? ' &mdash; +' . intdiv($q, 2) . ' FREE' : '' ?>
+                    </div>
                   <?php endif; ?>
                   <div style="font-size: 0.75rem; color:var(--status-success); font-weight:700; margin-top:4px;">Stock:
                     <?= $item['stock'] ?> left
@@ -529,7 +624,7 @@ foreach ($cart as $item) {
                         class="fas fa-minus"></i></button>
                     <div class="qty-num val-qty"><?= $q ?></div>
                     <button type="button" class="qty-btn btn-plus" <?= $q >= $item['stock'] ? 'disabled' : '' ?>
-                      data-max="<?= $item['stock'] ?>"><i class="fas fa-plus"></i></button>
+                      data-max="<?= (int) $item['stock'] ?>"><i class="fas fa-plus"></i></button>
                   </div>
                   <button type="button" class="btn-remove" title="Remove from cart"><i class="fas fa-trash"></i></button>
                 </div>
@@ -553,7 +648,7 @@ foreach ($cart as $item) {
                 <div class="cart-item-img">
                   <?php $img = store_resolve_product_image_url($item['variant_image'] ?? '', $it['display_image'] ?? $it['Image_Path'] ?? ''); ?>
                   <img src="<?= htmlspecialchars($img) ?>" alt="Product"
-                    onerror="this.onerror=null;this.src='/INVENTORY_SYSTEM/IMAGES/placeholder.png';">
+                    onerror="this.onerror=null;this.src='../IMAGES/placeholder.png';">
                 </div>
                 <div class="cart-item-info">
                   <h4><?= htmlspecialchars($it['Product_Name']) ?></h4>
@@ -658,7 +753,8 @@ foreach ($cart as $item) {
     function calculateTotal() {
       let total = 0;
       let selectedCount = 0;
-      document.querySelectorAll('.cart-item-row:not(.oos-row)').forEach(row => {
+      const rows = document.querySelectorAll('.cart-item-row:not(.oos-row)');
+      rows.forEach(row => {
         const cb = row.querySelector('.item-checkbox');
         if (cb && cb.checked) {
           const price = parseFloat(row.dataset.price || 0);
@@ -667,14 +763,28 @@ foreach ($cart as $item) {
           selectedCount++;
         }
       });
+
+      const selectAll = document.getElementById('selectAllCart');
+      if (selectAll && rows.length > 0) {
+        selectAll.checked = (selectedCount === rows.length);
+      }
+
       document.getElementById('grandTotal').innerText = total.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
       const btn = document.getElementById('checkoutBtn');
       const msg = document.getElementById('checkoutMsg');
-      if (selectedCount === 0) {
+      const oosCount = document.querySelectorAll('.cart-item-row.oos-row').length;
+      if (oosCount > 0) {
         btn.disabled = true;
         btn.style.opacity = '0.4';
         btn.style.cursor = 'not-allowed';
+        msg.innerText = 'Remove out-of-stock items to proceed.';
+        msg.style.display = 'block';
+      } else if (selectedCount === 0) {
+        btn.disabled = true;
+        btn.style.opacity = '0.4';
+        btn.style.cursor = 'not-allowed';
+        msg.innerText = 'Add or select available items to proceed.';
         msg.style.display = 'block';
       } else {
         btn.disabled = false;
@@ -682,6 +792,17 @@ foreach ($cart as $item) {
         btn.style.cursor = 'pointer';
         msg.style.display = 'none';
       }
+    }
+
+    const selectAllBtn = document.getElementById('selectAllCart');
+    if (selectAllBtn) {
+      selectAllBtn.addEventListener('change', (e) => {
+        const checked = e.target.checked;
+        document.querySelectorAll('.cart-item-row:not(.oos-row) .item-checkbox').forEach(cb => {
+          cb.checked = checked;
+        });
+        calculateTotal();
+      });
     }
 
     function updateCartAction(index, action, qty = 1, callback) {
@@ -698,6 +819,19 @@ foreach ($cart as $item) {
               alert(data.message || 'Cart updated.');
             }
             updateCartBadgeCount();
+            if (typeof data.qty === 'number') {
+              const row = document.querySelector(`.cart-item-row[data-index="${index}"]`);
+              if (row) {
+                const qtyTxt = row.querySelector('.val-qty');
+                const btnPlus = row.querySelector('.btn-plus');
+                const btnMinus = row.querySelector('.btn-minus');
+                if (qtyTxt) qtyTxt.innerText = data.qty;
+                const qString = qtyTxt ? qtyTxt.innerText : String(data.qty);
+                const rowQty = parseInt(qString) || data.qty;
+                if (btnPlus) btnPlus.disabled = rowQty >= (parseInt(btnPlus.dataset.max) || rowQty);
+                if (btnMinus) btnMinus.disabled = rowQty <= 1;
+              }
+            }
             if (data.adjusted && typeof data.stock === 'number') {
               const row = document.querySelector(`.cart-item-row[data-index="${index}"]`);
               if (row) {
@@ -757,13 +891,17 @@ foreach ($cart as $item) {
       const qtyTxt = row.querySelector('.val-qty');
 
       if (btnPlus && btnMinus && qtyTxt) {
+        const step = 1;
+        btnPlus.disabled = parseInt(qtyTxt.innerText) >= parseInt(btnPlus.dataset.max);
+
         btnPlus.addEventListener('click', () => {
           let max = parseInt(btnPlus.dataset.max);
           let current = parseInt(qtyTxt.innerText);
-          if (current < max) {
-            let next = current + 1;
+          let next = current + step;
+          if (next > max) next = max;
+          if (next > current) {
             qtyTxt.innerText = next;
-            btnMinus.disabled = false;
+            btnMinus.disabled = next <= 1;
             if (next >= max) btnPlus.disabled = true;
             updateCartAction(index, 'update', next);
           }
@@ -809,6 +947,18 @@ foreach ($cart as $item) {
 
     updateCartBadgeCount();
     calculateTotal();
+
+    // Prevent spam-clicking the checkout button
+    const cartForm = document.getElementById('cartCheckoutForm');
+    if (cartForm) {
+      cartForm.addEventListener('submit', function () {
+        const btn = document.getElementById('checkoutBtn');
+        if (btn && !btn.disabled) {
+          btn.disabled = true;
+          btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Loading...';
+        }
+      });
+    }
   });
 </script>
 

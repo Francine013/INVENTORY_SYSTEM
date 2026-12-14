@@ -1,0 +1,22 @@
+# Block direct browser access to SQL files anywhere in this application.
+#
+# Nothing here is ever meant to be served over HTTP - .sql files are only read
+# from disk by PHP (migrations, and the database dumps written by the backup
+# routine). Without this rule any dump that lands in the web root, including the
+# pre-restore safety backups and the *_inventory_db*.sql exports, is downloadable
+# by anyone who can guess the path.
+#
+# PHP execution and every other file type are unaffected.
+
+<IfModule mod_authz_core.c>
+    <FilesMatch "\.(?i:sql|dump)$">
+        Require all denied
+    </FilesMatch>
+</IfModule>
+
+<IfModule !mod_authz_core.c>
+    <FilesMatch "\.(?i:sql|dump)$">
+        Order allow,deny
+        Deny from all
+    </FilesMatch>
+</IfModule>

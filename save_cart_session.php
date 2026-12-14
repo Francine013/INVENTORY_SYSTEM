@@ -1,13 +1,22 @@
 <?php
 session_start();
+
+require_once "config.php";
+
 header('Content-Type: application/json');
+no_cache_json_headers();
 
 if (empty($_SESSION['User_id'])) {
     echo json_encode(['success' => false, 'message' => 'Unauthorized']);
     exit;
 }
 
-require_once "config.php";
+if (!verify_app_csrf()) {
+    http_response_code(403);
+    echo json_encode(['success' => false, 'message' => 'Invalid or missing security token.']);
+    exit;
+}
+
 $db = new Database();
 $conn = $db->getConnection();
 
@@ -25,9 +34,9 @@ $user_id = $_SESSION['User_id'];
 try {
     if ($data['action'] === 'save') {
         $cart_data = json_encode($data['cart']);
-        $discount_pct = (float)($data['discountPercentage'] ?? 0);
-        $discount_fixed = (float)($data['discountFixed'] ?? 0);
-        $order_type = $data['orderType'] ?? 'walk-in';
+        $discount_pct = min(100.0, max(0.0, (float)($data['discountPercentage'] ?? 0)));
+        $discount_fixed = min(1000000.0, max(0.0, (float)($data['discountFixed'] ?? 0)));
+        $order_type = in_array($data['orderType'] ?? '', ['walk-in', 'online'], true) ? $data['orderType'] : 'walk-in';
 
         // Upsert into pos_cart_sessions
         $stmt = $conn->prepare("
@@ -59,6 +68,8 @@ try {
         echo json_encode(['success' => false, 'message' => 'Unknown action']);
     }
 } catch (PDOException $e) {
-    echo json_encode(['success' => false, 'message' => 'Database error', 'error' => $e->getMessage()]);
+    http_response_code(500);
+    error_log('save_cart_session error: ' . $e->getMessage());
+    echo json_encode(['success' => false, 'message' => 'Could not save your cart session.']);
 }
 ?>

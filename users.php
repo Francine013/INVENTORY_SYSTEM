@@ -7,8 +7,12 @@ if (!isset($_SESSION['User_id'])) {
 
 require_once "config.php";
 require_once "includes/mailer_config.php";
+require_once "includes/login_guard.php";
 $db = new Database();
 $conn = $db->getConnection();
+
+// Login-attempt columns for the lock/unlock state shown on this page.
+login_guard_ensure_schema($conn);
 
 $User_id = $_SESSION['User_id'];
 $Role = $_SESSION['Role'] ?? 'STAFF';
@@ -137,10 +141,12 @@ if (isset($_POST['update_user'])) {
 // RESET ATTEMPTS
 if (isset($_POST['reset_attempts'])) {
     try {
-        $target_id = $_POST['user_id'];
-        $stmt = $conn->prepare("UPDATE users SET Login_Attempts = 3 WHERE User_ID = ?");
-        $stmt->execute([$target_id]);
-        $successMsg = "Login attempts reset to 3.";
+        $target_id = (int) $_POST['user_id'];
+        // Clears the failed-attempt counter and lifts a temporary lockout, so
+        // an admin can release a locked-out user immediately.
+        login_guard_reset($conn, $target_id);
+        login_guard_log($conn, $target_id, '', 'LOGIN_ATTEMPTS_RESET', 'Failed-attempt counter reset and any temporary lockout lifted by an administrator.');
+        $successMsg = "Login attempts reset to " . LOGIN_MAX_ATTEMPTS . " and any lockout was lifted.";
     } catch (Exception $e) {
         $errorMsg = $e->getMessage();
     }
@@ -172,7 +178,7 @@ if (isset($_POST['delete_user'])) {
         $successMsg = "User deleted successfully.";
     } catch (PDOException $e) {
         // Integrity constraint violation likely
-        $errorMsg = "Cannot delete user. They may have associated sales or records. Try deactivating instead.";
+        $errorMsg = "Cannot delete user. They may have associated sales or records.";
     } catch (Exception $e) {
         $errorMsg = $e->getMessage();
     }
@@ -181,7 +187,18 @@ if (isset($_POST['delete_user'])) {
 // ========== FETCH STATS ==========
 $totalUsers = $conn->query("SELECT COUNT(*) FROM users")->fetchColumn();
 $activeUsers = $conn->query("SELECT COUNT(*) FROM users WHERE Status = 'ACTIVE'")->fetchColumn();
-$lockedUsers = $conn->query("SELECT COUNT(*) FROM users WHERE Login_Attempts <= 0")->fetchColumn();
+// A spent counter is a lockout for every role: admin for 15 minutes, staff
+// until they are reset here. If the tracking columns could not be created the
+// page still has to work, so report none locked.
+try {
+    $lockedUsers = $conn->query(
+        "SELECT COUNT(*) FROM users
+          WHERE Login_Attempts <= 0
+            AND Status = 'ACTIVE'"
+    )->fetchColumn();
+} catch (Exception $e) {
+    $lockedUsers = 0;
+}
 $adminCount = $conn->query("SELECT COUNT(*) FROM users WHERE Role = 'ADMIN'")->fetchColumn();
 
 // ========== FETCH USERS WITH FILTERS ==========
@@ -221,7 +238,7 @@ $users = $stmt->fetchAll(PDO::FETCH_ASSOC);
     <meta charset="UTF-8">
     <title>User Management - Kicks on the South</title>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css?v=<?php echo filemtime('style.css'); ?>">
     <style>
         /* Centering and Premium Black Theme for Modals */
         .modal {
@@ -238,59 +255,72 @@ $users = $stmt->fetchAll(PDO::FETCH_ASSOC);
         }
 
         .modal-content {
-            background: var(--bg-card) !important;
-            color: var(--text-primary) !important;
-            border: 1px solid var(--border-color) !important;
-            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.4) !important;
+            background: #EEEEEE !important;
+            color: #111827 !important;
+            border: 1px solid #d1d5db !important;
+            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.35) !important;
             width: 500px;
             max-width: 90%;
             margin: 3% auto !important;
             /* Standard margin */
-            border-radius: 12px !important;
+            border-radius: 14px !important;
         }
 
         .modal-header {
-            border-bottom: 1px solid var(--border-color) !important;
+            background: #EEEEEE !important;
+            border-bottom: 1px solid #d1d5db !important;
             padding: 20px !important;
         }
 
         .modal-header h2 {
-            color: var(--text-primary) !important;
+            color: #111827 !important;
             margin: 0;
         }
 
         .modal-body,
         .modal-content form {
+            background: #EEEEEE !important;
             padding: 20px !important;
         }
 
         .modal-body label,
         .form-group label {
-            color: var(--text-primary) !important;
+            color: #1f2937 !important;
+            font-weight: 600 !important;
             margin-bottom: 8px;
             display: block;
         }
 
-        .modal-content input,
+        .modal-content input {
+            background: #ffffff !important;
+            border: 1px solid #cccccc !important;
+            color: #111827 !important;
+            padding: 8px 14px;
+            border-radius: 20px !important;
+            width: 100%;
+            box-sizing: border-box;
+            height: 38px;
+        }
+
         .modal-content textarea {
-            background: var(--bg-card) !important;
-            border: 1px solid var(--border-color) !important;
-            color: var(--text-primary) !important;
-            padding: 12px;
-            border-radius: 8px;
+            background: #ffffff !important;
+            border: 1px solid #cccccc !important;
+            color: #111827 !important;
+            padding: 10px 14px;
+            border-radius: 14px !important;
             width: 100%;
             box-sizing: border-box;
         }
 
         .modal-content select {
-            background: var(--bg-card) !important;
-            border: 1px solid var(--border-color) !important;
-            color: var(--text-primary) !important;
-            padding: 10px 12px;
-            border-radius: 8px;
+            background: #ffffff !important;
+            border: 1px solid #cccccc !important;
+            color: #111827 !important;
+            padding: 8px 14px;
+            border-radius: 20px !important;
             width: 100%;
             box-sizing: border-box;
-            height: 44px;
+            height: 38px;
             line-height: 1.5;
             appearance: auto;
             -webkit-appearance: auto;
@@ -299,17 +329,17 @@ $users = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         .modal-content input:focus,
         .modal-content select:focus {
-            border-color: var(--accent-primary) !important;
+            border-color: #3b82f6 !important;
             outline: none;
         }
 
         .modal-content input::placeholder {
-            color: var(--text-secondary) !important;
+            color: #6b7280 !important;
         }
 
         #addModal .close,
         #editModal .close {
-            color: var(--text-primary) !important;
+            color: #4b5563 !important;
             font-size: 28px;
         }
 
@@ -318,14 +348,15 @@ $users = $stmt->fetchAll(PDO::FETCH_ASSOC);
             color: #ffffff !important;
             font-weight: 700 !important;
             border: none !important;
-            padding: 14px !important;
-            border-radius: 8px !important;
+            padding: 8px 20px !important;
+            height: 38px !important;
+            border-radius: 24px !important;
             transition: all 0.3s ease;
         }
 
         .modal-content .btn-primary:hover {
             background: var(--accent-hover) !important;
-            transform: translateY(-2px);
+            transform: translateY(-1px);
         }
 
         /* Consistency for Username placeholder */
@@ -355,11 +386,14 @@ $users = $stmt->fetchAll(PDO::FETCH_ASSOC);
             color: #10b981;
             border: 1px solid rgba(16, 185, 129, 0.3);
         }
+
         /* Internal Table Scroll & Sticky Headers */
-        html, body {
+        html,
+        body {
             height: 100%;
             overflow: auto;
         }
+
         .main-content {
             min-height: 100vh;
             display: flex;
@@ -368,97 +402,402 @@ $users = $stmt->fetchAll(PDO::FETCH_ASSOC);
             box-sizing: border-box;
             padding-bottom: 20px;
         }
-        .main-content > .card {
+
+        .main-content>.card {
             flex: 1;
             min-height: 0;
             display: flex;
             flex-direction: column;
             overflow: hidden;
         }
-        .main-content > .card > div[style*="overflow-x"] {
+
+        .main-content>.card>div[style*="overflow-x"] {
             flex: 1;
             min-height: 0;
             overflow: auto !important;
         }
-        .main-content > .card table thead th {
+
+        .main-content>.card table thead th {
             position: sticky;
             top: 0;
             z-index: 10;
             background: var(--bg-card);
         }
+
+        /* Red Theme & Compact Font Size Overhaul for User Management */
+        body .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 12px;
+            margin-bottom: 16px;
+        }
+
+
+
+        .filters .filter-group label {
+            font-size: 11px !important;
+            font-weight: 600 !important;
+            color: var(--text-secondary) !important;
+            margin-bottom: 4px;
+        }
+
+        .filters .filter-group input,
+        .filters .filter-group select {
+            font-size: 12px !important;
+            height: 34px !important;
+            border-radius: 6px !important;
+            border: 1px solid var(--border-color) !important;
+            background: var(--bg-card) !important;
+            color: var(--text-primary) !important;
+            padding: 4px 10px !important;
+            transition: all 0.2s ease;
+        }
+
+        .filters .filter-group input:focus,
+        .filters .filter-group select:focus {
+            border-color: #c11b17 !important;
+            box-shadow: 0 0 8px rgba(193, 27, 23, 0.3) !important;
+            outline: none;
+        }
+
+        .btn-add-user {
+            background: linear-gradient(135deg, #c11b17 0%, #8b0000 100%) !important;
+            color: #ffffff !important;
+            font-weight: 700 !important;
+            font-size: 12px !important;
+            padding: 0 18px !important;
+            height: 38px !important;
+            border-radius: 24px !important;
+            border: none !important;
+            box-shadow: 0 2px 8px rgba(193, 27, 23, 0.3) !important;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .btn-add-user:hover {
+            background: linear-gradient(135deg, #e11d48 0%, #c11b17 100%) !important;
+            transform: translateY(-1px);
+        }
+
+        /* Compact User Table Styling */
+        .user-table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+
+        .user-table th {
+            font-size: 11px !important;
+            font-weight: 700 !important;
+            text-transform: uppercase !important;
+            letter-spacing: 0.5px !important;
+            padding: 8px 12px !important;
+            color: var(--text-secondary) !important;
+            background: var(--bg-card) !important;
+            border-bottom: 2px solid var(--border-color) !important;
+        }
+
+        .user-table td {
+            font-size: 12px !important;
+            padding: 8px 12px !important;
+            vertical-align: middle !important;
+            border-bottom: 1px solid var(--border-color) !important;
+        }
+
+        .user-table tr:hover td {
+            background: transparent !important;
+        }
+
+        /* Role & Status Badges */
+        .user-role-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 10px;
+            font-weight: 700;
+            padding: 3px 10px;
+            border-radius: 20px;
+            letter-spacing: 0.4px;
+            text-transform: uppercase;
+        }
+
+        .user-role-badge.role-admin {
+            background: #fee2e2;
+            color: #b91c1c;
+            border: 1px solid #fca5a5;
+        }
+
+        .user-role-badge.role-staff {
+            background: #e0e7ff;
+            color: #3730a3;
+            border: 1px solid #c7d2fe;
+        }
+
+        .user-role-badge.role-cashier {
+            background: #fef3c7;
+            color: #92400e;
+            border: 1px solid #fde68a;
+        }
+
+        [data-theme='dark'] .user-role-badge.role-admin {
+            background: rgba(193, 27, 23, 0.25);
+            color: #fca5a5;
+            border: 1px solid rgba(193, 27, 23, 0.45);
+        }
+
+        [data-theme='dark'] .user-role-badge.role-staff {
+            background: rgba(99, 102, 241, 0.2);
+            color: #c7d2fe;
+            border: 1px solid rgba(99, 102, 241, 0.35);
+        }
+
+        [data-theme='dark'] .user-role-badge.role-cashier {
+            background: rgba(245, 158, 11, 0.2);
+            color: #fde68a;
+            border: 1px solid rgba(245, 158, 11, 0.35);
+        }
+
+        .user-status-badge {
+            font-size: 10.5px;
+            font-weight: 700;
+            padding: 3px 10px;
+            border-radius: 20px;
+            text-transform: uppercase;
+            letter-spacing: 0.4px;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+        }
+
+        .user-status-badge.status-active {
+            background: #dcfce7 !important;
+            color: #15803d !important;
+            border: 1px solid #86efac !important;
+        }
+
+        .user-status-badge.status-active i {
+            color: #15803d !important;
+        }
+
+        .user-status-badge.status-deactivated {
+            background: #fee2e2 !important;
+            color: #b91c1c !important;
+            border: 1px solid #fca5a5 !important;
+        }
+
+        .user-status-badge.status-deactivated i {
+            color: #b91c1c !important;
+        }
+
+        [data-theme='dark'] .user-status-badge.status-active {
+            background: rgba(34, 197, 94, 0.18) !important;
+            color: #4ade80 !important;
+            border: 1px solid rgba(34, 197, 94, 0.35) !important;
+        }
+
+        [data-theme='dark'] .user-status-badge.status-active i {
+            color: #4ade80 !important;
+        }
+
+        [data-theme='dark'] .user-status-badge.status-deactivated {
+            background: rgba(239, 68, 68, 0.18) !important;
+            color: #f87171 !important;
+            border: 1px solid rgba(239, 68, 68, 0.35) !important;
+        }
+
+        [data-theme='dark'] .user-status-badge.status-deactivated i {
+            color: #f87171 !important;
+        }
+
+        /* Action Buttons with #EEEEEE Background & High Visibility Icons */
+        .btn-action-edit,
+        .btn-action-key,
+        .btn-action-trash {
+            background: #EEEEEE !important;
+            border: 1.2px solid #d4d4d8 !important;
+            padding: 6px 9px !important;
+            font-size: 12px !important;
+            border-radius: 8px !important;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08) !important;
+        }
+
+        .btn-action-edit svg {
+            color: #1d4ed8 !important;
+            fill: #1d4ed8 !important;
+            display: inline-block !important;
+        }
+
+        .btn-action-key i {
+            color: #b45309 !important;
+            display: inline-block !important;
+        }
+
+        .btn-action-trash svg {
+            color: #b91c1c !important;
+            fill: #b91c1c !important;
+            display: inline-block !important;
+        }
+
+        .btn-action-edit:hover,
+        .btn-action-key:hover,
+        .btn-action-trash:hover {
+            background: #e0e0e0 !important;
+            border-color: #c4c4c8 !important;
+            transform: translateY(-1px);
+            box-shadow: 0 3px 8px rgba(0, 0, 0, 0.12) !important;
+        }
+
+        /* Dark mode action buttons: darker background and crisp icons */
+        [data-theme='dark'] .btn-action-edit,
+        [data-theme='dark'] .btn-action-key,
+        [data-theme='dark'] .btn-action-trash {
+            background: #262626 !important;
+            border-color: #3f3f46 !important;
+            color: #ffffff !important;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4) !important;
+        }
+
+        [data-theme='dark'] .btn-action-edit:hover,
+        [data-theme='dark'] .btn-action-key:hover,
+        [data-theme='dark'] .btn-action-trash:hover {
+            background: #333333 !important;
+            border-color: #52525b !important;
+        }
+
+        [data-theme='dark'] .btn-action-edit svg {
+            color: #60a5fa !important;
+            fill: #60a5fa !important;
+        }
+
+        [data-theme='dark'] .btn-action-key i {
+            color: #fbbf24 !important;
+        }
+
+        [data-theme='dark'] .btn-action-trash svg {
+            color: #f87171 !important;
+            fill: #f87171 !important;
+        }
+
+        /* Remove border and card container around user records table */
+        body.users-page .card,
+        .users-page .main-content > .card {
+            background: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+            padding-left: 0 !important;
+            padding-right: 0 !important;
+        }
     </style>
 </head>
 
-<body>
+<body class="users-page">
 
     <?php include 'includes/sidebar.php'; ?>
 
     <div class="main-content">
         <div class="page-header">
-            <p class="date"><?php echo date('l, F j, Y'); ?></p>
+            <div class="header-left">
+                <form method="GET" action="users.php" class="header-search-form">
+                    <?php if ($filter_role !== 'all'): ?>
+                        <input type="hidden" name="role" value="<?php echo htmlspecialchars($filter_role); ?>">
+                    <?php endif; ?>
+                    <?php if ($filter_status !== 'all'): ?>
+                        <input type="hidden" name="status" value="<?php echo htmlspecialchars($filter_status); ?>">
+                    <?php endif; ?>
+                    <div class="header-search-wrap">
+                        <svg class="header-search-icon" xmlns="http://www.w3.org/2000/svg" height="18px" viewBox="0 -960 960 960" width="18px" fill="currentColor"><path d="M784-120 532-372q-30 24-69 38t-83 14q-109 0-184.5-75.5T120-580q0-109 75.5-184.5T380-840q109 0 184.5 75.5T640-580q0 44-14 83t-38 69l252 252-56 56ZM380-400q75 0 127.5-52.5T560-580q0-75-52.5-127.5T380-760q-75 0-127.5 52.5T200-580q0 75 52.5 127.5T380-400Z"/></svg>
+                        <input type="text" name="search" class="header-search-input" placeholder="Search users by name, username..."
+                            value="<?php echo htmlspecialchars($search); ?>">
+                        <?php if (!empty($search)): ?>
+                            <a href="users.php<?php 
+                                $params = [];
+                                if ($filter_role !== 'all') $params['role'] = $filter_role;
+                                if ($filter_status !== 'all') $params['status'] = $filter_status;
+                                echo !empty($params) ? '?' . http_build_query($params) : '';
+                            ?>" class="header-search-clear" title="Clear search">
+                                <svg xmlns="http://www.w3.org/2000/svg" height="16px" viewBox="0 -960 960 960" width="16px" fill="currentColor"><path d="m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z"/></svg>
+                            </a>
+                        <?php endif; ?>
+                    </div>
+                </form>
+            </div>
             <h1 class="page-title">User Management</h1>
-            <div class="user-header-info">
+            <div class="header-right">
                 <?php include 'includes/notif_bell.php'; ?>
-                <span
-                    class="user-name"><?php echo htmlspecialchars($First_Name . ' ' . ($_SESSION['Last_Name'] ?? '')); ?></span>
-                <span class="role-badge <?php echo strtolower($Role); ?>"><?php echo $Role; ?></span>
+                <div class="user-profile-section user-header-info">
+                    <?php include 'includes/theme_toggle.php'; ?>
+                    <div class="user-profile-details">
+                        <span class="user-role <?php echo strtolower(str_replace(' ', '_', $Role)); ?>"><?php echo htmlspecialchars(str_replace('_', ' ', $Role)); ?></span>
+                        <span class="user-name"><?php echo htmlspecialchars($First_Name . ' ' . (!empty($Last_Name) ? $Last_Name : ($_SESSION['Last_Name'] ?? ''))); ?></span>
+                    </div>
+                    <div class="user-avatar-circle <?php echo strtolower(str_replace(' ', '_', $Role)); ?>">
+                        <i class="fas fa-user"></i>
+                    </div>
+                </div>
             </div>
         </div>
 
         <!-- Stats Grid -->
+        <h2 class="section-title"><i class="fas fa-users-cog"></i> User Management Overview</h2>
         <div class="stats-grid">
             <div class="stat-box total">
-                <h3>Total Users</h3>
                 <div class="number"><?php echo $totalUsers; ?></div>
+                <h3>Total Users</h3>
             </div>
             <div class="stat-box active">
-                <h3>Active Accounts</h3>
                 <div class="number"><?php echo $activeUsers; ?></div>
+                <h3>Active Accounts</h3>
             </div>
             <div class="stat-box out">
-                <h3>Locked</h3>
                 <div class="number"><?php echo $lockedUsers; ?></div>
+                <h3>Locked</h3>
             </div>
-            <div class="stat-box value">
-                <h3>Admins/Owners</h3>
+            <div class="stat-box value admins">
                 <div class="number"><?php echo $adminCount; ?></div>
+                <h3>Admins/Owners</h3>
             </div>
         </div>
 
-        <!-- Search & Filter Form -->
-        <form method="GET" action="users.php">
-            <div class="filters">
-                <div class="filter-group">
-                    <label>Search Users</label>
-                    <input type="text" name="search" placeholder="Name, username, email..."
-                        value="<?php echo htmlspecialchars($search); ?>">
-                </div>
-                <div class="filter-group">
-                    <label>Filter Role</label>
-                    <select name="role" onchange="this.form.submit()">
+        <!-- User Accounts & Directory -->
+        <h2 class="section-title"><i class="fas fa-user-shield"></i> User Accounts &amp; Directory</h2>
+
+        <!-- User Controls Toolbar -->
+        <div class="user-toolbar">
+            <form method="GET" action="users.php" class="user-filter-controls">
+                <?php if (!empty($search)): ?>
+                    <input type="hidden" name="search" value="<?php echo htmlspecialchars($search); ?>">
+                <?php endif; ?>
+                <div class="user-filter-group">
+                    <label for="filter-role">Filter Role</label>
+                    <select id="filter-role" name="role" onchange="this.form.submit()">
                         <option value="all">All Roles</option>
                         <option value="ADMIN" <?php echo $filter_role == 'ADMIN' ? 'selected' : ''; ?>>ADMIN</option>
                         <option value="INVENTORY_STAFF" <?php echo $filter_role == 'INVENTORY_STAFF' ? 'selected' : ''; ?>>INVENTORY STAFF</option>
-                        <option value="CASHIER" <?php echo $filter_role == 'CASHIER' ? 'selected' : ''; ?>>CASHIER
-                        </option>
+                        <option value="CASHIER" <?php echo $filter_role == 'CASHIER' ? 'selected' : ''; ?>>CASHIER</option>
                     </select>
                 </div>
-                <div class="filter-group">
-                    <label>Status</label>
-                    <select name="status" onchange="this.form.submit()">
+                <div class="user-filter-group">
+                    <label for="filter-status">Status</label>
+                    <select id="filter-status" name="status" onchange="this.form.submit()">
                         <option value="all">All Status</option>
                         <option value="ACTIVE" <?php echo $filter_status == 'ACTIVE' ? 'selected' : ''; ?>>ACTIVE</option>
-                        <option value="DEACTIVATED" <?php echo $filter_status == 'DEACTIVATED' ? 'selected' : ''; ?>>DEACTIVATED
-                        </option>
+                        <option value="DEACTIVATED" <?php echo $filter_status == 'DEACTIVATED' ? 'selected' : ''; ?>>DEACTIVATED</option>
                     </select>
                 </div>
-                <div class="filter-group" style="display: flex; align-items: flex-end;">
-                    <button type="button" onclick="openAddModal()" class="btn btn-primary" style="height: 42px;">
-                        <i class="fas fa-plus-circle"></i> Add User
-                    </button>
-                </div>
+            </form>
+            <div class="user-toolbar-actions">
+                <button type="button" onclick="openAddModal()" class="btn-add-user">
+                    <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z"/></svg> Add User
+                </button>
             </div>
-        </form>
+        </div>
 
         <?php if ($successMsg): ?>
             <div class="alert alert-success"
@@ -480,7 +819,7 @@ $users = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         <div class="card">
             <div style="overflow-x: auto;">
-                <table>
+                <table class="user-table">
                     <thead>
                         <tr>
                             <th>Last Login</th>
@@ -494,79 +833,89 @@ $users = $stmt->fetchAll(PDO::FETCH_ASSOC);
                     <tbody>
                         <?php foreach ($users as $u): ?>
                             <tr>
-                                <td style="font-size: 0.85em; color: var(--text-secondary);">
-                                    <?php echo $u['Last_Login'] ? date('M d, H:i', strtotime($u['Last_Login'])) : 'Never'; ?>
+                                <td style="font-size: 11px; color: var(--text-secondary); font-weight: 500;">
+                                    <?php echo $u['Last_Login'] ? date('M d, Y • H:i', strtotime($u['Last_Login'])) : 'Never'; ?>
                                 </td>
                                 <td>
-                                    <div style="display: flex; flex-direction: column;">
-                                        <span style="font-weight: 600; color: var(--text-primary);">
+                                    <div style="display: flex; flex-direction: column; gap: 2px;">
+                                        <span style="font-size: 13px; font-weight: 600; color: var(--text-primary);">
                                             <?php echo htmlspecialchars($u['First_Name'] . ' ' . $u['Last_Name']); ?>
-                                            <?php if ($u['User_ID'] == $User_id)
-                                                echo '<i class="fas fa-circle-user" style="color:#3498db; margin-left:3px;" title="YOU"></i>'; ?>
+                                            <?php if ($u['User_ID'] == $User_id): ?>
+                                                <i class="fas fa-check-circle"
+                                                    style="color:#c11b17; margin-left:3px; font-size:11px;"
+                                                    title="YOU (Current User)"></i>
+                                            <?php endif; ?>
                                         </span>
                                         <span
-                                            style="font-size: 0.8em; color: #3498db;"><?php echo htmlspecialchars($u['Email']); ?></span>
+                                            style="font-size: 11px; color: var(--accent-primary, #c11b17); font-weight: 600;"><?php echo htmlspecialchars($u['Email']); ?></span>
                                         <span
-                                            style="font-size: 0.75em; color: var(--text-secondary);"><?php echo htmlspecialchars($u['Username']); ?></span>
+                                            style="font-size: 10.5px; color: var(--text-secondary); opacity: 0.85;"><?php echo htmlspecialchars($u['Username']); ?></span>
                                     </div>
                                 </td>
                                 <td>
                                     <?php
-                                     $roleClass = '';
-                                     switch ($u['Role']) {
-                                         case 'ADMIN':
-                                             $roleClass = 'stock-badge stock-good';
-                                             break;
-                                         default:
-                                             $roleClass = 'stock-badge';
-                                     }
-                                     ?>
-                                    <span class="<?php echo $roleClass; ?>"><?php echo $u['Role']; ?></span>
+                                    $roleBadgeClass = 'user-role-badge role-staff';
+                                    if ($u['Role'] === 'ADMIN') {
+                                        $roleBadgeClass = 'user-role-badge role-admin';
+                                    } elseif ($u['Role'] === 'CASHIER') {
+                                        $roleBadgeClass = 'user-role-badge role-cashier';
+                                    }
+                                    ?>
+                                    <span
+                                        class="<?php echo $roleBadgeClass; ?>"><?php echo htmlspecialchars($u['Role']); ?></span>
                                 </td>
                                 <td>
-                                    <?php if ($u['Login_Attempts'] <= 0): ?>
-                                        <span style="color: #e74c3c; font-weight: 700;"><i class="fas fa-lock"></i> Locked</span>
+                                    <?php
+                                    $lockUntilTs = !empty($u['Login_Locked_Until']) ? strtotime($u['Login_Locked_Until']) : 0;
+                                    $isTempLock  = ($u['Login_Attempts'] <= 0 && $lockUntilTs > time());
+                                    $isStaffLock = ($u['Login_Attempts'] <= 0 && !$isTempLock);
+                                    ?>
+                                    <?php if ($isTempLock): ?>
+                                        <span style="color: #ef4444; font-weight: 700; font-size: 11px;" title="Locked until <?php echo date('M j, Y g:i A', $lockUntilTs); ?>">
+                                            <i class="fas fa-lock"></i> Locked until <?php echo date('g:i A', $lockUntilTs); ?>
+                                        </span>
+                                    <?php elseif ($isStaffLock): ?>
+                                        <span style="color: #ef4444; font-weight: 700; font-size: 11px;" title="Locked — an administrator must reset this account in User Management">
+                                            <i class="fas fa-lock"></i> Locked
+                                        </span>
                                     <?php else: ?>
-                                        <span style="color: var(--text-primary); font-weight: 600;"><?php echo $u['Login_Attempts']; ?>/3</span>
+                                        <span
+                                            style="color: var(--text-primary); font-weight: 600; font-size: 12px;"><?php echo $u['Login_Attempts']; ?>/3</span>
                                     <?php endif; ?>
                                 </td>
                                 <td>
                                     <?php if ($u['Status'] == 'ACTIVE'): ?>
-                                        <span class="status-badge status-completed">Active</span>
-                                        <?php
-                                    else: ?>
-                                        <span class="status-badge status-deactivated">Deactivated</span>
-                                        <?php
-                                    endif; ?>
+                                        <span class="user-status-badge status-active"><i class="fas fa-circle"
+                                                style="font-size:7px;"></i> Active</span>
+                                    <?php else: ?>
+                                        <span class="user-status-badge status-deactivated"><i class="fas fa-circle"
+                                                style="font-size:7px;"></i> Deactivated</span>
+                                    <?php endif; ?>
                                 </td>
                                 <td>
-                                    <div class="action-btns">
-                                        <button class="btn btn-sm btn-info" title="Edit User"
+                                    <div class="action-btns" style="display: flex; gap: 8px;">
+                                        <button class="btn-action-edit" title="Edit User"
                                             onclick='openEditModal(<?php echo json_encode($u); ?>)'>
-                                            <i class="fas fa-edit"></i>
+                                            <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z"/></svg>
                                         </button>
 
                                         <?php if ($u['Login_Attempts'] < 3): ?>
-                                            <button class="btn btn-sm" style="background:#f1c40f; color:white;"
-                                                title="Reset Attempts"
+                                            <button class="btn-action-key" title="Reset Attempts"
                                                 onclick="confirmResetAttempts(<?php echo $u['User_ID']; ?>, '<?php echo $u['Username']; ?>')">
                                                 <i class="fas fa-key"></i>
                                             </button>
-                                            <?php
-                                        endif; ?>
+                                        <?php endif; ?>
 
                                         <?php if ($u['Status'] != 'ACTIVE' && $u['User_ID'] != $User_id): ?>
-                                            <button class="btn btn-sm btn-danger" title="Delete User"
+                                            <button class="btn-action-trash" title="Delete User"
                                                 onclick="confirmDelete(<?php echo $u['User_ID']; ?>, '<?php echo $u['Username']; ?>')">
-                                                <i class="fas fa-trash"></i>
+                                                <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M600-240v-80h160v80H600Zm0-320v-80h280v80H600Zm0 160v-80h240v80H600ZM120-640H80v-80h160v-60h160v60h160v80h-40v360q0 33-23.5 56.5T440-200H200q-33 0-56.5-23.5T120-280v-360Zm80 0v360h240v-360H200Zm0 0v360-360Z"/></svg>
                                             </button>
-                                            <?php
-                                        endif; ?>
+                                        <?php endif; ?>
                                     </div>
                                 </td>
                             </tr>
-                            <?php
-                        endforeach; ?>
+                        <?php endforeach; ?>
                     </tbody>
                 </table>
             </div>
@@ -688,7 +1037,8 @@ $users = $stmt->fetchAll(PDO::FETCH_ASSOC);
                             <option value="ACTIVE">ACTIVE</option>
                             <option value="DEACTIVATED" id="edit_status_deactivated">DEACTIVATED</option>
                         </select>
-                        <small id="edit_status_note" style="display:none; color:#e67e22; margin-top:4px; font-size:0.8em;">
+                        <small id="edit_status_note"
+                            style="display:none; color:#e67e22; margin-top:4px; font-size:0.8em;">
                             <i class="fas fa-exclamation-triangle"></i> Admin accounts cannot be deactivated.
                         </small>
                     </div>
@@ -733,8 +1083,8 @@ $users = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         function applyAdminStatusRestriction(role) {
             const deactivatedOpt = document.getElementById('edit_status_deactivated');
-            const statusNote    = document.getElementById('edit_status_note');
-            const statusSelect  = document.getElementById('edit_status');
+            const statusNote = document.getElementById('edit_status_note');
+            const statusSelect = document.getElementById('edit_status');
 
             if (role === 'ADMIN') {
                 deactivatedOpt.disabled = true;
@@ -851,9 +1201,7 @@ $users = $stmt->fetchAll(PDO::FETCH_ASSOC);
             }
         }
         window.onclick = function (event) {
-            if (event.target.className === 'modal') {
-                event.target.style.display = "none";
-            }
+            // Intentionally no-op: outside clicks do not close modals
         }
     </script>
 

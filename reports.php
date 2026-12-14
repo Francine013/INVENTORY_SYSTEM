@@ -13,6 +13,380 @@ require_once "config.php";
 $db = new Database();
 $conn = $db->getConnection();
 ensureHandledDateColumns($conn);
+ensureRevenueDateColumns($conn);
+
+/*
+ * Single source of truth for "does this row count as revenue?" across every
+ * sales surface on this page. Defined once here so the metric cards, the
+ * transaction list, the pagination count, the trend and the shift report can
+ * never drift apart, and so no role gets its own status/date rules.
+ *
+ * A sale's day comes from Revenue_Date (Payment_Verified_At for online orders,
+ * Sale_Date for walk-in sales); the day window itself is added per report from
+ * the shared $is_date_filter / $date_from / $date_to values.
+ */
+$salesStatusCond = salesRevenueStatusFilter();
+$salesStatusCondS = salesRevenueStatusFilter('s');
+$salesStatusCondSq = salesRevenueStatusFilter('sq');
+
+if (!function_exists('historicalBatchCostExpr')) {
+    /**
+     * Historical per-batch cost for one sales_item row. Cost must stay tied to
+     * the stock batch/receipt the units came from (variant + supplier + PO
+     * receipt), never to the product's latest Cost_Price. Selling price may
+     * follow the latest price; cost must not.
+     *
+     * Resolution order per row:
+     *   1. Latest RECEIVED PO for the same variant (+ sale-time supplier when
+     *      known) received on or before the sale's revenue day.
+     *   2. Latest RECEIVED PO for the same variant (+ supplier) at any date.
+     *   3. The product's current Cost_Price (fallback for non-PO stock).
+     */
+    function historicalBatchCostExpr($siAlias = 'si', $saleAlias = 's', $fallback = 'p.Cost_Price')
+    {
+        $supplierMatch = "({$siAlias}.Supplier_ID IS NULL OR {$siAlias}.Supplier_ID <= 0 OR po.Supplier_ID = {$siAlias}.Supplier_ID)";
+        $supplierMatch2 = "({$siAlias}.Supplier_ID IS NULL OR {$siAlias}.Supplier_ID <= 0 OR po2.Supplier_ID = {$siAlias}.Supplier_ID)";
+        return "COALESCE((SELECT po.Cost_Price FROM purchase_orders po"
+            . " WHERE po.Variant_ID = {$siAlias}.Variant_ID AND po.Status = 'RECEIVED'"
+            . " AND {$supplierMatch}"
+            . " AND po.Received_Date IS NOT NULL AND po.Received_Date NOT IN ('0000-00-00', '0000-00-00 00:00:00')"
+            . " AND DATE(po.Received_Date) <= DATE({$saleAlias}.Revenue_Date)"
+            . " ORDER BY po.Received_Date DESC, po.Purchase_Order_ID DESC LIMIT 1),"
+            . " (SELECT po2.Cost_Price FROM purchase_orders po2"
+            . " WHERE po2.Variant_ID = {$siAlias}.Variant_ID AND po2.Status = 'RECEIVED'"
+            . " AND {$supplierMatch2}"
+            . " ORDER BY po2.Received_Date DESC, po2.Purchase_Order_ID DESC LIMIT 1),"
+            . " {$fallback})";
+    }
+}
+
+if (!function_exists('salesOrderEventActions')) {
+    /**
+     * Order-lifecycle actions written by update_order_status.php. Each one is a
+     * real sales transaction, so the report groups them under the fixed "Sales"
+     * activity and reports the specific state in Details. A null value means
+     * "read the target status out of the description text" (status to 'X').
+     */
+    function salesOrderEventActions()
+    {
+        return [
+            // A null value means "read the target status out of the description text"
+            // (status to 'X'), which is how the event is labelled at the time it was
+            // written. The action name alone is NOT treated as the status: an
+            // ONLINE_ORDER_UPDATE row is logged for every online status transition
+            // (Preparing Order, Shipped, Delivered, ...), so mapping it to a fixed
+            // label would state a status the event never had.
+            //
+            // PAYMENT_VERIFIED is the one action that is unambiguous by itself,
+            // because update_order_status.php writes it only on a transition INTO
+            // that status, and its description says "Approved payment verification
+            // for online order #...". Any other action resolves to null and takes
+            // its label from the description, so the row can only ever be shown as
+            // the event that was actually recorded.
+            'PAYMENT_VERIFIED' => 'Payment Verified',
+            'PAYMENT_REJECTED' => 'Re-upload Proof of Payment',
+            'DELIVERY_RETRY' => 'Out for Delivery',
+            'RIDER_ASSIGNED' => 'Rider Assigned',
+            'ONLINE_ORDER_UPDATE' => null,
+            'ORDER_STATUS_UPDATE' => null,
+            'ORDER_CANCELLED' => null,
+        ];
+    }
+}
+
+if (!function_exists('salesOrderEventStatus')) {
+    /**
+     * The state an order-lifecycle action represents, given its action name and
+     * the free-text description it was logged with. Returns '' when unknown.
+     */
+    function salesOrderEventStatus($action, $description)
+    {
+        $map = salesOrderEventActions();
+        $action = strtoupper(trim((string) $action));
+        if (!array_key_exists($action, $map)) {
+            return '';
+        }
+        $description = trim((string) $description);
+        $status = (string) $map[$action];
+        if ($status === '' && preg_match("/status to '([^']+)'/i", $description, $m)) {
+            $status = $m[1];
+        }
+        if ($status === '' && stripos($description, 'cancelled') !== false) {
+            $status = stripos($description, 'void') !== false ? 'Voided' : 'Cancelled';
+        }
+        return $status;
+    }
+}
+
+if (!function_exists('salesStatusLabel')) {
+    /**
+     * Normalises a stored status (COMPLETED, 'Payment Verification', ...) into the
+     * wording shown in the report. '' is returned for an empty status.
+     */
+    function salesStatusLabel($status)
+    {
+        $status = trim((string) $status);
+        if ($status === '') {
+            return '';
+        }
+        $map = [
+            'PAYMENT VERIFICATION' => 'Payment Verified',
+            'PAYMENT VERIFIED' => 'Payment Verified',
+            'COMPLETED' => 'Completed',
+            'COMPLETE' => 'Completed',
+            'EXCHANGED' => 'Exchanged',
+            'PREPARING ORDER' => 'Preparing Order',
+            'PREPARING TO SHIP' => 'Preparing to Ship',
+            'RIDER ASSIGNED' => 'Rider Assigned',
+            'DELIVERED' => 'Delivered',
+            'DELIVERY CONFIRMATION PENDING' => 'Delivery Confirmation Pending',
+            'RE-UPLOAD PROOF OF PAYMENT' => 'Re-upload Proof of Payment',
+            'CANCELLED' => 'Cancelled',
+            'CANCELED' => 'Cancelled',
+            'VOIDED' => 'Voided',
+            'VOID' => 'Voided',
+        ];
+        $key = strtoupper($status);
+        if (isset($map[$key])) {
+            return $map[$key];
+        }
+        return ucwords(strtolower(str_replace('_', ' ', $status)));
+    }
+}
+
+if (!function_exists('salesOnlineOnlyStatuses')) {
+    /**
+     * Statuses that only exist in the online-order fulfilment lifecycle. A walk-in
+     * sale must never be reported as one of these.
+     */
+    function salesOnlineOnlyStatuses()
+    {
+        return [
+            'Payment Verification' => true,
+            'Payment Verified' => true,
+            'Preparing Order' => true,
+            'Preparing to Ship' => true,
+            'Rider Assigned' => true,
+            'Out for Delivery' => true,
+            'Delivered' => true,
+            'Delivery Confirmation Pending' => true,
+            'Re-upload Proof of Payment' => true,
+        ];
+    }
+}
+
+if (!function_exists('salesChannelStatusLabel')) {
+    /**
+     * Resolves the status a sales row may report, given its channel.
+     *
+     * Online orders report their real online-order status. Walk-in sales report
+     * their real sales status, so an online-only status carried by the logged
+     * event is discarded in favour of the sale's own status (normally Completed).
+     */
+    function salesChannelStatusLabel($eventStatusLabel, $isOnline, $saleStatus)
+    {
+        $eventStatusLabel = trim((string) $eventStatusLabel);
+        $saleStatusLabel = trim((string) salesStatusLabel($saleStatus));
+
+        if ($isOnline === null) {
+            return $eventStatusLabel !== '' ? $eventStatusLabel : $saleStatusLabel;
+        }
+        if ($isOnline) {
+            return $eventStatusLabel !== '' ? $eventStatusLabel : $saleStatusLabel;
+        }
+        // Walk-in sale: never show an online-order status.
+        if ($eventStatusLabel === '') {
+            return $saleStatusLabel;
+        }
+        if (isset(salesOnlineOnlyStatuses()[$eventStatusLabel])) {
+            return $saleStatusLabel;
+        }
+        return $eventStatusLabel;
+    }
+}
+
+if (!function_exists('salesPromoLines')) {
+    /**
+     * Builds the Promo lines shown in the View modal for a sale.
+     *
+     * The per-sale Promo_Breakdown JSON is the historical record (the promo may
+     * since have been renamed or deleted), so its promo_name/discount/free_qty are
+     * used as-is. The product is resolved by intersecting the promo's variants
+     * (promotion_products) with the items actually bought in this sale, so a promo
+     * covering several products only lists the ones on this transaction.
+     *
+     * Returns an empty array when the sale had no promo, which the modal renders
+     * as NONE.
+     */
+    function salesPromoLines($conn, $saleId, $breakdownJson)
+    {
+        $raw = trim((string) $breakdownJson);
+        if ($raw === '') {
+            return [];
+        }
+        $decoded = json_decode($raw, true);
+        if (!is_array($decoded)) {
+            return [];
+        }
+
+        $saleId = (int) $saleId;
+        $lines = [];
+        foreach ($decoded as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $name = trim((string) ($entry['promo_name'] ?? ''));
+            $promoId = (int) ($entry['promo_id'] ?? 0);
+            $discount = (float) ($entry['discount'] ?? 0);
+            $freeQty = (int) ($entry['free_qty'] ?? 0);
+            $type = strtoupper(trim((string) ($entry['promo_type'] ?? '')));
+
+            if ($name === '' && $promoId <= 0 && $discount <= 0 && $freeQty <= 0) {
+                continue;
+            }
+
+            // Products covered by this promo that are actually in the sale.
+            $products = [];
+            if ($promoId > 0 && $saleId > 0) {
+                $st = $conn->prepare("
+                    SELECT DISTINCT p.Product_Name, p.Brand
+                    FROM promotion_products pp
+                    JOIN sales_item si ON si.Sale_ID = ? AND si.Variant_ID = pp.Variant_ID
+                    LEFT JOIN product_variants pv ON pv.Variant_ID = si.Variant_ID
+                    LEFT JOIN products p ON p.Product_ID = pv.Product_ID
+                    WHERE pp.Promo_ID = ?
+                ");
+                $st->execute([$saleId, $promoId]);
+                foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $p) {
+                    $pn = trim((string) ($p['Product_Name'] ?? ''));
+                    if ($pn === '') {
+                        continue;
+                    }
+                    $brand = trim((string) ($p['Brand'] ?? ''));
+                    $products[] = $brand !== '' ? $pn . ' (' . $brand . ')' : $pn;
+                }
+            }
+
+            $lines[] = [
+                'name' => $name !== '' ? $name : ('Promo #' . $promoId),
+                'type' => $type,
+                'products' => $products,
+                'discount' => $discount > 0 ? $discount : null,
+                'free_qty' => $freeQty > 0 ? $freeQty : 0,
+            ];
+        }
+        return $lines;
+    }
+}
+
+if (!function_exists('formatExchangeNote')) {
+    function formatExchangeNote($note)
+    {
+        $raw = trim((string) $note);
+        if ($raw === '' || $raw[0] !== '{') {
+            return $raw;
+        }
+        $data = json_decode($raw, true);
+        if (!is_array($data)) {
+            return $raw;
+        }
+        $parts = [];
+        foreach (['customer_name' => 'Customer', 'reference_number' => 'Ref', 'payment_method' => 'Payment'] as $key => $label) {
+            if (isset($data[$key]) && trim((string) $data[$key]) !== '') {
+                $parts[] = $label . ': ' . trim((string) $data[$key]);
+            }
+        }
+        foreach (['exchange_credit' => 'Credit', 'exchange_difference' => 'Difference', 'amount_paid' => 'Amount Paid', 'change_amount' => 'Change'] as $key => $label) {
+            if (isset($data[$key]) && $data[$key] !== '' && $data[$key] !== null) {
+                $parts[] = $label . ': ₱' . number_format((float) $data[$key], 2);
+            }
+        }
+        return $parts ? implode(' | ', $parts) : $raw;
+    }
+}
+
+if (!function_exists('ensureActivityDetailsForSales')) {
+    function ensureActivityDetailsForSales($conn)
+    {
+        try {
+            $conn->exec("ALTER TABLE activity_details ALTER COLUMN rtv_ID SET DEFAULT 0");
+        } catch (Exception $e) {
+        }
+
+        try {
+            // Clean up invalid or orphaned activity_details rows for sales/transactions that have no matching variant
+            $conn->exec("DELETE ad FROM activity_details ad
+                JOIN activity a ON ad.Activity_ID = a.Activity_ID
+                LEFT JOIN product_variants pv ON ad.Variant_ID = pv.Variant_ID
+                WHERE a.Activity_Type IN ('SALE', 'VOID')
+                  AND (ad.Variant_ID IS NULL OR ad.Variant_ID <= 0 OR pv.Variant_ID IS NULL)");
+        } catch (Exception $e) {
+        }
+
+        try {
+            $stmt = $conn->query("
+                SELECT t.Activity_ID, t.Activity_Number, t.is_Online, t.Reference_ID, t.Activity_Type
+                FROM activity t
+                WHERE t.Activity_Type IN ('SALE', 'VOID')
+                  AND NOT EXISTS (SELECT 1 FROM activity_details td WHERE td.Activity_ID = t.Activity_ID)
+            ");
+            $missingActivities = $stmt ? $stmt->fetchAll(PDO::FETCH_ASSOC) : [];
+            if (empty($missingActivities)) {
+                return;
+            }
+
+            $insStmt = $conn->prepare("
+                INSERT INTO activity_details (Activity_ID, rtv_ID, Variant_ID, Quantity, Previous_Stock, New_Stock, Unit_Price)
+                VALUES (?, 0, ?, ?, ?, ?, ?)
+            ");
+
+            foreach ($missingActivities as $act) {
+                $aid = (int) $act['Activity_ID'];
+                $actNum = trim((string) ($act['Activity_Number'] ?? ''));
+                $isOnline = strtoupper(trim((string) ($act['is_Online'] ?? 'No'))) === 'YES';
+                $refId = (int) ($act['Reference_ID'] ?? 0);
+
+                if ($isOnline && $actNum !== '') {
+                    $sStmt = $conn->prepare("SELECT Sale_ID FROM sales WHERE Transaction_Number = ? LIMIT 1");
+                    $sStmt->execute([$actNum]);
+                } elseif ($refId > 0) {
+                    $sStmt = $conn->prepare("SELECT Sale_ID FROM sales WHERE Sale_ID = ? LIMIT 1");
+                    $sStmt->execute([$refId]);
+                } elseif ($actNum !== '') {
+                    $sStmt = $conn->prepare("SELECT Sale_ID FROM sales WHERE Transaction_Number = ? LIMIT 1");
+                    $sStmt->execute([$actNum]);
+                } else {
+                    continue;
+                }
+                $saleId = $sStmt->fetchColumn();
+                if (!$saleId) {
+                    continue;
+                }
+
+                $siStmt = $conn->prepare("SELECT Variant_ID, Quantity, Price FROM sales_item WHERE Sale_ID = ?");
+                $siStmt->execute([$saleId]);
+                $items = $siStmt->fetchAll(PDO::FETCH_ASSOC);
+
+                foreach ($items as $it) {
+                    $vId = (int) ($it['Variant_ID'] ?? 0);
+                    $qty = (int) ($it['Quantity'] ?? 1);
+                    $price = (float) ($it['Price'] ?? 0);
+                    if ($vId <= 0) {
+                        continue;
+                    }
+
+                    $stkStmt = $conn->prepare("SELECT Quantity_In_Stock FROM inventory WHERE Variant_ID = ?");
+                    $stkStmt->execute([$vId]);
+                    $curStock = (int) $stkStmt->fetchColumn();
+
+                    $insStmt->execute([$aid, $vId, $qty, $curStock, $curStock, $price]);
+                }
+            }
+        } catch (Exception $e) {
+        }
+    }
+}
+ensureActivityDetailsForSales($conn);
 
 if (!function_exists('isAssortedPlaceholderRow')) {
     function isAssortedPlaceholderRow($row)
@@ -58,11 +432,12 @@ if (!function_exists('filterAssortedParentRows')) {
     }
 }
 
-$User_id = $_SESSION['User_id'];
+$User_id = (int) $_SESSION['User_id'];
 $Role = $_SESSION['Role'] ?? 'ADMIN';
 $First_Name = $_SESSION['First_Name'] ?? '';
 $Last_Name = $_SESSION['Last_Name'] ?? '';
 $Full_Name = trim($First_Name . ' ' . $Last_Name);
+$isAuditLogScoped = ($Role !== 'ADMIN');
 
 $render_full_table = isset($_GET['render_full_table']);
 $print_mode = isset($_GET['print_mode']);
@@ -71,6 +446,11 @@ $print_mode = isset($_GET['print_mode']);
 
 // AJAX Handler for Audit Details (SOD & EOD)
 if (isset($_GET['get_audit_details'])) {
+    if (!in_array($Role, ['ADMIN', 'INVENTORY_STAFF'])) {
+        header('Content-Type: application/json', true, 403);
+        echo json_encode(['error' => 'Access denied']);
+        exit;
+    }
     $audit_id = (int) $_GET['get_audit_details'];
     try {
         // 1. Get current audit record date
@@ -139,13 +519,17 @@ if (isset($_GET['get_audit_details'])) {
 
 // AJAX Handler for Sale Details
 if (isset($_GET['get_sale_details'])) {
-    $sale_id = $_GET['get_sale_details'];
+    $sale_id = (int) $_GET['get_sale_details'];
+    $saleRole = $_SESSION['Role'] ?? 'ADMIN';
     try {
         $stmt = $conn->prepare("
-            SELECT s.*, u.First_Name, u.Last_Name, CONCAT(u.First_Name, ' ', u.Last_Name) as Cashier_Name,
-                   c.FB_Name, c.Contact_Number, c.FB_Link, c.Delivery_Address
+            SELECT s.*,
+                   u.First_Name, u.Last_Name,
+                   COALESCE(CONCAT(u.First_Name, ' ', u.Last_Name), 'Unassigned') as Cashier_Name,
+                   c.FB_Name, c.Contact_Number, c.FB_Link, c.Delivery_Address,
+                   c.First_Name AS Customer_First_Name, c.Last_Name AS Customer_Last_Name
             FROM sales s
-            INNER JOIN users u ON s.User_ID = u.User_ID
+            LEFT JOIN users u ON s.User_ID = u.User_ID
             LEFT JOIN customer c ON s.Customer_ID = c.Customer_ID
             WHERE s.Sale_ID = ?
         ");
@@ -153,6 +537,123 @@ if (isset($_GET['get_sale_details'])) {
         $sale = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if ($sale) {
+            /*
+             * Scoped roles may only open a sale that appears in their own audit
+             * history. ADMIN sees every sale. Without this the View button on the
+             * audit log would become a way to read any transaction by id.
+             */
+            if ($saleRole !== 'ADMIN') {
+                $scopeUserId = (int) ($_SESSION['User_id'] ?? 0);
+                $allowedStmt = $conn->prepare("
+                    SELECT
+                        (SELECT COUNT(*)
+                         FROM activity t
+                         WHERE t.Activity_Type = 'SALE'
+                           AND t.Reference_ID = ?
+                           AND t.Processed_By = ?)
+                      + (SELECT COUNT(*)
+                         FROM system_audit_logs sal
+                         WHERE sal.Action IN ('ONLINE_ORDER_UPDATE', 'ORDER_STATUS_UPDATE', 'PAYMENT_VERIFIED',
+                                              'PAYMENT_REJECTED', 'DELIVERY_RETRY', 'ORDER_CANCELLED', 'RIDER_ASSIGNED')
+                           AND sal.Description LIKE CONCAT('%#', ?, '%')
+                           AND sal.User_ID = ?)
+                ");
+                $allowedStmt->execute([$sale_id, $scopeUserId, (string) ($sale['Transaction_Number'] ?? ''), $scopeUserId]);
+                if ((int) $allowedStmt->fetchColumn() === 0) {
+                    echo json_encode(['error' => 'Access denied']);
+                    exit;
+                }
+            }
+
+            /*
+             * Order / status history for this sale. Two ledgers record it: the
+             * activity table (one row per status transition) and system_audit_logs
+             * (the order-lifecycle actions written by update_order_status.php).
+             * Both are merged so the modal shows the whole progression; a sale that
+             * only exists in one of them still gets a history. Sales recorded in
+             * neither come back empty and the modal says so instead of a blank
+             * section.
+             */
+            $historyStmt = $conn->prepare("
+                SELECT t.Activity_ID, t.Transaction_Date, t.Status, t.Notes, t.Processed_By,
+                       COALESCE(CONCAT(u.First_Name, ' ', u.Last_Name), 'System') AS Processed_By_Name
+                FROM activity t
+                LEFT JOIN users u ON t.Processed_By = u.User_ID
+                WHERE t.Activity_Type = 'SALE' AND t.Reference_ID = ?
+                ORDER BY t.Transaction_Date ASC, t.Activity_ID ASC
+            ");
+            $historyStmt->execute([$sale_id]);
+            $history = $historyStmt->fetchAll(PDO::FETCH_ASSOC);
+
+            // Order-lifecycle rows for the same transaction number.
+            $txnNumber = trim((string) ($sale['Transaction_Number'] ?? ''));
+            if ($txnNumber !== '') {
+                $orderActions = array_keys(salesOrderEventActions());
+                $inList = implode(',', array_fill(0, count($orderActions), '?'));
+                $orderHistoryStmt = $conn->prepare("
+                    SELECT sal.Log_ID, sal.Log_Date, sal.Action, sal.Description, sal.User_ID,
+                           COALESCE(CONCAT(u.First_Name, ' ', u.Last_Name), 'System') AS Processed_By_Name
+                    FROM system_audit_logs sal
+                    LEFT JOIN users u ON sal.User_ID = u.User_ID
+                    WHERE sal.Action IN ($inList)
+                      AND sal.Description LIKE CONCAT('%#', ?, '%')
+                    ORDER BY sal.Log_Date ASC, sal.Log_ID ASC
+                ");
+                $orderHistoryStmt->execute(array_merge($orderActions, [$txnNumber]));
+                foreach ($orderHistoryStmt->fetchAll(PDO::FETCH_ASSOC) as $oh) {
+                    $history[] = [
+                        'Activity_ID'       => null,
+                        'Log_ID'            => $oh['Log_ID'] ?? null,
+                        'Transaction_Date'  => $oh['Log_Date'] ?? '',
+                        'Status'            => '',
+                        'Status_Label'      => salesOrderEventStatus($oh['Action'] ?? '', $oh['Description'] ?? ''),
+                        'Notes'             => $oh['Description'] ?? '',
+                        'Processed_By'      => $oh['User_ID'] ?? null,
+                        'Processed_By_Name' => $oh['Processed_By_Name'] ?? 'System',
+                        'Source'            => 'system_audit_logs',
+                    ];
+                }
+            }
+
+            foreach ($history as &$h) {
+                $rawStatus = trim((string) ($h['Status'] ?? ''));
+                $h['Status_Label'] = $rawStatus === ''
+                    ? (trim((string) ($h['Status_Label'] ?? '')) ?: 'Recorded')
+                    : salesStatusLabel($rawStatus);
+                $h['Source'] = $h['Source'] ?? 'activity';
+            }
+            unset($h);
+
+            // Chronological, and drop the same transition recorded in both ledgers.
+            usort($history, static function ($a, $b) {
+                $ta = strtotime((string) ($a['Transaction_Date'] ?? '')) ?: 0;
+                $tb = strtotime((string) ($b['Transaction_Date'] ?? '')) ?: 0;
+                if ($ta !== $tb) {
+                    return $ta <=> $tb;
+                }
+                $ia = (int) ($a['Activity_ID'] ?? 0);
+                $ib = (int) ($b['Activity_ID'] ?? 0);
+                if ($ia !== $ib) {
+                    return $ia <=> $ib;
+                }
+                return strcmp((string) ($a['Source'] ?? ''), (string) ($b['Source'] ?? ''));
+            });
+            $deduped = [];
+            foreach ($history as $h) {
+                $prev = $deduped ? $deduped[count($deduped) - 1] : null;
+                if ($prev
+                    && $prev['Status_Label'] === $h['Status_Label']
+                    && (string) $prev['Transaction_Date'] === (string) $h['Transaction_Date']) {
+                    continue;
+                }
+                $deduped[] = $h;
+            }
+            $history = $deduped;
+            $sale['status_history'] = $history;
+
+            // The sale's own current status uses the same wording as the history rows.
+            $sale['Status_Label'] = salesStatusLabel($sale['Status'] ?? '');
+
             $returnedItemsStmt = $conn->prepare(" 
                         SELECT si.Quantity, si.Price, si.Subtotal,
                                p.Product_Name, p.Brand, pv.SKU,
@@ -196,17 +697,60 @@ if (isset($_GET['get_sale_details'])) {
 // AJAX Handler for Product Variants (from products.php)
 if (isset($_GET['get_variants'])) {
     $product_id = $_GET['get_variants'];
+    // Cost/batch columns are ADMIN-only: non-admins get exactly the old field set.
+    $variantCostSelect = '';
+    if (($Role ?? '') === 'ADMIN') {
+        $variantCostSelect = ",
+            p.Cost_Price AS Cost_Price,
+            p.Selling_Price AS Selling_Price,
+            (SELECT po.Cost_Price FROM purchase_orders po
+              WHERE po.Variant_ID = pv.Variant_ID AND po.Status = 'RECEIVED'
+              ORDER BY po.Received_Date DESC, po.Purchase_Order_ID DESC LIMIT 1) AS Last_Batch_Cost,
+            (SELECT DATE_FORMAT(po.Received_Date, '%Y-%m-%d') FROM purchase_orders po
+              WHERE po.Variant_ID = pv.Variant_ID AND po.Status = 'RECEIVED'
+              ORDER BY po.Received_Date DESC, po.Purchase_Order_ID DESC LIMIT 1) AS Last_Batch_Date";
+    }
     $stmt = $conn->prepare("
-        SELECT pv.Variant_ID, pv.Barcode, pv.SKU, s.Size, s.Size_Unit, c.Color_Name, COALESCE(i.Quantity_In_Stock, 0) as Stock
+        SELECT pv.Variant_ID, pv.Barcode, pv.SKU, s.Size, s.Size_Unit, c.Color_Name, COALESCE(i.Quantity_In_Stock, 0) as Stock{$variantCostSelect}
         FROM product_variants pv
         INNER JOIN sizes s ON pv.Size_ID = s.Size_ID
         INNER JOIN colors c ON pv.Color_ID = c.Color_ID
         LEFT JOIN inventory i ON pv.Variant_ID = i.Variant_ID
+        LEFT JOIN products p ON p.Product_ID = pv.Product_ID
         WHERE pv.Product_ID = ?
         ORDER BY s.Size, c.Color_Name
     ");
     $stmt->execute([$product_id]);
-    echo json_encode($stmt->fetchAll(PDO::FETCH_ASSOC));
+    $variantRows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    // Per-batch received history (ADMIN-only), newest batch first. PO receipts
+    // come from purchase_orders; Add Product / Stock Addition batches (which
+    // the Add modal records only in activity_details, never as PO rows) are
+    // appended with their activity number as the Reference.
+    if (($Role ?? '') === 'ADMIN' && !empty($variantRows)) {
+        $batchStmt = $conn->prepare("
+            (SELECT PO_Number AS Reference, DATE_FORMAT(Received_Date, '%Y-%m-%d') AS Received_Date,
+                    Cost_Price, Quantity_Received
+             FROM purchase_orders
+             WHERE Variant_ID = ? AND Status = 'RECEIVED' AND Received_Date IS NOT NULL)
+            UNION ALL
+            (SELECT a.Activity_Number AS Reference, DATE_FORMAT(a.Transaction_Date, '%Y-%m-%d') AS Received_Date,
+                    ad.Unit_Price AS Cost_Price, ad.Quantity AS Quantity_Received
+             FROM activity_details ad
+             JOIN activity a ON a.Activity_ID = ad.Activity_ID
+             WHERE ad.Variant_ID = ?
+               AND a.Activity_Type IN ('Stock Addition', 'ADD PRODUCT')
+               AND a.Status = 'COMPLETED'
+               AND (ad.rtv_ID IS NULL OR ad.rtv_ID = 0))
+            ORDER BY Received_Date DESC
+        ");
+        foreach ($variantRows as &$vRow) {
+            $vId = (int) ($vRow['Variant_ID'] ?? 0);
+            $batchStmt->execute([$vId, $vId]);
+            $vRow['batches'] = $batchStmt->fetchAll(PDO::FETCH_ASSOC);
+        }
+        unset($vRow);
+    }
+    echo json_encode($variantRows);
     exit;
 }
 
@@ -216,7 +760,8 @@ if (isset($_GET['get_customer_orders'])) {
     $customer_id = $_GET['get_customer_orders'];
     try {
         $stmt = $conn->prepare("
-            SELECT Sale_ID, Transaction_Number, Sale_Date, Payment_Method, Status, Total
+            SELECT Sale_ID, Transaction_Number, Sale_Date, Payment_Method, Status, Total,
+                CASE WHEN is_Online = 'Yes' THEN 'Online' ELSE 'Walk-in' END AS Order_Type
             FROM sales
             WHERE Customer_ID = ?
             ORDER BY Sale_Date DESC
@@ -265,25 +810,20 @@ $allowedReports = [
         'receiving_history',
         'customers',
         'audit_logs',
-        'activity_logs',
+        'daily_audit',
         'stock_movement'
     ],
     'INVENTORY_STAFF' => [
         'purchase_orders',
         'stock_performance',
         'stock_movement',
-        'activity_logs'
+        'audit_logs',
+        'daily_audit'
     ],
     'CASHIER' => [
-        'activity_logs',
+        'audit_logs',
         'customers',
     ]
-];
-
-$allowedActivityFilters = [
-    'ADMIN' => ['all', 'purchase_orders', 'stock_adjustment', 'return to vendor', 'exchange', 'returned', 'sales', 'void_items'],
-    'INVENTORY_STAFF' => ['all', 'purchase_orders', 'stock_adjustment', 'return to vendor'],
-    'CASHIER' => ['all', 'exchange', 'returned', 'sales']
 ];
 
 // Define Report Categories for UI
@@ -297,11 +837,10 @@ $reportCategories = [
     ],
     'Inventory' => [
         'product_catalog' => ['label' => 'Product Catalog', 'icon' => 'fas fa-boxes-stacked'],
-        'stock_performance' => ['label' => 'Inventory Health', 'icon' => 'fas fa-heart-pulse'],
+        'stock_movement' => ['label' => 'Inventory Movement', 'icon' => 'fas fa-exchange-alt'],
         'receiving_history' => ['label' => 'Stock-In History', 'icon' => 'fas fa-truck-loading'],
-        'stock_movement' => ['label' => 'Stock Movement', 'icon' => 'fas fa-exchange-alt'],
-        'audit_logs' => ['label' => 'Audit History', 'icon' => 'fas fa-clipboard-check'],
-        'activity_logs' => ['label' => 'Activity Log Report', 'icon' => 'fas fa-history']
+        'daily_audit' => ['label' => 'Daily Inventory Audit', 'icon' => 'fas fa-clipboard-check'],
+        'audit_logs' => ['label' => 'Audit History', 'icon' => 'fas fa-clipboard-check']
     ],
     'Other' => [
         'purchase_orders' => ['label' => 'Suppliers (PO)', 'icon' => 'fas fa-file-invoice'],
@@ -319,7 +858,8 @@ if (!isset($allowedReports[$Role])) {
 $hubMetrics = [];
 try {
     // Today's Profit
-    $stmt = $conn->prepare("SELECT SUM(si.Subtotal - (si.Quantity * p.Cost_Price)) FROM sales s JOIN sales_item si ON s.Sale_ID = si.Sale_ID JOIN product_variants pv ON si.Variant_ID = pv.Variant_ID JOIN products p ON pv.Product_ID = p.Product_ID WHERE s.Status = 'COMPLETED' AND DATE(s.Sale_Date) = CURDATE()");
+    // Today's Profit uses the historical batch cost per sold unit, not the product's latest cost.
+    $stmt = $conn->prepare("SELECT SUM(si.Subtotal - (si.Quantity * (" . historicalBatchCostExpr('si', 's', 'p.Cost_Price') . "))) FROM sales s JOIN sales_item si ON s.Sale_ID = si.Sale_ID JOIN product_variants pv ON si.Variant_ID = pv.Variant_ID JOIN products p ON pv.Product_ID = p.Product_ID WHERE " . salesRevenueStatusFilter('s') . " AND DATE(s.Revenue_Date) = CURDATE()");
     $stmt->execute();
     $hubMetrics['sales_summary'] = '₱' . number_format($stmt->fetchColumn() ?: 0, 0);
 
@@ -355,7 +895,7 @@ try {
     $hubMetrics['customers'] = $stmt->fetchColumn() . ' Customers';
 
     // Pending POs
-    $stmt = $conn->query("SELECT COUNT(*) FROM purchase_orders WHERE Status = 'PENDING'");
+    $stmt = $conn->query("SELECT COUNT(DISTINCT PO_Number) FROM purchase_orders WHERE Status = 'PENDING'");
     $hubMetrics['purchase_orders'] = $stmt->fetchColumn() . ' Pending POs';
 
     // Last Stock In
@@ -366,10 +906,6 @@ try {
     $stmt = $conn->query("SELECT COUNT(*) FROM daily_audits WHERE DATE(Audit_Date) = CURDATE()");
     $hubMetrics['audit_logs'] = $stmt->fetchColumn() > 0 ? 'Audited Today' : 'Pending Audit';
 
-    // Activity Log (damaged products)
-    $stmt = $conn->query("SELECT COUNT(*) FROM `activity` WHERE Activity_Type = 'ADJUSTMENT' AND Notes LIKE '%[DAMAGED PRODUCT]%'");
-    $hubMetrics['activity_logs'] = $stmt->fetchColumn() . ' Damage Records';
-
     // Stock Movement (all activity_details rows)
     $stmt = $conn->query("SELECT COUNT(*) FROM activity_details");
     $hubMetrics['stock_movement'] = $stmt->fetchColumn() . ' Movements';
@@ -378,74 +914,115 @@ try {
     // Fallback for missing tables or columns
 }
 
-$report_type = $_GET['report_type'] ?? 'activity_logs';
+// Redirect any activity_logs references to the unified audit_logs
+if (($_GET['report_type'] ?? '') === 'activity_logs') {
+    $redirectParams = $_GET;
+    unset($redirectParams['report_type']);
+    $redirectParams['report_type'] = 'audit_logs';
+    header("Location: reports.php?" . http_build_query($redirectParams));
+    exit;
+}
 
+$report_type = $_GET['report_type'] ?? 'audit_logs';
+
+// ACTIVITY LOG COMPUTAION
 // ACTIVITY LOG COMPUTAION
 $activityHubCards = [];
 try {
     if ($Role === 'CASHIER') {
-
         $activityHubCards[] = [
-            'label' => '',
-            'icon' => 'fas fa-receipt',
-            'href' => '?report_type=activity_logs&activity_filter=all',
-            'metric' => 'Activity Logs'
+            'key' => 'audit_logs',
+            'title' => 'Audit Logs',
+            'href' => '?report_type=audit_logs',
+            'metric' => 'Audit Logs',
+            'subtext' => 'Activity Logs',
+            'icon' => 'fas fa-clipboard-list'
         ];
 
+        $custCount = (int) ($conn->query("SELECT COUNT(*) FROM customer")->fetchColumn() ?: 0);
         $activityHubCards[] = [
-            'label' => "Customer List Reports",
-            'icon' => 'fas fa-heart-pulse',
+            'key' => 'customers',
+            'title' => 'Customers List',
             'href' => '?report_type=customers',
-            'metric' => $hubMetrics['customers'] ?? '0 Customers'
+            'metric' => number_format($custCount) . ' Customers',
+            'subtext' => 'Customer Accounts',
+            'icon' => 'fas fa-users'
         ];
-
-
 
     } elseif ($Role === 'INVENTORY_STAFF') {
         $activityHubCards[] = [
-            'label' => '',
-            'icon' => 'fas fa-history',
-            'href' => '?report_type=activity_logs&activity_filter=all',
-            'metric' => 'Activity Logs'
+            'key' => 'audit_logs',
+            'title' => 'Audit Logs',
+            'href' => '?report_type=audit_logs',
+            'metric' => 'Audit Logs',
+            'subtext' => 'Activity Logs',
+            'icon' => 'fas fa-clipboard-list'
         ];
+        $smCount = (int) ($conn->query("SELECT COUNT(*) FROM activity_details")->fetchColumn() ?: 0);
         $activityHubCards[] = [
-            'label' => 'Inventory Health',
-            'icon' => 'fas fa-heart-pulse',
-            'href' => '?report_type=stock_performance',
-            'metric' => $hubMetrics['stock_performance'] ?? '0 Slow Items'
+            'key' => 'stock_movement',
+            'title' => 'Inventory Movement',
+            'href' => '?report_type=stock_movement',
+            'metric' => number_format($smCount) . ' Movements',
+            'subtext' => 'Stock In & Out Records',
+            'icon' => 'fas fa-boxes-stacked'
+        ];
+        $auditToday = (int) ($conn->query("SELECT COUNT(*) FROM daily_audits WHERE DATE(Audit_Date) = CURDATE()")->fetchColumn() ?: 0);
+        $activityHubCards[] = [
+            'key' => 'daily_audit',
+            'title' => 'Daily Inventory Movement',
+            'href' => '?report_type=daily_audit',
+            'metric' => ($auditToday > 0 ? 'Audited Today' : 'Pending Audit'),
+            'subtext' => 'Daily Audits (SOD / EOD)',
+            'icon' => 'fas fa-calendar-check'
         ];
     } else {
         $actTotal = (int) $conn->query("SELECT COUNT(*) FROM `activity` WHERE Activity_Type IN ('EXCHANGE','ADJUSTMENT','RETURN','VOID')")->fetchColumn();
         $cartTotal = (int) $conn->query("SELECT COUNT(*) FROM cart_action_logs")->fetchColumn();
         $rtvTotal = (int) $conn->query("SELECT COUNT(*) FROM rtv_records")->fetchColumn();
         $salesTotal = (int) $conn->query("SELECT COUNT(*) FROM sales")->fetchColumn();
-        $poTotal = (int) $conn->query("SELECT COUNT(*) FROM purchase_orders")->fetchColumn();
-        $summary['total_activities'] = $actTotal + $cartTotal + $rtvTotal + $salesTotal + $poTotal;
+        $poTotal = (int) $conn->query("SELECT COUNT(DISTINCT PO_Number) FROM purchase_orders")->fetchColumn();
+        $totalActivities = $actTotal + $cartTotal + $rtvTotal + $salesTotal + $poTotal;
+        $summary['total_activities'] = $totalActivities;
+
+        $smCount = (int) ($conn->query("SELECT COUNT(*) FROM activity_details")->fetchColumn() ?: 0);
+        $auditToday = (int) ($conn->query("SELECT COUNT(*) FROM daily_audits WHERE DATE(Audit_Date) = CURDATE()")->fetchColumn() ?: 0);
+        $custCount = (int) ($conn->query("SELECT COUNT(*) FROM customer")->fetchColumn() ?: 0);
 
         $activityHubCards[] = [
-            'label' => 'Activity Logs',
-            'icon' => 'fas fa-history',
-            'href' => '?report_type=activity_logs&activity_filter=all',
-            'metric' => $actTotal + $cartTotal + $rtvTotal + $salesTotal + $poTotal . ' Logs'
-        ];
-
-        $activityHubCards[] = [
-            'label' => 'Inventory Health',
-            'icon' => 'fas fa-heart-pulse',
-            'href' => '?report_type=stock_performance',
-            'metric' => $hubMetrics['stock_performance'] ?? '0 Slow Items'
-        ];
-        $activityHubCards[] = [
-            'label' => 'Operational Reports',
-            'icon' => 'fas fa-heart-pulse',
+            'key' => 'audit_logs',
+            'title' => 'Audit Logs',
             'href' => '?report_type=audit_logs',
-            'metric' => $hubMetrics['audit_logs'] ?? 'Pending Audit'
+            'metric' => number_format($totalActivities) . ' Logs',
+            'subtext' => 'System & User Activities',
+            'icon' => 'fas fa-clipboard-list'
         ];
+
         $activityHubCards[] = [
-            'label' => "Customer List Reports",
-            'icon' => 'fas fa-heart-pulse',
+            'key' => 'stock_movement',
+            'title' => 'Inventory Movement',
+            'href' => '?report_type=stock_movement',
+            'metric' => number_format($smCount) . ' Movements',
+            'subtext' => 'Stock In & Out Records',
+            'icon' => 'fas fa-boxes-stacked'
+        ];
+
+        $activityHubCards[] = [
+            'key' => 'daily_audit',
+            'title' => 'Daily Inventory Movement',
+            'href' => '?report_type=daily_audit',
+            'metric' => ($auditToday > 0 ? 'Audited Today' : 'Pending Audit'),
+            'subtext' => 'Daily Audits (SOD / EOD)',
+            'icon' => 'fas fa-calendar-check'
+        ];
+
+        $activityHubCards[] = [
+            'key' => 'customers',
+            'title' => 'Customers List',
             'href' => '?report_type=customers',
-            'metric' => $hubMetrics['customers'] ?? '0 Customers'
+            'metric' => number_format($custCount) . ' Customers',
+            'subtext' => 'Registered Customer Base',
+            'icon' => 'fas fa-users'
         ];
     }
 
@@ -477,17 +1054,8 @@ $category_filter = $_GET['category'] ?? '';
 $brand_filter = $_GET['brand'] ?? '';
 $status_filter = $_GET['status_filter'] ?? 'all';
 $channel_filter = $_GET['channel_filter'] ?? 'all';
-$activity_filter = $_GET['activity_filter'] ?? 'all';
 $currentMonth = (int) date('n');
 $currentYear = (int) date('Y');
-$activityChartPeriod = in_array($_GET['chart_period'] ?? 'month', ['year', 'month', 'day'], true)
-    ? ($_GET['chart_period'] ?? 'month')
-    : 'month';
-$activityChartYear = (int) ($_GET['chart_year'] ?? $currentYear);
-$activityChartYear = in_array($activityChartYear, [2025, 2026], true) ? $activityChartYear : $currentYear;
-$activityChartMonth = (int) ($_GET['chart_month'] ?? $currentMonth);
-$activityChartMonth = ($activityChartMonth >= 1 && $activityChartMonth <= 12) ? $activityChartMonth : $currentMonth;
-$activityChartData = [];
 $customerChartPeriod = in_array($_GET['customer_chart_period'] ?? 'month', ['year', 'month', 'day'], true)
     ? ($_GET['customer_chart_period'] ?? 'month')
     : 'month';
@@ -511,6 +1079,15 @@ $reportTitle = '';
 $reportDescription = '';
 $summary = [];
 $error_msg = '';
+// Sales insight (Audit Logs -> Activity Type = Sales only). Populated inside the
+// audit_logs case; defaults keep the Sales-only section hidden everywhere else.
+$isSalesActivityView = false;
+$salesTopProducts = [];
+$salesTopTotalUnits = 0;
+$salesTopTotalRevenue = 0;
+$salesTopTotalProfit = 0;
+$salesTopMaxUnits = 1;
+$salesTopSubtitle = '';
 
 // Handle Z-Read Generation
 if (isset($_POST['generate_z_read']) && in_array($Role, ['ADMIN'])) {
@@ -520,7 +1097,7 @@ if (isset($_POST['generate_z_read']) && in_array($Role, ['ADMIN'])) {
         // 1. Aggregate daily data - Using same logic as sales.php metrics
         $stmt = $conn->prepare("
             SELECT
-                COALESCE(SUM(CASE WHEN sq.Status NOT IN ('Payment Verification','VOIDED','CANCELLED') THEN sq.Sale_Total ELSE 0 END), 0) AS Total_Sales,
+                COALESCE(SUM(CASE WHEN {$salesStatusCondSq} THEN sq.Sale_Total ELSE 0 END), 0) AS Total_Sales,
                 0 AS Total_VAT,
                 COALESCE(SUM(Discount_Amount), 0) AS Total_Discounts
             FROM sales s
@@ -555,9 +1132,9 @@ if (isset($_POST['generate_z_read']) && in_array($Role, ['ADMIN'])) {
                         ELSE s.Total
                     END AS Sale_Total
                 FROM sales s
-                WHERE DATE(s.Sale_Date) = ?
+                WHERE DATE(Revenue_Date) = ?
             ) sq ON s.Sale_ID = sq.Sale_ID
-            WHERE DATE(s.Sale_Date) = ? AND s.Status = 'COMPLETED'
+            WHERE DATE(s.Revenue_Date) = ? AND s.Status = 'COMPLETED'
         ");
         $stmt->execute([$z_date, $z_date]);
         $salesZ = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -583,7 +1160,7 @@ if (isset($_POST['generate_z_read']) && in_array($Role, ['ADMIN'])) {
         // 2. Breakdown by payment method — include exchange cash movement using activity notes
         $stmt = $conn->prepare("SELECT Payment_Method, SUM(TotalAmount) as Total FROM (
                 SELECT Payment_Method, Total as TotalAmount FROM sales
-                WHERE DATE(Sale_Date) = ? AND Status = 'COMPLETED'
+                WHERE DATE(Revenue_Date) = ? AND Status = 'COMPLETED'
                 UNION ALL
                 SELECT JSON_UNQUOTE(JSON_EXTRACT(Notes, '$.payment_method')) AS Payment_Method,
                        Exchange_Difference AS TotalAmount
@@ -599,7 +1176,7 @@ if (isset($_POST['generate_z_read']) && in_array($Role, ['ADMIN'])) {
         $card = ($payments['CARD'] ?? 0) + ($payments['CREDIT'] ?? 0);
 
         // 3. Items count
-        $stmt = $conn->prepare("SELECT SUM(si.Quantity) FROM sales_item si JOIN sales s ON si.Sale_ID = s.Sale_ID WHERE DATE(s.Sale_Date) = ? AND s.Status = 'COMPLETED'");
+        $stmt = $conn->prepare("SELECT SUM(si.Quantity) FROM sales_item si JOIN sales s ON si.Sale_ID = s.Sale_ID WHERE DATE(s.Revenue_Date) = ? AND s.Status = 'COMPLETED'");
         $stmt->execute([$z_date]);
         $items_sold = $stmt->fetchColumn() ?: 0;
 
@@ -639,9 +1216,14 @@ if (isset($_POST['generate_z_read']) && in_array($Role, ['ADMIN'])) {
 
 
 // Only load categories and brands if needed for current report type
-if (in_array($report_type, ['product_sales', 'inventory_analytics', 'category_sales', 'product_catalog', 'stock_performance'])) {
+if (in_array($report_type, ['product_sales', 'inventory_analytics', 'category_sales', 'product_catalog', 'stock_performance', 'stock_movement'])) {
     $categories = $conn->query("SELECT * FROM category ORDER BY Category_Name")->fetchAll(PDO::FETCH_ASSOC);
     $brands = $conn->query("SELECT DISTINCT Brand FROM products ORDER BY Brand")->fetchAll(PDO::FETCH_ASSOC);
+}
+// Product-catalog options for the Inventory Movement product filter tab
+$smProducts = [];
+if ($report_type === 'stock_movement') {
+    $smProducts = $conn->query("SELECT Product_ID, Brand, Product_Name FROM products ORDER BY Brand, Product_Name")->fetchAll(PDO::FETCH_ASSOC);
 }
 
 try {
@@ -697,7 +1279,7 @@ try {
             $countSql = "SELECT COUNT(*) FROM sales WHERE 1=1";
             $countParams = [];
             if ($is_date_filter) {
-                $countSql .= " AND Sale_Date BETWEEN :date_from AND :date_to";
+                $countSql .= " AND Revenue_Date BETWEEN :date_from AND :date_to";
                 $countParams[':date_from'] = $date_from . ' 00:00:00';
                 $countParams[':date_to'] = $date_to . ' 23:59:59';
             }
@@ -737,7 +1319,7 @@ try {
                 LEFT JOIN customer c ON s.Customer_ID = c.Customer_ID
                 WHERE 1=1";
             if ($is_date_filter) {
-                $sql .= " AND s.Sale_Date BETWEEN :date_from AND :date_to";
+                $sql .= " AND s.Revenue_Date BETWEEN :date_from AND :date_to";
             }
             if ($status_filter !== 'all') {
                 $sql .= " AND s.Status = :status_filter";
@@ -771,10 +1353,12 @@ try {
             $reportDescription = 'General business performance and summaries';
 
             // 1. Get total records for pagination
-            $countSql = "SELECT COUNT(*) FROM sales WHERE 1=1";
+            // Uses the same Revenue_Date window and status predicate as every other
+            // sales surface, so the row list can never disagree with the counts.
+            $countSql = "SELECT COUNT(*) FROM sales WHERE " . $salesStatusCond;
             $countParams = [];
             if ($is_date_filter) {
-                $countSql .= " AND Sale_Date BETWEEN :date_from AND :date_to";
+                $countSql .= " AND Revenue_Date BETWEEN :date_from AND :date_to";
                 $countParams[':date_from'] = $date_from . ' 00:00:00';
                 $countParams[':date_to'] = $date_to . ' 23:59:59';
             }
@@ -788,7 +1372,7 @@ try {
                 SELECT 
                     s.Sale_ID,
                     s.Transaction_Number,
-                    DATE_FORMAT(s.Sale_Date, '%Y-%m-%d %h:%i %p') as Sale_Date,
+                    DATE_FORMAT(s.Revenue_Date, '%Y-%m-%d %h:%i %p') as Sale_Date,
                     s.Subtotal,
                     s.Total,
                     s.Discount_Amount,
@@ -809,12 +1393,12 @@ try {
                 LEFT JOIN users h ON s.Handled_By = h.User_ID
                 LEFT JOIN users u ON s.User_ID = u.User_ID
                 LEFT JOIN customer c ON s.Customer_ID = c.Customer_ID
-                WHERE 1=1";
+                WHERE " . $salesStatusCondS;
             if ($is_date_filter) {
-                $sql .= " AND s.Sale_Date BETWEEN :date_from AND :date_to";
+                $sql .= " AND s.Revenue_Date BETWEEN :date_from AND :date_to";
             }
             $sql .= "
-                ORDER BY s.Sale_Date DESC";
+                ORDER BY s.Revenue_Date DESC";
             if (!$render_full_table) {
                 $sql .= "
                     LIMIT :limit OFFSET :offset";
@@ -833,13 +1417,15 @@ try {
             $reportData = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
             // 3. Advanced Metrics (Gross, Net, Online/Walkin, Returns) - Using same logic as sales.php metrics
-            $dateCondition = $is_date_filter ? "Sale_Date BETWEEN :date_from AND :date_to" : "1=1";
+            $dateCondition = $is_date_filter ? "Revenue_Date BETWEEN :date_from AND :date_to" : "1=1";
             $actDateCondition = $is_date_filter ? "Transaction_Date BETWEEN :date_from AND :date_to" : "1=1";
+            // Profit must use each sold unit's historical batch cost, not the product's latest cost.
+            $histCostSalesAgg = historicalBatchCostExpr('si', 'sales', 'p.Cost_Price');
             $metricsSql = "
                 SELECT 
-                    SUM(CASE WHEN Status NOT IN ('VOIDED', 'Cancelled', 'CANCELLED', 'Payment Verification', 'Re-upload Proof of Payment') THEN Subtotal ELSE 0 END) as Gross_Sales,
+                    SUM(CASE WHEN {$salesStatusCond} THEN Subtotal ELSE 0 END) as Gross_Sales,
                     COALESCE((
-                        SELECT SUM(CASE WHEN sq.Status NOT IN ('Payment Verification','VOIDED','CANCELLED') THEN sq.Sale_Total ELSE 0 END)
+                        SELECT SUM(CASE WHEN {$salesStatusCondSq} THEN sq.Sale_Total ELSE 0 END)
                         FROM (
                             SELECT
                                 s.Sale_ID,
@@ -876,7 +1462,7 @@ try {
                     ), 0)
                     + COALESCE((SELECT SUM(Exchange_Difference) FROM activity WHERE Activity_Type = 'EXCHANGE' AND $actDateCondition AND Status = 'COMPLETED'), 0) as Net_Sales,
                     COALESCE((
-                        SELECT SUM(CASE WHEN sq.Status NOT IN ('Payment Verification','VOIDED','CANCELLED') THEN sq.Sale_Total ELSE 0 END)
+                        SELECT SUM(CASE WHEN {$salesStatusCondSq} THEN sq.Sale_Total ELSE 0 END)
                         FROM (
                             SELECT
                                 s.Sale_ID,
@@ -914,10 +1500,10 @@ try {
                     + COALESCE((SELECT SUM(Exchange_Difference) FROM activity WHERE Activity_Type = 'EXCHANGE' AND $actDateCondition AND Status = 'COMPLETED'), 0) as Total_Sales,
                     COUNT(CASE WHEN Status = 'REFUNDED' OR Status = 'CANCELLED' OR Status = 'Cancelled' THEN 1 END) as Refund_Count,
                     SUM(CASE WHEN Status = 'REFUNDED' OR Status = 'CANCELLED' OR Status = 'Cancelled' THEN Subtotal ELSE 0 END) as Refund_Amount,
-                    COUNT(CASE WHEN Status NOT IN ('VOIDED', 'Cancelled', 'CANCELLED', 'Payment Verification', 'Re-upload Proof of Payment') THEN Sale_ID END) as Total_Trans,
-                    SUM(CASE WHEN is_Online = 'Yes' AND Status NOT IN ('VOIDED', 'Cancelled', 'CANCELLED', 'Payment Verification', 'Re-upload Proof of Payment') THEN 1 ELSE 0 END) as Total_Online,
-                    SUM(CASE WHEN is_Online = 'No' AND Status NOT IN ('VOIDED', 'Cancelled', 'CANCELLED', 'Payment Verification', 'Re-upload Proof of Payment') THEN 1 ELSE 0 END) as Total_Walkin,
-                    SUM(CASE WHEN Status NOT IN ('VOIDED', 'Cancelled', 'CANCELLED', 'Payment Verification', 'Re-upload Proof of Payment') THEN Subtotal - (SELECT SUM(si.Quantity * p.Cost_Price) FROM sales_item si JOIN products p ON (SELECT Product_ID FROM product_variants WHERE Variant_ID = si.Variant_ID) = p.Product_ID WHERE si.Sale_ID = sales.Sale_ID) ELSE 0 END) as Total_Profit
+                    COUNT(CASE WHEN {$salesStatusCond} THEN Sale_ID END) as Total_Trans,
+                    SUM(CASE WHEN is_Online = 'Yes' AND {$salesStatusCond} THEN 1 ELSE 0 END) as Total_Online,
+                    SUM(CASE WHEN is_Online = 'No' AND {$salesStatusCond} THEN 1 ELSE 0 END) as Total_Walkin,
+                    SUM(CASE WHEN {$salesStatusCond} THEN Subtotal - (SELECT SUM(si.Quantity * ({$histCostSalesAgg})) FROM sales_item si JOIN products p ON (SELECT Product_ID FROM product_variants WHERE Variant_ID = si.Variant_ID) = p.Product_ID WHERE si.Sale_ID = sales.Sale_ID) ELSE 0 END) as Total_Profit
                 FROM sales
                 WHERE $dateCondition
             ";
@@ -940,14 +1526,14 @@ try {
             $summary['total_profit'] = $metrics['Total_Profit'] ?? 0;
 
             // 4. Top 5 Selling Products
-            $topDateCond = $is_date_filter ? "s.Sale_Date BETWEEN :date_from AND :date_to AND" : "";
+            $topDateCond = $is_date_filter ? "s.Revenue_Date BETWEEN :date_from AND :date_to AND" : "";
             $topProductsSql = "
                 SELECT p.Product_Name, SUM(si.Quantity) as Sold, SUM(si.Subtotal) as Revenue
                 FROM sales s
                 JOIN sales_item si ON s.Sale_ID = si.Sale_ID
                 JOIN product_variants pv ON si.Variant_ID = pv.Variant_ID
                 JOIN products p ON pv.Product_ID = p.Product_ID
-                WHERE $topDateCond s.Status NOT IN ('VOIDED', 'Cancelled', 'CANCELLED', 'Payment Verification', 'Re-upload Proof of Payment')
+                WHERE $topDateCond {$salesStatusCondS}
                 GROUP BY p.Product_ID
                 ORDER BY Sold DESC
                 LIMIT 5
@@ -962,12 +1548,12 @@ try {
             $summary['top_products'] = $topProductsStmt->fetchAll(PDO::FETCH_ASSOC);
 
             // 5. Sales Trend (Growth Analysis)
-            $trendDateCond = $is_date_filter ? "Sale_Date BETWEEN :date_from AND :date_to AND" : "";
+            $trendDateCond = $is_date_filter ? "Revenue_Date BETWEEN :date_from AND :date_to AND" : "";
             $trendActDateCond = $is_date_filter ? "Transaction_Date BETWEEN :date_from AND :date_to AND" : "";
             $trendSql = "
                 SELECT Day, SUM(Total) AS Total FROM (
-                    SELECT DATE(Sale_Date) as Day, Total FROM sales
-                    WHERE $trendDateCond Status NOT IN ('VOIDED', 'Cancelled', 'CANCELLED', 'Payment Verification', 'Re-upload Proof of Payment')
+                    SELECT DATE(Revenue_Date) as Day, Total FROM sales
+                    WHERE $trendDateCond {$salesStatusCond}
                     UNION ALL
                     SELECT DATE(Transaction_Date) as Day, Exchange_Difference AS Total
                     FROM activity
@@ -995,7 +1581,7 @@ try {
             $whereConditions = ["1=1"];
             $params = [];
             if ($is_date_filter) {
-                $whereConditions[] = "s.Sale_Date BETWEEN :date_from AND :date_to";
+                $whereConditions[] = "s.Revenue_Date BETWEEN :date_from AND :date_to";
                 $params[':date_from'] = $date_from . ' 00:00:00';
                 $params[':date_to'] = $date_to . ' 23:59:59';
             }
@@ -1010,6 +1596,8 @@ try {
                 $params[':brand'] = $brand_filter;
             }
 
+            // Per-unit profit uses each sold unit's historical batch cost, not the product's latest cost.
+            $histCostVariant = historicalBatchCostExpr('si', 's', 'p.Cost_Price');
             $sql = "
                 SELECT 
                     p.Brand,
@@ -1019,11 +1607,11 @@ try {
                     CONCAT(sz.Size, ' ', sz.Size_Unit) as Size,
                     c.Color_Name,
                     SUM(si.Quantity) as Units_Sold,
-                    p.Cost_Price,
+                    ROUND(SUM(({$histCostVariant}) * si.Quantity) / NULLIF(SUM(si.Quantity), 0), 2) as Cost_Price,
                     si.Price as Selling_Price,
                     SUM(si.Subtotal) as Total_Revenue,
-                    SUM((si.Price - p.Cost_Price) * si.Quantity) as Total_Profit,
-                    ROUND((SUM((si.Price - p.Cost_Price) * si.Quantity) / SUM(si.Subtotal)) * 100, 2) as Profit_Margin
+                    SUM((si.Price - ({$histCostVariant})) * si.Quantity) as Total_Profit,
+                    ROUND((SUM((si.Price - ({$histCostVariant})) * si.Quantity) / SUM(si.Subtotal)) * 100, 2) as Profit_Margin
                 FROM sales s
                 INNER JOIN sales_item si ON s.Sale_ID = si.Sale_ID
                 INNER JOIN product_variants pv ON si.Variant_ID = pv.Variant_ID
@@ -1071,28 +1659,36 @@ try {
                 $params[':date_to'] = $date_to . ' 23:59:59';
             }
 
+            $poStatusExpr = "
+                CASE 
+                    WHEN SUM(CASE WHEN po.Status = 'PENDING' THEN 1 ELSE 0 END) > 0 THEN 'PENDING'
+                    WHEN SUM(CASE WHEN po.Status = 'CANCELLED' THEN 1 ELSE 0 END) = COUNT(*) THEN 'CANCELLED'
+                    WHEN SUM(CASE WHEN po.Status = 'REJECTED' THEN 1 ELSE 0 END) = COUNT(*) THEN 'REJECTED'
+                    WHEN SUM(CASE WHEN po.Status = 'RECEIVED' THEN 1 ELSE 0 END) = COUNT(*) THEN 'RECEIVED'
+                    WHEN SUM(CASE WHEN po.Status = 'APPROVED' THEN 1 ELSE 0 END) > 0 THEN 'APPROVED'
+                    ELSE COALESCE(NULLIF(MIN(po.Status), ''), 'PENDING')
+                END
+            ";
+
             $sql = "
                 SELECT 
                     po.PO_Number,
-                    s.Supplier_Name,
-                    DATE_FORMAT(po.Order_Date, '%Y-%m-%d') as Order_Date,
-                    DATE_FORMAT(po.Expected_Date, '%Y-%m-%d') as Expected_Delivery,
-                    DATE_FORMAT(po.Received_Date, '%Y-%m-%d') as Actual_Delivery,
-                    po.Total_Cost as Subtotal,
-                    po.Status,
+                    MAX(s.Supplier_Name) as Supplier_Name,
+                    DATE_FORMAT(MAX(po.Order_Date), '%Y-%m-%d') as Order_Date,
+                    DATE_FORMAT(MIN(po.Expected_Date), '%Y-%m-%d') as Expected_Delivery,
+                    DATE_FORMAT(MAX(po.Received_Date), '%Y-%m-%d') as Actual_Delivery,
+                    SUM(po.Total_Cost) as Subtotal,
+                    {$poStatusExpr} AS Status,
                     'PAID' as Payment_Status,
-                    CONCAT(u.First_Name, ' ', u.Last_Name) as Ordered_By,
-                    1 as Total_Items,
-                    po.Quantity_Ordered as Total_Quantity
-                    COALESCE(td.Quantity, vsi.Quantity) AS Qty_Changed,
-po.Quantity_Ordered AS PO_Qty_Ordered,
-td.Previous_Stock,
-td.New_Stock,
+                    CONCAT(MAX(u.First_Name), ' ', MAX(u.Last_Name)) as Ordered_By,
+                    COUNT(*) as Total_Items,
+                    SUM(po.Quantity_Ordered) as Total_Quantity
                 FROM purchase_orders po
                 LEFT JOIN users u ON po.User_ID = u.User_ID
                 LEFT JOIN supplier s ON po.Supplier_ID = s.Supplier_ID
                 WHERE " . implode(" AND ", $whereConditions) . "
-                ORDER BY po.Order_Date DESC
+                GROUP BY po.PO_Number
+                ORDER BY MAX(po.Order_Date) DESC
             ";
 
             $stmt = $conn->prepare($sql);
@@ -1104,11 +1700,17 @@ td.New_Stock,
             $summary['pending'] = count(array_filter($allPOData, function ($item) {
                 return $item['Status'] == 'PENDING';
             }));
+            $summary['approved'] = count(array_filter($allPOData, function ($item) {
+                return $item['Status'] == 'APPROVED';
+            }));
             $summary['delivered'] = count(array_filter($allPOData, function ($item) {
                 return $item['Status'] == 'RECEIVED';
             }));
             $summary['cancelled'] = count(array_filter($allPOData, function ($item) {
                 return $item['Status'] == 'CANCELLED';
+            }));
+            $summary['rejected'] = count(array_filter($allPOData, function ($item) {
+                return $item['Status'] == 'REJECTED';
             }));
             $summary['total_items'] = array_sum(array_column($allPOData, 'Total_Quantity'));
 
@@ -1124,19 +1726,18 @@ td.New_Stock,
                 : 'Sales for the current cashier shift';
 
             if ($Role === 'CASHIER') {
-                // Filter by Handled_Date if order was handled, otherwise by Sale_Date if created by this user
-                $dateClause = " AND (
-                    (s.Handled_By IS NOT NULL AND DATE(s.Handled_Date) = CURDATE()) OR
-                    (s.Handled_By IS NULL AND s.User_ID = :cashier_id AND DATE(s.Sale_Date) = CURDATE())
-                ) ";
+                // Same revenue window and status rules as every other sales surface:
+                // the day comes from Revenue_Date and the shared status predicate
+                // decides what counts, so this role can never report a different
+                // figure for the same selected date. Only the ownership scope below
+                // is Cashier-specific.
+                $dateClause = " AND DATE(s.Revenue_Date) = CURDATE() ";
+                $statusClause = " AND {$salesStatusCondS} ";
                 $channelClause = '';
                 $countParams = [':cashier_id' => $User_id];
 
                 if ($is_date_filter) {
-                    $dateClause = " AND (
-                        (s.Handled_By IS NOT NULL AND s.Handled_Date BETWEEN :date_from AND :date_to) OR
-                        (s.Handled_By IS NULL AND s.User_ID = :cashier_id AND s.Sale_Date BETWEEN :date_from AND :date_to)
-                    ) ";
+                    $dateClause = " AND s.Revenue_Date BETWEEN :date_from AND :date_to ";
                     $countParams[':date_from'] = $date_from . ' 00:00:00';
                     $countParams[':date_to'] = $date_to . ' 23:59:59';
                 }
@@ -1151,6 +1752,7 @@ td.New_Stock,
                     SELECT COUNT(*)
                     FROM sales s
                     WHERE (s.Handled_By = :cashier_id OR (s.Handled_By IS NULL AND s.User_ID = :cashier_id))
+                    $statusClause
                     $dateClause
                     $channelClause
                 ";
@@ -1163,7 +1765,7 @@ td.New_Stock,
                     SELECT
                         s.Sale_ID,
                         s.Transaction_Number,
-                        DATE_FORMAT(s.Sale_Date, '%Y-%m-%d %h:%i %p') AS Sale_Date,
+                        DATE_FORMAT(s.Revenue_Date, '%Y-%m-%d %h:%i %p') AS Sale_Date,
                         COALESCE(
                             NULLIF(TRIM(c.FB_Name), ''),
                             NULLIF(TRIM(CONCAT_WS(' ', c.First_Name, c.Last_Name)), ''),
@@ -1183,9 +1785,10 @@ td.New_Stock,
                     LEFT JOIN users u ON s.User_ID = u.User_ID
                     LEFT JOIN customer c ON s.Customer_ID = c.Customer_ID
                     WHERE (s.Handled_By = :cashier_id OR (s.Handled_By IS NULL AND s.User_ID = :cashier_id))
+                    $statusClause
                     $dateClause
                     $channelClause
-                    ORDER BY IF(s.Handled_By IS NOT NULL, s.Handled_Date, s.Sale_Date) DESC
+                    ORDER BY s.Revenue_Date DESC
                     " . (!$render_full_table ? "LIMIT :limit OFFSET :offset" : "") . "
                 ";
 
@@ -1227,7 +1830,7 @@ td.New_Stock,
                             cd.*, 
                             u.First_Name, u.Last_Name,
                             COALESCE((
-                                SELECT SUM(CASE WHEN sq.Status NOT IN ('Payment Verification','VOIDED','CANCELLED') THEN sq.Sale_Total ELSE 0 END)
+                                SELECT SUM(CASE WHEN {$salesStatusCondSq} THEN sq.Sale_Total ELSE 0 END)
                                 FROM (
                                     SELECT
                                         s.Sale_ID,
@@ -1264,9 +1867,9 @@ td.New_Stock,
                             ), 0)
                             + COALESCE((SELECT SUM(Exchange_Difference) FROM activity WHERE Activity_Type = 'EXCHANGE' AND JSON_UNQUOTE(JSON_EXTRACT(Notes, '$.drawer_id')) = cd.Drawer_ID AND Status = 'COMPLETED'), 0) as Total_Sales,
                             (SELECT COALESCE(ABS(SUM(CASE WHEN Exchange_Difference < 0 THEN Exchange_Difference ELSE 0 END)), 0) FROM activity WHERE Activity_Type = 'EXCHANGE' AND JSON_UNQUOTE(JSON_EXTRACT(Notes, '$.drawer_id')) = cd.Drawer_ID AND Status = 'COMPLETED') as Total_Refunds,
-                            (SELECT COUNT(*) FROM sales WHERE Drawer_ID = cd.Drawer_ID AND Status = 'COMPLETED')
+                            (SELECT COUNT(*) FROM sales WHERE Drawer_ID = cd.Drawer_ID AND {$salesStatusCond})
                             + (SELECT COUNT(*) FROM activity WHERE Activity_Type = 'EXCHANGE' AND JSON_UNQUOTE(JSON_EXTRACT(Notes, '$.drawer_id')) = cd.Drawer_ID AND Status = 'COMPLETED') as Trans_Count,
-                            (SELECT COALESCE(SUM(Quantity), 0) FROM sales_item si JOIN sales s ON si.Sale_ID = s.Sale_ID WHERE s.Drawer_ID = cd.Drawer_ID AND s.Status = 'COMPLETED')
+                            (SELECT COALESCE(SUM(Quantity), 0) FROM sales_item si JOIN sales s ON si.Sale_ID = s.Sale_ID WHERE s.Drawer_ID = cd.Drawer_ID AND {$salesStatusCondS})
                             + (SELECT COALESCE(SUM(ad.Quantity), 0) FROM activity_details ad JOIN activity a ON ad.Activity_ID = a.Activity_ID WHERE a.Activity_Type = 'EXCHANGE' AND JSON_UNQUOTE(JSON_EXTRACT(a.Notes, '$.drawer_id')) = cd.Drawer_ID AND a.Status = 'COMPLETED') as Items_Count
                         FROM cash_drawer cd
                         JOIN users u ON cd.User_ID = u.User_ID
@@ -1287,7 +1890,7 @@ td.New_Stock,
                         // Payment breakdown — for exchanges, only count the actual cash movement (Exchange_Difference)
                         $stmt = $conn->prepare("SELECT Payment_Method, SUM(TotalAmount) AS Total FROM (
                                 SELECT Payment_Method, Total AS TotalAmount FROM sales
-                                WHERE Drawer_ID = ? AND Status = 'COMPLETED'
+                                WHERE Drawer_ID = ? AND {$salesStatusCond}
                                 UNION ALL
                                 SELECT JSON_UNQUOTE(JSON_EXTRACT(Notes, '$.payment_method')) AS Payment_Method,
                                        GREATEST(0.00, Exchange_Difference) AS TotalAmount
@@ -1330,10 +1933,10 @@ td.New_Stock,
                 // Aggregate from sales for the date - Using same logic as sales.php metrics
                 $sql = "
                     SELECT
-                        (SELECT COUNT(*) FROM sales WHERE DATE(Sale_Date) = :date AND STATUS = 'COMPLETED')
+                        (SELECT COUNT(*) FROM sales WHERE DATE(Revenue_Date) = :date AND STATUS = 'COMPLETED')
                         + (SELECT COUNT(*) FROM activity WHERE Activity_Type = 'EXCHANGE' AND DATE(Transaction_Date) = :date AND Status = 'COMPLETED') as Trans_Count,
                         COALESCE((
-                            SELECT SUM(CASE WHEN sq.Status NOT IN ('Payment Verification','VOIDED','CANCELLED') THEN sq.Sale_Total ELSE 0 END)
+                            SELECT SUM(CASE WHEN {$salesStatusCondSq} THEN sq.Sale_Total ELSE 0 END)
                             FROM (
                                 SELECT
                                     s.Sale_ID,
@@ -1365,15 +1968,15 @@ td.New_Stock,
                                         ELSE s.Total
                                     END AS Sale_Total
                                 FROM sales s
-                                WHERE DATE(s.Sale_Date) = :date
+                                WHERE DATE(s.Revenue_Date) = :date
                             ) sq
                         ), 0)
                         + COALESCE((SELECT SUM(Exchange_Difference) FROM activity WHERE Activity_Type = 'EXCHANGE' AND DATE(Transaction_Date) = :date AND Status = 'COMPLETED'), 0) as Total_Sales,
                         0 as Total_VAT,
-                        (SELECT COALESCE(SUM(Discount_Amount), 0) FROM sales WHERE DATE(Sale_Date) = :date AND STATUS = 'COMPLETED') as Total_Discounts,
+                        (SELECT COALESCE(SUM(Discount_Amount), 0) FROM sales WHERE DATE(Revenue_Date) = :date AND STATUS = 'COMPLETED') as Total_Discounts,
                         COALESCE(ABS((SELECT COALESCE(SUM(CASE WHEN Exchange_Difference < 0 THEN Exchange_Difference ELSE 0 END), 0) FROM activity WHERE Activity_Type = 'EXCHANGE' AND DATE(Transaction_Date) = :date AND Status = 'COMPLETED')), 0) as Total_Returns,
                         COALESCE((
-                            SELECT SUM(CASE WHEN sq.Status NOT IN ('Payment Verification','VOIDED','CANCELLED') THEN sq.Sale_Total ELSE 0 END)
+                            SELECT SUM(CASE WHEN {$salesStatusCondSq} THEN sq.Sale_Total ELSE 0 END)
                             FROM (
                                 SELECT
                                     s.Sale_ID,
@@ -1405,7 +2008,7 @@ td.New_Stock,
                                         ELSE s.Total
                                     END AS Sale_Total
                                 FROM sales s
-                                WHERE DATE(s.Sale_Date) = :date
+                                WHERE DATE(s.Revenue_Date) = :date
                             ) sq
                         ), 0)
                         + COALESCE((SELECT SUM(Exchange_Difference) FROM activity WHERE Activity_Type = 'EXCHANGE' AND DATE(Transaction_Date) = :date AND Status = 'COMPLETED'), 0) as Net_Sales
@@ -1415,7 +2018,7 @@ td.New_Stock,
                 $summary = $stmt->fetch(PDO::FETCH_ASSOC);
 
                 // Get Items count
-                $itemsStmt = $conn->prepare("SELECT SUM(si.Quantity) FROM sales_item si JOIN sales s ON si.Sale_ID = s.Sale_ID WHERE DATE(s.Sale_Date) = ? AND s.Status = 'COMPLETED'");
+                $itemsStmt = $conn->prepare("SELECT SUM(si.Quantity) FROM sales_item si JOIN sales s ON si.Sale_ID = s.Sale_ID WHERE DATE(s.Revenue_Date) = ? AND s.Status = 'COMPLETED'");
                 $itemsStmt->execute([$target_date]);
                 $items_sold = $itemsStmt->fetchColumn() ?: 0;
 
@@ -1450,7 +2053,7 @@ td.New_Stock,
 
             $dateJoinCond = "";
             if ($is_date_filter) {
-                $dateJoinCond = " AND s.Sale_Date BETWEEN :date_from AND :date_to";
+                $dateJoinCond = " AND s.Revenue_Date BETWEEN :date_from AND :date_to";
                 $params[':date_from'] = $date_from . ' 00:00:00';
                 $params[':date_to'] = $date_to . ' 23:59:59';
             }
@@ -1508,15 +2111,33 @@ td.New_Stock,
                         td.Unit_Price,
                         t.Activity_ID,
                         t.Transaction_Date AS Entry_Date,
-                        t.Activity_Number AS Reference_Number,
+                        CASE WHEN t.Activity_Type = 'SALE' THEN s.Transaction_Number ELSE COALESCE(t.Activity_Number, NULL) END AS Reference_Number,
                         t.Activity_Type,
                         t.Status,
-                        t.Notes,
-                        COALESCE(CONCAT(u.First_Name, ' ', u.Last_Name), t.Processed_By, 'System') AS Processed_By
+                        CASE
+                            WHEN t.Activity_Type = 'SALE' AND (t.Notes IS NULL OR TRIM(t.Notes) = '')
+                                THEN IF(COALESCE(t.is_Online, 'No') = 'Yes', 'Online order', 'Walk-in sale')
+                            ELSE COALESCE(t.Notes, '')
+                        END AS Notes,
+                        CASE
+                            WHEN t.Activity_Type = 'SALE'
+                                THEN COALESCE(
+                                    CONCAT(u.First_Name, ' ', u.Last_Name),
+                                    CONCAT(u2.First_Name, ' ', u2.Last_Name),
+                                    CONCAT(u3.First_Name, ' ', u3.Last_Name),
+                                    'System'
+                                )
+                            ELSE COALESCE(CONCAT(u.First_Name, ' ', u.Last_Name), COALESCE(t.Processed_By, 'System'))
+                        END AS Processed_By
                     FROM activity_details td
                     JOIN activity t ON td.Activity_ID = t.Activity_ID
+                    LEFT JOIN sales s ON t.Activity_Type = 'SALE' AND t.Reference_ID = s.Sale_ID
                     LEFT JOIN users u ON t.Processed_By = u.User_ID
-                    WHERE td.Variant_ID IN ($inPlaceholders) {$actDateCond}
+                    LEFT JOIN users u2 ON s.User_ID = u2.User_ID
+                    LEFT JOIN users u3 ON s.Handled_By = u3.User_ID
+                                        WHERE td.Variant_ID IN ($inPlaceholders) {$actDateCond}
+                                            AND (td.Previous_Stock IS NULL OR td.New_Stock IS NULL OR td.Previous_Stock <> td.New_Stock)
+                                              AND NOT (t.Activity_Type = 'ADJUSTMENT' AND COALESCE(t.Notes, '') LIKE '[INFO UPDATE]%')
                     ORDER BY t.Transaction_Date DESC, td.Detail_ID DESC
                 ";
                 $stmtSm = $conn->prepare($smSql);
@@ -1544,7 +2165,7 @@ td.New_Stock,
                         COALESCE(ad.Unit_Price, p.Cost_Price, 0) AS Unit_Price,
                         r.rtv_id AS Activity_ID,
                         r.Created_At AS Entry_Date,
-                        CONCAT('RTV-', r.rtv_id) AS Reference_Number,
+                        CONCAT('RTV-', LPAD(r.rtv_id, 4, '0')) AS Reference_Number,
                         'RTV' AS Activity_Type,
                         r.Status,
                         r.Reason AS Notes,
@@ -1564,7 +2185,7 @@ td.New_Stock,
                         COALESCE(p.Cost_Price, 0) AS Unit_Price,
                         r.rtv_id AS Activity_ID,
                         r.Created_At AS Entry_Date,
-                        CONCAT('RTV-', r.rtv_id) AS Reference_Number,
+                        CONCAT('RTV-', LPAD(r.rtv_id, 4, '0')) AS Reference_Number,
                         'RTV' AS Activity_Type,
                         r.Status,
                         r.Reason AS Notes,
@@ -1609,6 +2230,14 @@ td.New_Stock,
                     $qty = (int) ($mv['Quantity'] ?? 0);
                     $prev = $mv['Previous_Stock'];
                     $next = $mv['New_Stock'];
+
+                    // RTV rows are listed as context, but their stock impact is either already
+                    // recorded by the linked activity_details row (duplicate) or has no recorded
+                    // stock delta, so excluding them keeps flow totals from double-counting
+                    // (e.g. an Outflow of -13 against a stock level of 11).
+                    if ($type === 'RTV') {
+                        continue;
+                    }
 
                     if ($prev !== null && $next !== null) {
                         $diff = $next - $prev;
@@ -1716,9 +2345,55 @@ td.New_Stock,
             $reportTitle = 'Inventory Movement';
             $reportDescription = 'Hierarchical view of product variants and their stock movements';
             $sm_type_filter = $_GET['sm_type'] ?? 'all';
+            $sm_product_filter = $_GET['sm_product'] ?? '';
+            $sm_view = ($_GET['sm_view'] ?? 'movement') === 'catalog' ? 'catalog' : 'movement';
+
+            // Product Catalog tab: same product list as the Product Catalog report
+            // (honours the Product / Category / Brand filters above). Ends the case
+            // early so the movement queries below don't run in this view.
+            if ($sm_view === 'catalog') {
+                $smCatalogConds = ["1=1"];
+                $smCatalogParams = [];
+                if (!empty($sm_product_filter)) {
+                    $smCatalogConds[] = "p.Product_ID = :sm_product";
+                    $smCatalogParams[':sm_product'] = $sm_product_filter;
+                }
+                if (!empty($brand_filter)) {
+                    $smCatalogConds[] = "p.Brand = :brand";
+                    $smCatalogParams[':brand'] = $brand_filter;
+                }
+                if (!empty($category_filter)) {
+                    $smCatalogConds[] = "p.Category_ID = :category";
+                    $smCatalogParams[':category'] = $category_filter;
+                }
+                $smCatalogStmt = $conn->prepare("
+                    SELECT
+                        p.*,
+                        c.Category_Name,
+                        COUNT(DISTINCT pv.Variant_ID) as Variant_Count,
+                        COALESCE(SUM(i.Quantity_In_Stock), 0) as Total_Stock
+                    FROM products p
+                    INNER JOIN category c ON p.Category_ID = c.Category_ID
+                    LEFT JOIN product_variants pv ON p.Product_ID = pv.Product_ID
+                    LEFT JOIN inventory i ON pv.Variant_ID = i.Variant_ID
+                    WHERE " . implode(" AND ", $smCatalogConds) . "
+                    GROUP BY p.Product_ID
+                    ORDER BY p.Product_Name
+                ");
+                $smCatalogStmt->execute($smCatalogParams);
+                $smCatalogFull = $smCatalogStmt->fetchAll(PDO::FETCH_ASSOC);
+                $totalRecords = count($smCatalogFull);
+                $totalPages = $render_full_table ? 1 : max(1, ceil($totalRecords / $limit));
+                $reportData = $render_full_table ? $smCatalogFull : array_slice($smCatalogFull, $offset, $limit);
+                break;
+            }
 
             $whereConditions = ["1=1"];
             $params = [];
+            if (!empty($sm_product_filter)) {
+                $whereConditions[] = "p.Product_ID = :sm_product";
+                $params[':sm_product'] = $sm_product_filter;
+            }
             if (!empty($brand_filter)) {
                 $whereConditions[] = "p.Brand = :brand";
                 $params[':brand'] = $brand_filter;
@@ -1756,6 +2431,12 @@ td.New_Stock,
 
                 $actConditions = ["td.Variant_ID IN ($inPlaceholders)"];
                 $actParams = $variantIds;
+                // Display-only: sales still awaiting payment (Payment Verification
+                // / Re-upload Proof of Payment) stay VISIBLE so nothing goes
+                // missing, but are NOT counted in IN/OUT (see totals loop below
+                // where they are skipped like pending RTVs). activity.Status is
+                // synced with the order status on every transition, so it is a
+                // reliable marker for both online and walk-in sales.
                 if ($is_date_filter) {
                     $actConditions[] = "t.Transaction_Date BETWEEN ? AND ?";
                     $actParams[] = $date_from . ' 00:00:00';
@@ -1775,16 +2456,35 @@ td.New_Stock,
                         td.New_Stock,
                         td.Unit_Price,
                         t.Activity_ID,
-                        t.Transaction_Date AS Entry_Date,
-                        t.Activity_Number AS Reference_Number,
+                        COALESCE(s2.Sale_Date, t.Transaction_Date) AS Entry_Date,
+                        CASE WHEN t.Activity_Type = 'SALE' THEN COALESCE(s2.Transaction_Number, s.Transaction_Number) ELSE COALESCE(t.Activity_Number, NULL) END AS Reference_Number,
                         t.Activity_Type,
                         t.Status,
-                        t.Notes,
-                        COALESCE(CONCAT(u.First_Name, ' ', u.Last_Name), t.Processed_By, 'System') AS Processed_By
+                        CASE
+                            WHEN t.Activity_Type = 'SALE' AND (t.Notes IS NULL OR TRIM(t.Notes) = '')
+                                THEN IF(COALESCE(t.is_Online, 'No') = 'Yes', 'Online order', 'Walk-in sale')
+                            ELSE COALESCE(t.Notes, '')
+                        END AS Notes,
+                        CASE
+                            WHEN t.Activity_Type = 'SALE'
+                                THEN COALESCE(
+                                    CONCAT(u.First_Name, ' ', u.Last_Name),
+                                    CONCAT(u2.First_Name, ' ', u2.Last_Name),
+                                    CONCAT(u3.First_Name, ' ', u3.Last_Name),
+                                    'System'
+                                )
+                            ELSE COALESCE(CONCAT(u.First_Name, ' ', u.Last_Name), COALESCE(t.Processed_By, 'System'))
+                        END AS Processed_By
                     FROM activity_details td
                     JOIN activity t ON td.Activity_ID = t.Activity_ID
+                    LEFT JOIN sales s ON t.Activity_Type = 'SALE' AND t.Reference_ID = s.Sale_ID
+                    LEFT JOIN sales s2 ON t.Activity_Type = 'SALE' AND t.Activity_Number = s2.Transaction_Number
                     LEFT JOIN users u ON t.Processed_By = u.User_ID
-                    WHERE " . implode(" AND ", $actConditions) . "
+                    LEFT JOIN users u2 ON s.User_ID = u2.User_ID
+                    LEFT JOIN users u3 ON s.Handled_By = u3.User_ID
+                                        WHERE " . implode(" AND ", $actConditions) . "
+                                            AND (td.Previous_Stock IS NULL OR td.New_Stock IS NULL OR td.Previous_Stock <> td.New_Stock)
+                                              AND NOT (t.Activity_Type = 'ADJUSTMENT' AND COALESCE(t.Notes, '') LIKE '[INFO UPDATE]%')
                     ORDER BY t.Transaction_Date DESC, td.Detail_ID DESC
                 ";
                 $stmtSm = $conn->prepare($smSql);
@@ -1813,7 +2513,7 @@ td.New_Stock,
                             COALESCE(ad.Unit_Price, p.Cost_Price, 0) AS Unit_Price,
                             r.rtv_id AS Activity_ID,
                             r.Created_At AS Entry_Date,
-                            CONCAT('RTV-', r.rtv_id) AS Reference_Number,
+                            CONCAT('RTV-', LPAD(r.rtv_id, 4, '0')) AS Reference_Number,
                             'RTV' AS Activity_Type,
                             r.Status,
                             r.Reason AS Notes,
@@ -1833,7 +2533,7 @@ td.New_Stock,
                             COALESCE(p.Cost_Price, 0) AS Unit_Price,
                             r.rtv_id AS Activity_ID,
                             r.Created_At AS Entry_Date,
-                            CONCAT('RTV-', r.rtv_id) AS Reference_Number,
+                            CONCAT('RTV-', LPAD(r.rtv_id, 4, '0')) AS Reference_Number,
                             'RTV' AS Activity_Type,
                             r.Status,
                             r.Reason AS Notes,
@@ -1853,7 +2553,11 @@ td.New_Stock,
 
                 $combinedMovements = array_merge($rawMovements, $rawRtv);
                 usort($combinedMovements, function ($a, $b) {
-                    return strtotime($b['Entry_Date']) <=> strtotime($a['Entry_Date']);
+                    $cmp = strtotime($b['Entry_Date']) <=> strtotime($a['Entry_Date']);
+                    if ($cmp === 0) {
+                        $cmp = (int) ($b['Detail_ID'] ?? 0) <=> (int) ($a['Detail_ID'] ?? 0);
+                    }
+                    return $cmp;
                 });
 
                 foreach ($combinedMovements as $mv) {
@@ -1872,6 +2576,22 @@ td.New_Stock,
                     $qty = (int) ($mv['Quantity'] ?? 0);
                     $prev = $mv['Previous_Stock'];
                     $next = $mv['New_Stock'];
+
+                    // RTV rows are listed as context. Only a finalized RTV
+                    // (APPROVED / RETURNED / COMPLETED) actually removed stock;
+                    // a PENDING / REJECTED / RIDER_ASSIGNED RTV leaves inventory
+                    // untouched (e.g. RTV-0005 PENDING still shows 9 → 5 in the
+                    // ledger while stock is 10), so only finalized ones count
+                    // toward IN/OUT. Pending ones stay visible but excluded.
+                    if ($type === 'RTV' && !in_array(strtoupper(trim($mv['Status'] ?? '')), ['APPROVED', 'RETURNED', 'COMPLETED'], true)) {
+                        continue;
+                    }
+
+                    // Awaiting-payment sales stay listed (see row display below)
+                    // but never enter IN/OUT until the payment is verified.
+                    if ($type === 'SALE' && in_array(strtoupper(trim($mv['Status'] ?? '')), ['PAYMENT VERIFICATION', 'RE-UPLOAD PROOF OF PAYMENT'], true)) {
+                        continue;
+                    }
 
                     if ($prev !== null && $next !== null) {
                         $diff = $next - $prev;
@@ -1897,6 +2617,13 @@ td.New_Stock,
                 $allVariants = array_values(array_filter($allVariants, fn($v) => $v['Movement_Count'] > 0));
             }
 
+            // Summary boxes over the full filtered set (pre-pagination). These
+            // were previously never assigned, so the boxes always read zero.
+            $summary['sm_total'] = array_sum(array_column($allVariants, 'Movement_Count'));
+            $summary['sm_added'] = array_sum(array_column($allVariants, 'Total_Inflow'));
+            $summary['sm_removed'] = array_sum(array_column($allVariants, 'Total_Outflow'));
+            $summary['sm_skus'] = count(array_filter($allVariants, fn($v) => ($v['Movement_Count'] ?? 0) > 0));
+
             $totalRecords = count($allVariants);
             $totalPages = $render_full_table ? 1 : max(1, ceil($totalRecords / $limit));
             $reportData = $render_full_table ? $allVariants : array_slice($allVariants, $offset, $limit);
@@ -1910,643 +2637,688 @@ td.New_Stock,
             exit;
 
         case 'audit_logs':
-            $reportTitle = 'Audit History';
-            $reportDescription = 'List of manual inventory counts and stock corrections';
+            $reportTitle = 'Audit Trail';
+            $reportDescription = 'Unified system audit trail — all activities in one place';
             $activity_filter = $_GET['activity_filter'] ?? 'all';
+            $audit_user_filter = trim($_GET['audit_user'] ?? '');
+            $audit_role_filter = $_GET['audit_role'] ?? 'all';
 
-            $whereConditions = ["1=1"];
-            $params = [];
-            if ($is_date_filter) {
-                $whereConditions[] = "da.Audit_Date BETWEEN :date_from AND :date_to";
-                $params[':date_from'] = $date_from;
-                $params[':date_to'] = $date_to;
+            // Chart grouping parameters for the two Audit Logs bar charts
+            $activityChartPeriod = in_array($_GET['chart_period'] ?? 'month', ['year', 'month', 'week', 'day'], true)
+                ? ($_GET['chart_period'] ?? 'month')
+                : 'month';
+            $activityChartYear = (int) ($_GET['chart_year'] ?? $currentYear);
+            $activityChartYear = in_array($activityChartYear, [2025, 2026], true) ? $activityChartYear : $currentYear;
+            $activityChartMonth = (int) ($_GET['chart_month'] ?? $currentMonth);
+            $activityChartMonth = ($activityChartMonth >= 1 && $activityChartMonth <= 12) ? $activityChartMonth : $currentMonth;
+
+            // Map filter values to the effective activity types used in the query.
+            // VOIDED and CANCELLED are kept as separate effective types: a transaction
+            // logged as 'VOID' or a sale whose status is 'VOIDED' resolves to 'VOIDED',
+            // while a cancelled sale resolves to 'CANCELLED'.
+            $activityTypesToShow = match ($activity_filter) {
+                'LOGIN', 'LOGOUT', 'PASSWORD_CHANGE', 'FORGOT_PASSWORD' => [$activity_filter],
+                // Login security events: each one is its own effective type so
+                // they can be filtered separately from a plain successful login.
+                'LOGIN_FAILED' => ['LOGIN_FAILED'],
+                'ACCOUNT_LOCKED' => ['ACCOUNT_LOCKED'],
+                'LOGIN_BLOCKED' => ['LOGIN_BLOCKED'],
+                'LOGIN_ATTEMPTS_RESET' => ['LOGIN_ATTEMPTS_RESET'],
+                'SOD', 'EOD' => [$activity_filter],
+                'SALE' => ['SALE'],
+                'EXCHANGE' => ['EXCHANGE'],
+                'RETURN' => ['RETURN', 'RETURNED'],
+                'PURCHASE_ORDER' => ['PURCHASE ORDER'],
+                'STOCK_ADJUSTMENT' => ['ADJUSTMENT', 'STOCK ADDITION', 'ADD PRODUCT', 'STOCK DISCREPANCY', 'RETURN_SUPPLIER'],
+                'VOID' => ['VOIDED'],
+                'CANCELLED' => ['CANCELLED'],
+                'RTV' => ['RTV'],
+                // POS cart actions are normalised into their own effective types
+                // (CART CLEAR / CART REMOVE / CART REDUCE) so each one gets a
+                // readable badge; CART LOG catches any other cart action.
+                'CART_LOG' => ['CART CLEAR', 'CART REMOVE', 'CART REDUCE', 'CART LOG'],
+                default => null,
+            };
+
+            // Role-based server-side access enforcement:
+            // ADMIN: can see ALL users' logs.
+            // CASHIER & INVENTORY_STAFF: can ONLY see their own logs.
+            $scopedUserId = (int) $User_id;
+            if ($isAuditLogScoped) {
+                // Non-admins are strictly locked to their own logs
+                // Invalidate any user/role filter from GET to prevent URL tampering
+                $audit_user_filter = $Full_Name;
+                $audit_role_filter = $Role;
+                $userCond = '';
+                $userParams = [];
+                $roleCond = '';
+                $roleParams = [];
+                $scopeSubquerySystem = "AND sal.User_ID = :scoped_uid_sys";
+                $scopeSubqueryAudit  = "AND da.Initiated_By = :scoped_uid_aud";
+                $scopeSubqueryAct    = "AND t.Processed_By = :scoped_uid_act";
+                $scopeSubqueryRtv    = "AND u3.User_ID = :scoped_uid_rtv";
+                $scopeSubqueryCart   = "AND cal.user_id = :scoped_uid_cart";
+                $scopeOuterCond      = "AND raw_ev.User_ID = :scoped_uid_out";
+                $scopeParams = [
+                    ':scoped_uid_sys' => $scopedUserId,
+                    ':scoped_uid_aud' => $scopedUserId,
+                    ':scoped_uid_act' => $scopedUserId,
+                    ':scoped_uid_out' => $scopedUserId,
+                ];
+                // The RTV source is only included for ADMIN / INVENTORY_STAFF,
+                // so only bind its user-scope param when the subquery will exist.
+                if (in_array($Role, ['ADMIN', 'INVENTORY_STAFF'], true)) {
+                    $scopeParams[':scoped_uid_rtv'] = $scopedUserId;
+                }
+                // Same for the cart-log source (ADMIN / CASHIER only).
+                if (in_array($Role, ['ADMIN', 'CASHIER'], true)) {
+                    $scopeParams[':scoped_uid_cart'] = $scopedUserId;
+                }
+            } else {
+                $scopeSubquerySystem = "";
+                $scopeSubqueryAudit  = "";
+                $scopeSubqueryAct    = "";
+                $scopeSubqueryRtv    = "";
+                $scopeSubqueryCart   = "";
+                $scopeOuterCond      = "";
+                $scopeParams         = [];
+
+                $userCond = '';
+                $userParams = [];
+                if ($audit_user_filter !== '') {
+                    $userCond = "AND raw_ev.User_Name LIKE :audit_user";
+                    $userParams[':audit_user'] = '%' . $audit_user_filter . '%';
+                }
+
+                $roleCond = '';
+                $roleParams = [];
+                if ($audit_role_filter !== 'all' && $audit_role_filter !== '') {
+                    $roleCond = "AND raw_ev.User_Role = :audit_role";
+                    $roleParams[':audit_role'] = $audit_role_filter;
+                }
             }
 
-            if (in_array($activity_filter, ['SOD', 'EOD'])) {
-                $whereConditions[] = "da.Audit_Type = :audit_type";
-                $params[':audit_type'] = $activity_filter;
+            // Default activity scope per role:
+            //  - INVENTORY_STAFF → only Purchase, RTV and stock adjustment type logs.
+            //  - CASHIER        → only Sales, Exchange, Returns, Voided, Cancelled.
+            // Admins keep access to every activity type.
+            $roleScopeEffTypes = null;
+            if ($Role === 'INVENTORY_STAFF') {
+                $roleScopeEffTypes = ['PURCHASE ORDER', 'RTV', 'ADJUSTMENT', 'STOCK ADDITION', 'ADD PRODUCT', 'STOCK DISCREPANCY', 'RETURN_SUPPLIER', 'LOGIN', 'LOGOUT', 'ACCOUNT_LOCKED', 'FORGOT_PASSWORD'];
+            } elseif ($Role === 'CASHIER') {
+                // Cart actions are included because the POS cart is a cashier workflow.
+                $roleScopeEffTypes = ['SALE', 'EXCHANGE', 'RETURN', 'RETURNED', 'VOIDED', 'CANCELLED', 'CART CLEAR', 'CART REMOVE', 'CART REDUCE', 'CART LOG', 'LOGIN', 'LOGOUT', 'ACCOUNT_LOCKED', 'FORGOT_PASSWORD'];
+            }
+            $roleCondEff = '';
+            $roleEffParams = [];
+            if ($roleScopeEffTypes !== null) {
+                $rolePh = [];
+                foreach ($roleScopeEffTypes as $i => $t) {
+                    $k = ":roleeff_{$i}";
+                    $rolePh[] = $k;
+                    $roleEffParams[$k] = $t;
+                }
+                $roleCondEff = "AND eff_ev.Activity_Type IN (" . implode(',', $rolePh) . ")";
             }
 
-            $sql = "
-                SELECT 
-                    da.Audit_Date,
-                    MAX(da.Audit_ID) AS Audit_ID,
-                    GROUP_CONCAT(DISTINCT CONCAT(u1.First_Name, ' ', u1.Last_Name) SEPARATOR ', ') AS Initiator,
-                    (SELECT COUNT(DISTINCT Variant_ID) FROM audit_details WHERE Audit_ID IN (SELECT Audit_ID FROM daily_audits WHERE Audit_Date = da.Audit_Date)) AS Total_Items,
-                    (SELECT COALESCE(SUM(ABS(Variance)), 0) FROM audit_details WHERE Audit_ID IN (SELECT Audit_ID FROM daily_audits WHERE Audit_Date = da.Audit_Date)) AS Total_Variance,
-                    CASE 
-                        WHEN SUM(CASE WHEN da.Status = 'PENDING' THEN 1 ELSE 0 END) > 0 THEN 'PENDING'
-                        ELSE 'APPROVED'
-                    END AS Status
-                FROM daily_audits da
-                JOIN users u1 ON da.Initiated_By = u1.User_ID
-                WHERE " . implode(" AND ", $whereConditions) . "
-                GROUP BY da.Audit_Date
-                ORDER BY da.Audit_Date DESC
+            // User-selected activity type filter applies on the effective type.
+            $actTypeCond = '';
+            $actTypeParams = [];
+            if ($activityTypesToShow !== null) {
+                $typePh = [];
+                foreach ($activityTypesToShow as $i => $t) {
+                    $k = ":act_{$i}";
+                    $typePh[] = $k;
+                    $actTypeParams[$k] = $t;
+                }
+                $actTypeCond = "AND eff_ev.Activity_Type IN (" . implode(',', $typePh) . ")";
+            }
+
+            // Date params shared across all subqueries
+            $dateParams = $is_date_filter ? [':date_from' => $date_from . ' 00:00:00', ':date_to' => $date_to . ' 23:59:59'] : [];
+            $dateSql = $is_date_filter ? "AND _col BETWEEN :date_from AND :date_to" : "";
+            $dateSqlSystem = $is_date_filter ? "AND sal.Log_Date BETWEEN :date_from AND :date_to" : "";
+            $dateSqlAudit  = $is_date_filter ? "AND da.Created_At BETWEEN :date_from AND :date_to" : "";
+            $dateSqlActivity = $is_date_filter ? "AND t.Transaction_Date BETWEEN :date_from AND :date_to" : "";
+            $dateSqlRtv = $is_date_filter ? "AND r.Created_At BETWEEN :date_from AND :date_to" : "";
+            $dateSqlCart = $is_date_filter ? "AND cal.created_at BETWEEN :date_from AND :date_to" : "";
+
+            // Chart time-window: month/week/day views constrain the underlying event rows
+            // to the selected chart year, and month/week/day views also respect the
+            // selected chart month (so the CHART MONTH dropdown actually filters).
+            // Kept separate from the date filter so the bar charts and the table stay
+            // consistent.
+            $chartSqlSystem = $chartSqlAudit = $chartSqlActivity = $chartSqlRtv = $chartSqlCart = '';
+            $chartParams = [];
+            if (in_array($activityChartPeriod, ['month', 'week', 'day'], true)) {
+                $chartSqlSystem   = "AND YEAR(sal.Log_Date) = :chart_year";
+                $chartSqlAudit    = "AND YEAR(da.Created_At) = :chart_year";
+                $chartSqlActivity = "AND YEAR(t.Transaction_Date) = :chart_year";
+                $chartSqlRtv      = "AND YEAR(r.Created_At) = :chart_year";
+                $chartSqlCart     = "AND YEAR(cal.created_at) = :chart_year";
+                $chartParams[':chart_year'] = $activityChartYear;
+                if (in_array($activityChartPeriod, ['month', 'week', 'day'], true)) {
+                    $chartSqlSystem   .= " AND MONTH(sal.Log_Date) = :chart_month";
+                    $chartSqlAudit    .= " AND MONTH(da.Created_At) = :chart_month";
+                    $chartSqlActivity .= " AND MONTH(t.Transaction_Date) = :chart_month";
+                    $chartSqlRtv      .= " AND MONTH(r.Created_At) = :chart_month";
+                    $chartSqlCart     .= " AND MONTH(cal.created_at) = :chart_month";
+                    $chartParams[':chart_month'] = $activityChartMonth;
+                }
+            }
+
+            // RTV records are only surfaced to ADMIN and INVENTORY_STAFF (they are not
+            // part of the Cashier's Sales/Exchange/Returns/Voided/Cancelled scope).
+            $rtvSourceSql = '';
+            if (in_array($Role, ['ADMIN', 'INVENTORY_STAFF'], true)) {
+                $rtvSourceSql = "
+                    UNION ALL
+                    -- SOURCE 4: RTV records (Return to Vendor)
+                    SELECT
+                        r.Created_At AS Event_Date,
+                        COALESCE(u3.User_ID, 0) AS User_ID,
+                        COALESCE(CONCAT(u3.First_Name, ' ', u3.Last_Name), r.Processor, CONCAT('RTV #', r.rtv_id)) AS User_Name,
+                        COALESCE(u3.Role, 'INVENTORY_STAFF') AS User_Role,
+                        'RTV' AS Activity_Type,
+                        r.Status AS Status,
+                        CONCAT('RTV-', LPAD(r.rtv_id, 4, '0')) AS Transaction_Number,
+                        NULL AS Activity_Number,
+                        CONCAT('RTV — ', COALESCE(TRIM(r.Reason), ''), ' (Status: ', COALESCE(r.Status, ''), ')') AS Details,
+                        'rtv_records' AS Source_Table,
+                        r.rtv_id AS Source_ID
+                    FROM rtv_records r
+                    LEFT JOIN users u3 ON CONCAT(TRIM(u3.First_Name), ' ', TRIM(u3.Last_Name)) = TRIM(r.Processor)
+                    WHERE 1=1 {$dateSqlRtv} {$chartSqlRtv} {$scopeSubqueryRtv}
+                ";
+            }
+
+            // Cart action logs come from the POS cart (clear cart, remove item,
+            // reduce quantity). They are only surfaced to ADMIN and CASHIER because
+            // the cart is a cashier workflow.
+            $cartSourceSql = '';
+            if (in_array($Role, ['ADMIN', 'CASHIER'], true)) {
+                $cartSourceSql = "
+                    UNION ALL
+                    -- SOURCE 5: POS cart action logs
+                    SELECT
+                        cal.created_at AS Event_Date,
+                        COALESCE(u4.User_ID, 0) AS User_ID,
+                        COALESCE(CONCAT(u4.First_Name, ' ', u4.Last_Name), CONCAT('User #', cal.user_id), 'Unknown') AS User_Name,
+                        COALESCE(u4.Role, '') AS User_Role,
+                        CASE UPPER(REPLACE(TRIM(COALESCE(cal.action_type, '')), ' ', '_'))
+                            WHEN 'CLEAR_CART' THEN 'CART CLEAR'
+                            WHEN 'REMOVE_ITEM' THEN 'CART REMOVE'
+                            WHEN 'REDUCE_QUANTITY' THEN 'CART REDUCE'
+                            ELSE 'CART LOG'
+                        END AS Activity_Type,
+                        'COMPLETED' AS Status,
+                        NULL AS Transaction_Number,
+                        CONCAT('CART-', LPAD(cal.log_id, 6, '0')) AS Activity_Number,
+                        COALESCE(
+                            NULLIF(TRIM(cal.item_details), ''),
+                            CONCAT('Cart action: ', COALESCE(NULLIF(TRIM(cal.action_type), ''), 'not specified'))
+                        ) AS Details,
+                        'cart_action_logs' AS Source_Table,
+                        cal.log_id AS Source_ID
+                    FROM cart_action_logs cal
+                    LEFT JOIN users u4 ON cal.user_id = u4.User_ID
+                    WHERE 1=1 {$dateSqlCart} {$chartSqlCart} {$scopeSubqueryCart}
+                ";
+            }
+
+            $allParams = array_merge($dateParams, $chartParams, $scopeParams, $userParams, $roleParams, $actTypeParams, $roleEffParams);
+
+            // --- ONE unified query: 4 UNION sources -> effective type -> single table ---
+            // A sale whose status ended as VOIDED or CANCELLED is re-labelled so Voided
+            // and Cancelled are shown as their own activity types (never merged together).
+            $auditSql = "
+                SELECT Event_Date, User_ID, User_Name, User_Role, Activity_Type, Status, Transaction_Number, Activity_Number, Details, Source_Table, Source_ID,
+                       -- Sales rows resolve their Sale_ID here (Transaction_Number is the sale's
+                       -- unique natural key) so the View modal can load the whole transaction
+                       -- plus its order/status history. Order events only carry the number inside
+                       -- their free-text Description, so it is parsed back out. NULL otherwise.
+                       -- NOTE: every outer column must be qualified with eff_ev. An unqualified
+                       -- Transaction_Number here resolves to sales.Transaction_Number inside the
+                       -- subquery (inner scope wins), turning the comparison into a tautology
+                       -- that matched Sale_ID 1 for every row.
+                       CASE WHEN Source_Table = 'activity' AND Activity_Type IN ('SALE', 'VOIDED', 'CANCELLED', 'VOID')
+                            THEN (SELECT sx.Sale_ID FROM sales sx WHERE sx.Transaction_Number = eff_ev.Transaction_Number LIMIT 1)
+                            WHEN Source_Table = 'system_audit_logs' AND Activity_Type IN ('ONLINE_ORDER_UPDATE', 'ORDER_STATUS_UPDATE', 'PAYMENT_VERIFIED',
+                                                                                          'PAYMENT_REJECTED', 'DELIVERY_RETRY', 'ORDER_CANCELLED', 'RIDER_ASSIGNED')
+                            THEN (SELECT sx.Sale_ID FROM sales sx
+                                  WHERE sx.Transaction_Number = TRIM(SUBSTRING_INDEX(SUBSTRING_INDEX(eff_ev.Details, '#', -1), ' ', 1)) LIMIT 1)
+                            ELSE NULL END AS Sale_ID,
+                       -- Same lookup for the channel, so Details can say 'Online Order' or
+                       -- 'Walk-in Sale' from the record itself instead of guessing.
+                       CASE WHEN Source_Table = 'activity' AND Activity_Type IN ('SALE', 'VOIDED', 'CANCELLED', 'VOID')
+                            THEN (SELECT sx.is_Online FROM sales sx WHERE sx.Transaction_Number = eff_ev.Transaction_Number LIMIT 1)
+                            WHEN Source_Table = 'system_audit_logs' AND Activity_Type IN ('ONLINE_ORDER_UPDATE', 'ORDER_STATUS_UPDATE', 'PAYMENT_VERIFIED',
+                                                                                          'PAYMENT_REJECTED', 'DELIVERY_RETRY', 'ORDER_CANCELLED', 'RIDER_ASSIGNED')
+                            THEN (SELECT sx.is_Online FROM sales sx
+                                  WHERE sx.Transaction_Number = TRIM(SUBSTRING_INDEX(SUBSTRING_INDEX(eff_ev.Details, '#', -1), ' ', 1)) LIMIT 1)
+                            ELSE NULL END AS Sale_Is_Online,
+                       -- The sale's own status is the authoritative one for the View modal:
+                       -- a Walk-in Sale must report its sales status (normally Completed) and
+                       -- must never pick up an online-order status such as 'Preparing to Ship'.
+                       CASE WHEN Source_Table = 'activity' AND Activity_Type IN ('SALE', 'VOIDED', 'CANCELLED', 'VOID')
+                            THEN (SELECT sx.Status FROM sales sx WHERE sx.Transaction_Number = eff_ev.Transaction_Number LIMIT 1)
+                            WHEN Source_Table = 'system_audit_logs' AND Activity_Type IN ('ONLINE_ORDER_UPDATE', 'ORDER_STATUS_UPDATE', 'PAYMENT_VERIFIED',
+                                                                                          'PAYMENT_REJECTED', 'DELIVERY_RETRY', 'ORDER_CANCELLED', 'RIDER_ASSIGNED')
+                            THEN (SELECT sx.Status FROM sales sx
+                                  WHERE sx.Transaction_Number = TRIM(SUBSTRING_INDEX(SUBSTRING_INDEX(eff_ev.Details, '#', -1), ' ', 1)) LIMIT 1)
+                            ELSE NULL END AS Sale_Status,
+                       -- The transaction's money breakdown, shown in the View modal's details
+                       -- table beside Status. Subtotal and Total come straight from the sale row.
+                       -- Discount is deliberately NOT sales.Discount: that column only holds the
+                       -- manual discount and stays 0 when a promo or points were applied, so it
+                       -- would read 0.00 for every sale. The modal derives Discount as
+                       -- Subtotal - Total (manual + promo + points) so the three figures agree.
+                       CASE WHEN Source_Table = 'activity' AND Activity_Type IN ('SALE', 'VOIDED', 'CANCELLED', 'VOID')
+                            THEN (SELECT sx.Subtotal FROM sales sx WHERE sx.Transaction_Number = eff_ev.Transaction_Number LIMIT 1)
+                            WHEN Source_Table = 'system_audit_logs' AND Activity_Type IN ('ONLINE_ORDER_UPDATE', 'ORDER_STATUS_UPDATE', 'PAYMENT_VERIFIED',
+                                                                                        'PAYMENT_REJECTED', 'DELIVERY_RETRY', 'ORDER_CANCELLED', 'RIDER_ASSIGNED')
+                            THEN (SELECT sx.Subtotal FROM sales sx
+                                  WHERE sx.Transaction_Number = TRIM(SUBSTRING_INDEX(SUBSTRING_INDEX(eff_ev.Details, '#', -1), ' ', 1)) LIMIT 1)
+                            ELSE NULL END AS Sale_Subtotal,
+                       CASE WHEN Source_Table = 'activity' AND Activity_Type IN ('SALE', 'VOIDED', 'CANCELLED', 'VOID')
+                            THEN (SELECT sx.Total FROM sales sx WHERE sx.Transaction_Number = eff_ev.Transaction_Number LIMIT 1)
+                            WHEN Source_Table = 'system_audit_logs' AND Activity_Type IN ('ONLINE_ORDER_UPDATE', 'ORDER_STATUS_UPDATE', 'PAYMENT_VERIFIED',
+                                                                                        'PAYMENT_REJECTED', 'DELIVERY_RETRY', 'ORDER_CANCELLED', 'RIDER_ASSIGNED')
+                            THEN (SELECT sx.Total FROM sales sx
+                                  WHERE sx.Transaction_Number = TRIM(SUBSTRING_INDEX(SUBSTRING_INDEX(eff_ev.Details, '#', -1), ' ', 1)) LIMIT 1)
+                            ELSE NULL END AS Sale_Total,
+                       -- The sale's Promo_Breakdown JSON, shown as the Promo field in the View
+                       -- modal (NONE when it is null or an empty array). It is the historical
+                       -- record of what promo ran at the time, so it is preferred over the
+                       -- current promotions row.
+                       CASE WHEN Source_Table = 'activity' AND Activity_Type IN ('SALE', 'VOIDED', 'CANCELLED', 'VOID')
+                            THEN (SELECT sx.Promo_Breakdown FROM sales sx WHERE sx.Transaction_Number = eff_ev.Transaction_Number LIMIT 1)
+                            WHEN Source_Table = 'system_audit_logs' AND Activity_Type IN ('ONLINE_ORDER_UPDATE', 'ORDER_STATUS_UPDATE', 'PAYMENT_VERIFIED',
+                                                                                        'PAYMENT_REJECTED', 'DELIVERY_RETRY', 'ORDER_CANCELLED', 'RIDER_ASSIGNED')
+                            THEN (SELECT sx.Promo_Breakdown FROM sales sx
+                                  WHERE sx.Transaction_Number = TRIM(SUBSTRING_INDEX(SUBSTRING_INDEX(eff_ev.Details, '#', -1), ' ', 1)) LIMIT 1)
+                            ELSE NULL END AS Sale_Promo_Breakdown
+                FROM (
+                    SELECT
+                        raw_ev.Event_Date,
+                        raw_ev.User_ID,
+                        raw_ev.User_Name,
+                        raw_ev.User_Role,
+                        raw_ev.Status,
+                        raw_ev.Transaction_Number,
+                        raw_ev.Activity_Number,
+                        raw_ev.Details,
+                        raw_ev.Source_Table,
+                        raw_ev.Source_ID,
+                        CASE
+                            WHEN UPPER(COALESCE(raw_ev.Activity_Type, '')) IN ('SALE', 'VOID')
+                                 AND UPPER(COALESCE(raw_ev.Status, '')) IN ('VOIDED', 'VOID') THEN 'VOIDED'
+                            WHEN UPPER(COALESCE(raw_ev.Activity_Type, '')) IN ('SALE', 'VOID')
+                                 AND UPPER(COALESCE(raw_ev.Status, '')) IN ('CANCELLED', 'CANCELED') THEN 'CANCELLED'
+                            ELSE UPPER(COALESCE(raw_ev.Activity_Type, ''))
+                        END AS Activity_Type
+                    FROM (
+                        -- SOURCE 1: Auth events (Login, Logout, Password Change, Forgot Password)
+                        SELECT
+                            sal.Log_Date AS Event_Date,
+                            sal.User_ID AS User_ID,
+                            COALESCE(CONCAT(u.First_Name, ' ', u.Last_Name), CONCAT('User #', sal.User_ID)) AS User_Name,
+                            COALESCE(u.Role, '') AS User_Role,
+                            sal.Action AS Activity_Type,
+                            NULL AS Status,
+                            NULL AS Transaction_Number,
+                            NULL AS Activity_Number,
+                            COALESCE(sal.Description, sal.Action) AS Details,
+                            'system_audit_logs' AS Source_Table,
+                            sal.Log_ID AS Source_ID
+                        FROM system_audit_logs sal
+                        LEFT JOIN users u ON sal.User_ID = u.User_ID
+                        WHERE 1=1 {$dateSqlSystem} {$chartSqlSystem} {$scopeSubquerySystem}
+                          AND (sal.User_ID = 0 OR u.User_ID IS NOT NULL)
+                          AND COALESCE(sal.Description, '') NOT LIKE 'Customer%'
+
+                        UNION ALL
+
+                        -- SOURCE 2: Inventory audits (SOD/EOD)
+                        SELECT
+                            da.Created_At AS Event_Date,
+                            da.Initiated_By AS User_ID,
+                            COALESCE(CONCAT(u1.First_Name, ' ', u1.Last_Name), CONCAT('User #', da.Initiated_By), 'Unknown') AS User_Name,
+                            COALESCE(u1.Role, '') AS User_Role,
+                            da.Audit_Type AS Activity_Type,
+                            NULL AS Status,
+                            NULL AS Transaction_Number,
+                            NULL AS Activity_Number,
+                            CONCAT(da.Audit_Type, ' inventory audit completed — ', COALESCE(CONCAT(u1.First_Name, ' ', u1.Last_Name), CONCAT('User #', da.Initiated_By), 'Unknown')) AS Details,
+                            'daily_audits' AS Source_Table,
+                            da.Audit_ID AS Source_ID
+                        FROM daily_audits da
+                        LEFT JOIN users u1 ON da.Initiated_By = u1.User_ID
+                        WHERE 1=1 {$dateSqlAudit} {$chartSqlAudit} {$scopeSubqueryAudit}
+
+                        UNION ALL
+
+                        -- SOURCE 3: All system activity (Sales, POs, Exchanges, Returns, Adjustments, Voids)
+                        SELECT
+                            t.Transaction_Date AS Event_Date,
+                            t.Processed_By AS User_ID,
+                            COALESCE(CONCAT(u2.First_Name, ' ', u2.Last_Name), CONCAT('User #', t.Processed_By), 'System') AS User_Name,
+                            COALESCE(u2.Role, '') AS User_Role,
+                            t.Activity_Type AS Activity_Type,
+                            t.Status AS Status,
+                            COALESCE(s.Transaction_Number, po.PO_Number) AS Transaction_Number,
+                            t.Activity_Number AS Activity_Number,
+                            CASE
+                                -- Sales rows only carry a channel marker here. The final
+                                -- Activity/Details text is assembled in PHP so the Activity
+                                -- stays the fixed category (Sales) while the specific
+                                -- order status moves into Details. These two literals are
+                                -- the marker the renderer keys off, so keep them in sync.
+                                WHEN t.Activity_Type = 'SALE'
+                                     THEN CASE WHEN COALESCE(t.is_Online, 'No') = 'Yes' THEN 'Online Order' ELSE 'Walk-in Sale' END
+                                ELSE COALESCE(
+                                    NULLIF(TRIM(t.Notes), ''),
+                                    CONCAT(t.Activity_Type, ' — ', COALESCE(
+                                        po.PO_Number,
+                                        s.Transaction_Number,
+                                        CONCAT('Activity #', t.Activity_Number),
+                                        t.Activity_Type
+                                    ))
+                                )
+                            END AS Details,
+                            'activity' AS Source_Table,
+                            t.Activity_ID AS Source_ID
+                        FROM `activity` t
+                        LEFT JOIN users u2 ON t.Processed_By = u2.User_ID
+                        LEFT JOIN purchase_orders po ON t.Activity_Type IN ('PURCHASE ORDER') AND t.Reference_ID = po.Purchase_Order_ID
+                        LEFT JOIN sales s ON t.Activity_Type = 'SALE' AND t.Reference_ID = s.Sale_ID
+                        -- SOD/EOD audits are already reported by SOURCE 2 (daily_audits).
+                        -- audit.php also mirrors them into the activity feed, so those
+                        -- mirror rows are dropped here to avoid listing each
+                        -- Start/End of Day audit twice.
+                        WHERE 1=1 {$dateSqlActivity} {$chartSqlActivity} {$scopeSubqueryAct}
+                          AND UPPER(COALESCE(t.Activity_Type, '')) NOT IN ('SOD', 'EOD')
+                        {$rtvSourceSql}
+                        {$cartSourceSql}
+                    ) raw_ev
+                    WHERE 1=1 {$scopeOuterCond} {$userCond} {$roleCond}
+                ) eff_ev
+                WHERE 1=1 {$actTypeCond} {$roleCondEff}
+                ORDER BY eff_ev.Event_Date DESC
             ";
-            $stmt = $conn->prepare($sql);
-            $stmt->execute($params);
-            $allAuditLogs = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+            $auditStmt = $conn->prepare($auditSql);
+            $auditStmt->execute($allParams);
+            $allAuditLogs = $auditStmt->fetchAll(PDO::FETCH_ASSOC);
+
+            // --- Build the two "Audit Logs" bar charts from the filtered report data ---
+            $auditWeekMeta = [];
+            if ($activityChartPeriod === 'year') {
+                $activityPeriodKeys = ['2025', '2026'];
+            } elseif ($activityChartPeriod === 'week') {
+                // Week boundaries follow the real ISO-8601 calendar, which is the week
+                // structure the Philippine calendar uses: weeks start on Monday and run
+                // to Sunday. Each week is clipped to the selected month, so a month that
+                // begins mid-week opens with a short first week and a month that ends
+                // mid-week closes with a short last one.
+                // The axis then counts those weeks from 1 within the chosen month
+                // (Week 1, Week 2, ...), while $auditWeekIsoToIndex maps a record's
+                // ISO week back to the position it occupies on that axis.
+                $monthStart = new DateTimeImmutable(sprintf('%04d-%02d-01 12:00:00', $activityChartYear, $activityChartMonth));
+                $monthEnd = $monthStart->modify('last day of this month');
+                $weekCursor = $monthStart->modify('-' . ((int) $monthStart->format('N') - 1) . ' days');
+
+                $activityPeriodKeys = [];
+            $auditWeekMeta = [];
+            $auditWeekIsoToIndex = [];
+                $auditWeekIsoToIndex = [];
+                $weekIndex = 0;
+                while ($weekCursor <= $monthEnd) {
+                    $weekIndex++;
+                    $isoWeek = (int) $weekCursor->format('W');
+                    $weekEnd = $weekCursor->modify('+6 days');
+                    $segStart = $weekCursor < $monthStart ? $monthStart : $weekCursor;
+                    $segEnd = $weekEnd > $monthEnd ? $monthEnd : $weekEnd;
+                    $activityPeriodKeys[] = $weekIndex;
+                    $auditWeekMeta[$weekIndex] = [$segStart, $segEnd];
+                    $auditWeekIsoToIndex[$isoWeek] = $weekIndex;
+                    $weekCursor = $weekCursor->modify('+7 days');
+                }
+            } elseif ($activityChartPeriod === 'day') {
+                $activityPeriodKeys = range(1, (int) date('t', mktime(0, 0, 0, $activityChartMonth, 1, $activityChartYear)));
+            } else {
+                $activityPeriodKeys = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+            }
+            // Bar chart series are role-appropriate: STAFF sees Purchase/RTV and stock
+            // adjustments; CASHIER sees Sales/Exchanges and Returns/Voided/Cancelled;
+            // ADMIN keeps the full set.
+            if ($Role === 'INVENTORY_STAFF') {
+                $auditColorsA = ['Purchase Orders' => '#3498db', 'RTV' => '#e67e22'];
+                $auditGradA = [
+                    'Purchase Orders' => 'linear-gradient(180deg,#3498db 0%,#2980b9 100%)',
+                    'RTV' => 'linear-gradient(180deg,#e67e22 0%,#d35400 100%)',
+                ];
+                $auditColorsB = [
+                    'Stock Addition' => '#2ecc71',
+                    'Stock Discrepancy' => '#1d4ed8',
+                    'Damaged' => '#e74c3c',
+                    'Add Product' => '#9b59b6',
+                ];
+                $auditGradB = [
+                    'Stock Addition' => 'linear-gradient(180deg,#2ecc71 0%,#27ae60 100%)',
+                    'Stock Discrepancy' => 'linear-gradient(180deg,#1d4ed8 0%,#1e40af 100%)',
+                    'Damaged' => 'linear-gradient(180deg,#e74c3c 0%,#c0392b 100%)',
+                    'Add Product' => 'linear-gradient(180deg,#9b59b6 0%,#8e44ad 100%)',
+                ];
+            } elseif ($Role === 'CASHIER') {
+                $auditColorsA = ['Sales' => '#2ecc71', 'Exchanges' => '#9b59b6'];
+                $auditGradA = [
+                    'Sales' => 'linear-gradient(180deg,#2ecc71 0%,#27ae60 100%)',
+                    'Exchanges' => 'linear-gradient(180deg,#9b59b6 0%,#8e44ad 100%)',
+                ];
+                $auditColorsB = ['Returns' => '#f1c40f', 'Voided' => '#e74c3c', 'Cancelled' => '#be123c'];
+                $auditGradB = [
+                    'Returns' => 'linear-gradient(180deg,#f1c40f 0%,#f39c12 100%)',
+                    'Voided' => 'linear-gradient(180deg,#e74c3c 0%,#c0392b 100%)',
+                    'Cancelled' => 'linear-gradient(180deg,#be123c 0%,#9f1239 100%)',
+                ];
+            } else {
+                $auditColorsA = ['Sales' => '#2ecc71', 'Purchase Orders' => '#3498db'];
+                $auditGradA = [
+                    'Sales' => 'linear-gradient(180deg,#2ecc71 0%,#27ae60 100%)',
+                    'Purchase Orders' => 'linear-gradient(180deg,#3498db 0%,#2980b9 100%)',
+                ];
+                $auditColorsB = ['Sales' => '#2ecc71', 'Exchanges' => '#9b59b6', 'Returns' => '#f1c40f', 'Voided' => '#e74c3c', 'Cancelled' => '#be123c'];
+                $auditGradB = [
+                    'Sales' => 'linear-gradient(180deg,#2ecc71 0%,#27ae60 100%)',
+                    'Exchanges' => 'linear-gradient(180deg,#9b59b6 0%,#8e44ad 100%)',
+                    'Returns' => 'linear-gradient(180deg,#f1c40f 0%,#f39c12 100%)',
+                    'Voided' => 'linear-gradient(180deg,#e74c3c 0%,#c0392b 100%)',
+                    'Cancelled' => 'linear-gradient(180deg,#be123c 0%,#9f1239 100%)',
+                ];
+            }
+            $auditChartDataA = [];
+            $auditChartDataB = [];
+            foreach ($activityPeriodKeys as $pk) {
+                $auditChartDataA[(string) $pk] = array_fill_keys(array_keys($auditColorsA), 0);
+                $auditChartDataB[(string) $pk] = array_fill_keys(array_keys($auditColorsB), 0);
+            }
+            $auditChartSeenA = [];
+            $auditChartSeenB = [];
+
+            foreach ($allAuditLogs as $alRow) {
+                $alRawDate = trim((string) ($alRow['Event_Date'] ?? ''));
+                if ($alRawDate === '') continue;
+                $alTs = strtotime($alRawDate);
+                if ($alTs === false || $alTs <= 0 || (int) date('Y', $alTs) < 1000) continue;
+
+                if ($activityChartPeriod === 'day') {
+                    if ((int) date('Y', $alTs) !== $activityChartYear || (int) date('n', $alTs) !== $activityChartMonth) continue;
+                } elseif ($activityChartPeriod === 'week') {
+                    if ((int) date('Y', $alTs) !== $activityChartYear || (int) date('n', $alTs) !== $activityChartMonth) continue;
+                } elseif ($activityChartPeriod === 'year' && !in_array((int) date('Y', $alTs), [2025, 2026], true)) {
+                    continue;
+                }
+
+                $pk = (string) match ($activityChartPeriod) {
+                    'year' => date('Y', $alTs),
+                    // ISO week -> that week's 1-based slot on the axis. A record whose
+                    // ISO week is not on the axis yields 0, which is not a key in
+                    // $auditChartDataA, so the guard below drops it.
+                    'week' => $auditWeekIsoToIndex[(int) date('W', $alTs)] ?? 0,
+                    'day' => (int) date('j', $alTs),
+                    default => date('M', $alTs),
+                };
+                if (!isset($auditChartDataA[$pk])) continue;
+
+                $alType = strtoupper(trim((string) ($alRow['Activity_Type'] ?? '')));
+                $alEntry = (string) ($alRow['Source_Table'] ?? '') . '#' . (string) ($alRow['Source_ID'] ?? '');
+
+                if ($Role === 'INVENTORY_STAFF') {
+                    $seriesA = match (true) {
+                        $alType === 'PURCHASE ORDER' || $alType === 'PURCHASE' => 'Purchase Orders',
+                        $alType === 'RTV' || $alType === 'RETURN_SUPPLIER' => 'RTV',
+                        default => null,
+                    };
+                    $seriesB = match (true) {
+                        $alType === 'STOCK ADDITION' => 'Stock Addition',
+                        $alType === 'STOCK DISCREPANCY' => 'Stock Discrepancy',
+                        $alType === 'ADJUSTMENT' && stripos((string) ($alRow['Details'] ?? ''), '[INFO UPDATE]') === false => 'Damaged',
+                        $alType === 'ADD PRODUCT' => 'Add Product',
+                        default => null,
+                    };
+                } elseif ($Role === 'CASHIER') {
+                    $seriesA = match (true) {
+                        $alType === 'SALE' => 'Sales',
+                        $alType === 'EXCHANGE' => 'Exchanges',
+                        default => null,
+                    };
+                    $seriesB = match (true) {
+                        $alType === 'RETURN' || $alType === 'RETURNED' => 'Returns',
+                        $alType === 'VOIDED' || $alType === 'VOID' => 'Voided',
+                        $alType === 'CANCELLED' => 'Cancelled',
+                        default => null,
+                    };
+                } else {
+                    $seriesA = match (true) {
+                        $alType === 'SALE' => 'Sales',
+                        $alType === 'PURCHASE ORDER' || $alType === 'PURCHASE' => 'Purchase Orders',
+                        default => null,
+                    };
+                    $seriesB = match (true) {
+                        $alType === 'SALE' => 'Sales',
+                        $alType === 'EXCHANGE' => 'Exchanges',
+                        $alType === 'RETURN' || $alType === 'RETURNED' => 'Returns',
+                        $alType === 'VOIDED' || $alType === 'VOID' => 'Voided',
+                        $alType === 'CANCELLED' => 'Cancelled',
+                        default => null,
+                    };
+                }
+                if ($seriesA !== null && !isset($auditChartSeenA[$pk][$seriesA][$alEntry])) {
+                    $auditChartSeenA[$pk][$seriesA][$alEntry] = true;
+                    $auditChartDataA[$pk][$seriesA]++;
+                }
+
+                if ($seriesB !== null && !isset($auditChartSeenB[$pk][$seriesB][$alEntry])) {
+                    $auditChartSeenB[$pk][$seriesB][$alEntry] = true;
+                    $auditChartDataB[$pk][$seriesB]++;
+                }
+            }
+
+            $auditChartTotalsA = [];
+            $auditChartTotalsB = [];
+            foreach ($auditChartDataA as $sub) foreach ($sub as $k => $v) $auditChartTotalsA[$k] = ($auditChartTotalsA[$k] ?? 0) + $v;
+            foreach ($auditChartDataB as $sub) foreach ($sub as $k => $v) $auditChartTotalsB[$k] = ($auditChartTotalsB[$k] ?? 0) + $v;
+            $auditChartGrandA = array_sum($auditChartTotalsA);
+            $auditChartGrandB = array_sum($auditChartTotalsB);
+            $auditChartMaxA = max(1, max(array_map('max', $auditChartDataA)));
+            $auditChartMaxB = max(1, max(array_map('max', $auditChartDataB)));
+
+            $auditChartClass = 'activity-bar-chart-' . htmlspecialchars($activityChartPeriod, ENT_QUOTES, 'UTF-8');
+            if ($activityChartPeriod === 'day') {
+                $auditChartSubtitle = date('F', mktime(0, 0, 0, $activityChartMonth, 1)) . ' ' . $activityChartYear . ' - daily activity counts';
+            } elseif ($activityChartPeriod === 'week') {
+                $auditChartSubtitle = 'Weekly activity counts for ' . date('F', mktime(0, 0, 0, $activityChartMonth, 1)) . ' ' . $activityChartYear;
+            } elseif ($activityChartPeriod === 'month') {
+                $auditChartSubtitle = 'Activity counts for ' . date('F', mktime(0, 0, 0, $activityChartMonth, 1)) . ' ' . $activityChartYear;
+            } else {
+                $auditChartSubtitle = 'Activity counts grouped per year';
+            }
+
+            // Week date-range tooltips + axis labels for the bar labels
+            $auditBarTitles = [];
+            $auditPeriodLabels = [];
+            $auditPeriodRanges = [];
+            if ($activityChartPeriod === 'week') {
+                foreach ($activityPeriodKeys as $wk) {
+                    $wkKey = (string) $wk;
+                    [$segStart, $segEnd] = $auditWeekMeta[(int) $wk];
+                    $auditBarTitles[$wkKey] = $segStart->format('M j') . ' - ' . $segEnd->format('M j, Y');
+                    $auditPeriodLabels[$wkKey] = 'Week ' . $wk;
+                    // Compact range for the axis. Segments are clipped to the selected
+                    // month, so both ends share it and the month prints only once.
+                    $auditPeriodRanges[$wkKey] = $segStart->format('M j') . ' - ' . $segEnd->format('j');
+                }
+            }
 
             $totalRecords = count($allAuditLogs);
             $totalPages = $render_full_table ? 1 : max(1, ceil($totalRecords / $limit));
             $reportData = $render_full_table ? $allAuditLogs : array_slice($allAuditLogs, $offset, $limit);
 
-            foreach ($reportData as $idx => $r) {
+            // --- Sales insight: Top Selling Products (Audit Logs -> Activity Type = Sales only) ---
+            // Shown only when the Record Category filter is Sales.
+            //
+            // The money boxes (Total Sales / Total Profit) use the SAME per-sale
+            // formula as the Total Sales Revenue header in sales.php so the two
+            // pages tally:
+            //   - EXCHANGED sale -> replacement value (latest COMPLETED exchange
+            //     activity) + its remaining SOLD lines;
+            //   - sale containing RETURNED lines -> value of the returned lines;
+            //   - otherwise -> s.Total (net of Discount_Amount / Promo_Discount).
+            // The sale set is gated exactly like sales.php: every status counts
+            // EXCEPT pending 'Payment Verification', VOIDED and CANCELLED (matched
+            // case-insensitively, so 'Cancelled' is out too). The same gate drives
+            // Total Profit, so an excluded sale can never contribute profit.
+            // NOTE: to stay identical to sales.php, paid 'Payment Verified' orders
+            // and 'Re-upload Proof of Payment' count as revenue here.
+            // The day window follows s.Sale_Date (like sales.php, not Revenue_Date)
+            // and non-admins are scoped to their own sales. Roles outside the Sales
+            // scope (e.g. INVENTORY_STAFF) get an empty set.
+            $isSalesActivityView = ($activity_filter === 'SALE');
+            $salesTopProducts = [];
+            $salesTopTotalUnits = 0;
+            $salesTopTotalRevenue = 0;
+            $salesTopTotalProfit = 0;
+            $salesTopMaxUnits = 1;
+            $salesTopSubtitle = '';
+            if ($isSalesActivityView && ($roleScopeEffTypes === null || in_array('SALE', $roleScopeEffTypes, true))) {
                 try {
-                    $detailStmt = $conn->prepare("SELECT ad.Detail_ID, ad.Audit_ID, ad.Variant_ID, ad.Expected_Qty, ad.Counted_Qty, ad.Variance, ad.Reason,
-                        pv.SKU AS SKU, p.Product_Name AS Product_Name, p.Brand AS Brand,
-                        sz.Size AS Size, sz.Size_Unit AS Size_Unit, cl.Color_Name AS Color_Name
-                        FROM audit_details ad
-                        LEFT JOIN product_variants pv ON ad.Variant_ID = pv.Variant_ID
-                        LEFT JOIN products p ON pv.Product_ID = p.Product_ID
-                        LEFT JOIN sizes sz ON pv.Size_ID = sz.Size_ID
-                        LEFT JOIN colors cl ON pv.Color_ID = cl.Color_ID
-                        WHERE ad.Audit_ID = ? ORDER BY ad.Detail_ID ASC");
-                    $detailStmt->execute([$r['Audit_ID']]);
-                    $reportData[$idx]['details'] = $detailStmt->fetchAll(PDO::FETCH_ASSOC);
-                } catch (PDOException $e) {
-                    $reportData[$idx]['details'] = [];
-                }
-            }
-            break;
-
-        case 'activity_logs':
-            $reportTitle = 'Activity Logs';
-            $reportDescription = 'Comprehensive track of all system activities and logs';
-            $activity_filter = $_GET['activity_filter'] ?? 'all';
-            $activityChartPeriod = $_GET['chart_period'] ?? 'month';
-            if (!in_array($activityChartPeriod, ['year', 'month', 'day'], true)) {
-                $activityChartPeriod = 'month';
-            }
-            $activityChartYear = (int) ($_GET['chart_year'] ?? date('Y'));
-            if (!in_array($activityChartYear, [2025, 2026], true)) {
-                $activityChartYear = 2026;
-            }
-            $activityChartMonth = (int) ($_GET['chart_month'] ?? date('n'));
-            if ($activityChartMonth < 1 || $activityChartMonth > 12) {
-                $activityChartMonth = 1;
-            }
-
-            // Non-admin roles may only view the activity sections assigned to them.
-            $roleActivityFilters = $allowedActivityFilters[$Role] ?? [];
-            if (!in_array($activity_filter, $roleActivityFilters, true)) {
-                $activity_filter = 'all';
-            }
-
-            // Legacy alias support — old links using 'damaged' or 'stock_addition' still work
-            if (in_array($activity_filter, ['damaged', 'stock_addition'])) {
-                $activity_filter = 'stock_adjustment';
-            }
-            // Pagination Logic (Manual Array Slice or DB Pagination)
-            $p = isset($_GET['p']) && (int) $_GET['p'] > 0 ? (int) $_GET['p'] : 1;
-            $limit = 10; // Exactly 10 items per page as requested
-            $offset = ($p - 1) * $limit;
-
-            $date_cond = "1=1";
-            $cart_date_cond = "1=1";
-            if ($is_date_filter) {
-                $date_cond = "t.Transaction_Date BETWEEN :date_from AND :date_to";
-                $cart_date_cond = "cal.created_at BETWEEN :cart_date_from AND :cart_date_to";
-            }
-
-            $transactionSql = "
-                SELECT
-                    t.Activity_ID AS Entry_ID,
-                    t.Activity_Number AS Activity_Number,
-                    t.Transaction_Date AS Entry_Date,
-                    COALESCE(s.Transaction_Number, t.Activity_Number) AS Reference_Number,
-                    po.PO_Number AS PO_Number,
-                    COALESCE(p.Brand, 'N/A') AS Brand,
-                    COALESCE(p.Product_Name, 'N/A') AS Product_Name,
-                    COALESCE(cat.Category_Name, 'N/A') AS Category_Name,
-                    COALESCE(pv.SKU, 'N/A') AS SKU,
-                    COALESCE(CONCAT(sz.Size, ' ', sz.Size_Unit), 'N/A') AS Size,
-                    COALESCE(c.Color_Name, 'N/A') AS Color_Name,
-                  COALESCE(td.Quantity, vsi.Quantity) AS Qty_Changed,
-                    td.Previous_Stock,
-                    td.New_Stock,
-                    COALESCE(
-                        CONCAT(u.First_Name, ' ', u.Last_Name),
-                        CONCAT(su.First_Name, ' ', su.Last_Name),
-                        CONCAT(pu.First_Name, ' ', pu.Last_Name),
-                        t.Processed_By,
-                        'Unknown'
-                    ) AS Processed_By,
-                    CASE WHEN t.Activity_Type = 'VOID' THEN 'VOIDED' ELSE t.Status END AS Status,
-                    t.Activity_Type AS Activity_Type,
-                    IF(t.Notes LIKE '%[DAMAGED PRODUCT]%', 'YES', 'NO') AS Is_Damaged,
-                    t.Notes,
-                    t.Exchange_Difference AS Exchange_Difference,
-                    COALESCE(orig.Total, co.Total_Amount) AS Void_Value,
-                    t.Reference_ID AS Reference_ID,
-                    po.Quantity_Ordered AS PO_Qty_Ordered,
-po.Quantity_Received AS PO_Qty_Received,
-                    orig.Transaction_Number AS Related_Sale_Number,
-                    t.is_Online AS is_Online,
-                    t.Rider_Name AS Rider_Name,
-                    s.Sale_ID AS Sale_ID,
-                    s.Payment_Method AS Payment_Method,
-                    s.Reference_Number AS Payment_Reference,
-                    'TRANSACTION' AS Source,
-                   COALESCE(si.Price, vsi.Price, p.Selling_Price) AS Selling_Price,
-                    COALESCE(s.Discount_Amount, 0) AS Discount_Amount,
-                    COALESCE(td.Unit_Price, p.Cost_Price) AS Cost_Price,
-                    ((COALESCE(si.Price, p.Selling_Price) - COALESCE(td.Unit_Price, p.Cost_Price)) * ABS(td.Quantity)) AS Profit,
-                    (COALESCE(si.Price, p.Selling_Price) * ABS(td.Quantity)) AS Revenue,
-                    ((COALESCE(si.Price, p.Selling_Price) * ABS(td.Quantity)) - COALESCE(s.Discount_Amount, 0)) AS Total_Amount
-               FROM `activity` t
-LEFT JOIN users u ON t.Processed_By = u.User_ID
-LEFT JOIN activity_details td ON t.Activity_ID = td.Activity_ID
-LEFT JOIN sales_item vsi ON t.Activity_Type = 'VOID' AND t.Reference_ID = vsi.Sale_ID
-LEFT JOIN product_variants pv ON pv.Variant_ID = COALESCE(td.Variant_ID, vsi.Variant_ID)
-LEFT JOIN products p ON pv.Product_ID = p.Product_ID
-LEFT JOIN category cat ON p.Category_ID = cat.Category_ID
-LEFT JOIN sizes sz ON pv.Size_ID = sz.Size_ID
-LEFT JOIN colors c ON pv.Color_ID = c.Color_ID
-LEFT JOIN sales s ON (t.Activity_Type = 'SALE' AND UPPER(t.is_Online) = 'YES' AND t.Activity_Number = s.Transaction_Number) OR ((t.Activity_Type != 'SALE' OR UPPER(t.is_Online) != 'YES') AND t.Reference_ID = s.Sale_ID)
-LEFT JOIN users su ON s.User_ID = su.User_ID
-LEFT JOIN purchase_orders po ON t.Reference_ID = po.Purchase_Order_ID
-LEFT JOIN users pu ON po.User_ID = pu.User_ID
-LEFT JOIN customer_orders co ON (t.Activity_Type = 'SALE' AND UPPER(t.is_Online) = 'YES' AND t.Reference_ID = co.Order_ID)
-LEFT JOIN sales orig ON (t.Activity_Type = 'SALE' AND UPPER(t.is_Online) = 'YES' AND co.Transaction_Number = orig.Transaction_Number) OR ((t.Activity_Type != 'SALE' OR UPPER(t.is_Online) != 'YES') AND t.Reference_ID = orig.Sale_ID)
-LEFT JOIN (
-    SELECT Sale_ID, Variant_ID, MAX(Price) as Price 
-    FROM sales_item 
-    GROUP BY Sale_ID, Variant_ID
-) si ON si.Sale_ID = t.Reference_ID AND si.Variant_ID = COALESCE(td.Variant_ID, vsi.Variant_ID)
-WHERE ($date_cond)
-";
-
-            $cartSql = "
-                SELECT
-                    cal.log_id AS Entry_ID,
-                    NULL AS Activity_ID,
-                    cal.created_at AS Entry_Date,
-                    NULL AS Reference_Number,
-                    'N/A' AS Brand,
-                    'N/A' AS Product_Name,
-                    'N/A' AS SKU,
-                    'N/A' AS Size,
-                    'N/A' AS Color_Name,
-                    NULL AS Qty_Changed,
-                    NULL AS Previous_Stock,
-                    NULL AS New_Stock,
-                    COALESCE(CONCAT(u.First_Name, ' ', u.Last_Name), 'Unknown') AS Processed_By,
-                    NULL AS Status,
-                    cal.action_type AS Activity_Type,
-                    'NO' AS Is_Damaged,
-                    cal.item_details AS Notes,
-                    NULL AS Exchange_Difference,
-                    NULL AS Void_Value,
-                    NULL AS Reference_ID,
-                    NULL AS Related_Sale_Number,
-                    'No' AS is_Online,
-                    NULL AS Rider_Name,
-                    NULL AS Sale_ID,
-                    'N/A' AS Payment_Method,
-                    NULL AS Payment_Reference,
-                    'CART' AS Source,
-                    0 AS Selling_Price,
-                    0 AS Cost_Price,
-                    0 AS Profit,
-                    0 AS Revenue
-                FROM cart_action_logs cal
-                LEFT JOIN users u ON cal.user_id = u.User_ID
-                WHERE ($cart_date_cond)
-            ";
-
-            $rtv_ad_date_cond = $is_date_filter ? "AND r.Created_At BETWEEN :date_from AND :date_to" : "";
-            $rtv_r_date_cond  = $is_date_filter ? "AND r.Created_At BETWEEN :date_from AND :date_to" : "";
-
-            $rtvSql = "
-                (SELECT
-                    ad.Detail_ID AS Entry_ID,
-                    r.rtv_id AS Activity_ID,
-                    r.Created_At AS Entry_Date,
-                    CONCAT('RTV-', r.rtv_id) AS Reference_Number,
-                    COALESCE(p.Brand, 'N/A') AS Brand,
-                    COALESCE(p.Product_Name, 'N/A') AS Product_Name,
-                    COALESCE(pv.SKU, 'N/A') AS SKU,
-                    COALESCE(CONCAT(sz.Size, ' ', sz.Size_Unit), 'N/A') AS Size,
-                    COALESCE(c.Color_Name, 'N/A') AS Color_Name,
-                    ad.Quantity AS Qty_Changed,
-                    ad.Previous_Stock AS Previous_Stock,
-                    ad.New_Stock AS New_Stock,
-                    COALESCE(r.Processor, 'Unknown') AS Processed_By,
-                    r.Status AS Status,
-                    'RTV' AS Activity_Type,
-                    'NO' AS Is_Damaged,
-                    r.Reason AS Notes,
-                    NULL AS Exchange_Difference,
-                    NULL AS Void_Value,
-                    NULL AS Reference_ID,
-                    NULL AS Related_Sale_Number,
-                    'No' AS is_Online,
-                    r.Rider_Name AS Rider_Name,
-                    r.Sale_ID AS Sale_ID,
-                    'N/A' AS Payment_Method,
-                    NULL AS Payment_Reference,
-                    'RTV' AS Source,
-                    0 AS Selling_Price,
-                    COALESCE(ad.Unit_Price, p.Cost_Price, 0) AS Cost_Price,
-                    0 AS Profit,
-                    (ad.Quantity * COALESCE(ad.Unit_Price, p.Cost_Price, 0)) AS Revenue
-                FROM activity_details ad
-                JOIN rtv_records r ON ad.rtv_ID = r.rtv_id
-                LEFT JOIN product_variants pv ON ad.Variant_ID = pv.Variant_ID
-                LEFT JOIN products p ON pv.Product_ID = p.Product_ID
-                LEFT JOIN sizes sz ON pv.Size_ID = sz.Size_ID
-                LEFT JOIN colors c ON pv.Color_ID = c.Color_ID
-                WHERE ad.rtv_ID > 0 {$rtv_ad_date_cond})
-                UNION ALL
-                (SELECT
-                    r.rtv_id AS Entry_ID,
-                    r.rtv_id AS Activity_ID,
-                    r.Created_At AS Entry_Date,
-                    CONCAT('RTV-', r.rtv_id) AS Reference_Number,
-                    COALESCE(p.Brand, 'N/A') AS Brand,
-                    COALESCE(p.Product_Name, 'N/A') AS Product_Name,
-                    COALESCE(pv.SKU, 'N/A') AS SKU,
-                    COALESCE(CONCAT(sz.Size, ' ', sz.Size_Unit), 'N/A') AS Size,
-                    COALESCE(c.Color_Name, 'N/A') AS Color_Name,
-                    r.Quantity AS Qty_Changed,
-                    NULL AS Previous_Stock,
-                    NULL AS New_Stock,
-                    COALESCE(r.Processor, 'Unknown') AS Processed_By,
-                    r.Status AS Status,
-                    'RTV' AS Activity_Type,
-                    'NO' AS Is_Damaged,
-                    r.Reason AS Notes,
-                    NULL AS Exchange_Difference,
-                    NULL AS Void_Value,
-                    NULL AS Reference_ID,
-                    NULL AS Related_Sale_Number,
-                    'No' AS is_Online,
-                    r.Rider_Name AS Rider_Name,
-                    r.Sale_ID AS Sale_ID,
-                    'N/A' AS Payment_Method,
-                    NULL AS Payment_Reference,
-                    'RTV' AS Source,
-                    0 AS Selling_Price,
-                    COALESCE(p.Cost_Price, 0) AS Cost_Price,
-                    0 AS Profit,
-                    (r.Quantity * COALESCE(p.Cost_Price, 0)) AS Revenue
-                FROM rtv_records r
-                LEFT JOIN product_variants pv ON r.Variant_ID = pv.Variant_ID
-                LEFT JOIN products p ON pv.Product_ID = p.Product_ID
-                LEFT JOIN sizes sz ON pv.Size_ID = sz.Size_ID
-                LEFT JOIN colors c ON pv.Color_ID = c.Color_ID
-                WHERE NOT EXISTS (SELECT 1 FROM activity_details ad2 WHERE ad2.rtv_ID = r.rtv_id) {$rtv_r_date_cond})
-            ";
-
-            $finalSql = "";
-
-            switch ($activity_filter) {
-
-                case 'purchase_orders':
-                    $finalSql = $transactionSql . "
-            AND t.Activity_Type IN ('PURCHASE ORDER', 'PURCHASE')
-            ORDER BY Entry_Date DESC, Entry_ID DESC";
-                    break;
-
-                case 'sales':
-                    $finalSql = $transactionSql . "
-            AND t.Activity_Type IN ('SALE', 'VOID')
-            ORDER BY Entry_Date DESC, Entry_ID DESC";
-                    break;
-
-                case 'returned':
-                    $finalSql = $transactionSql . "
-            AND t.Activity_Type IN ('RETURN', 'RETURNED')
-            ORDER BY Entry_Date DESC, Entry_ID DESC";
-                    break;
-
-                case 'return to vendor':
-                    $finalSql = $rtvSql . "
-            ORDER BY Entry_Date DESC, Entry_ID DESC";
-                    break;
-
-                case 'exchange':
-                    $finalSql = $transactionSql . "
-            AND t.Activity_Type = 'EXCHANGE'
-            AND COALESCE(cat.Category_Name, 'N/A') != 'Sock-Freebies'
-            ORDER BY Entry_Date DESC, Entry_ID DESC";
-                    break;
-
-                case 'stock_adjustment':
-                    $finalSql = $transactionSql . "
-            AND (
-                (t.Activity_Type = 'ADJUSTMENT' AND t.Notes LIKE '%[DAMAGED PRODUCT]%')
-                OR t.Activity_Type IN ('Stock Addition', 'ADD PRODUCT')
-            )
-            ORDER BY Entry_Date DESC, Entry_ID DESC";
-                    break;
-
-                case 'void_items':
-                    $finalSql = $cartSql . "
-            ORDER BY Entry_Date DESC, Entry_ID DESC";
-                    break;
-
-                default:
-                    // All Activities is handled separately below.
-                    $finalSql = "";
-                    break;
-            }
-
-            $reportData = [];
-            $totalRecords = 0;
-            $totalPages = 1;
-
-            if (($activity_filter ?? 'all') === 'all') {
-                $allSectionQueries = [
-                    'Purchase Order Logs' =>
-                        $transactionSql . " AND t.Activity_Type IN ('PURCHASE ORDER', 'PURCHASE')
-        ORDER BY Entry_Date DESC, Entry_ID DESC",
-
-                    'Sales Transaction Logs' =>
-                        $transactionSql . " AND t.Activity_Type IN ('SALE', 'VOID')
-        ORDER BY Entry_Date DESC, Entry_ID DESC",
-
-                    'Adjustment Product Logs' =>
-                        $transactionSql . " AND (
-            (t.Activity_Type = 'ADJUSTMENT' AND t.Notes LIKE '%[DAMAGED PRODUCT]%')
-            OR t.Activity_Type IN ('Stock Addition', 'ADD PRODUCT')
-        )
-        ORDER BY Entry_Date DESC, Entry_ID DESC",
-
-                    'Return' =>
-                        $transactionSql . " AND t.Activity_Type IN ('RETURN', 'RETURNED')
-        ORDER BY Entry_Date DESC, Entry_ID DESC",
-
-                    'Exchange' =>
-                        $transactionSql . " AND t.Activity_Type = 'EXCHANGE'
-        AND COALESCE(cat.Category_Name, 'N/A') != 'Sock-Freebies'
-        ORDER BY Entry_Date DESC, Entry_ID DESC",
-
-                    'Return to Vendor (RTV)' =>
-                        $rtvSql . " ORDER BY Entry_Date DESC, Entry_ID DESC",
-
-                    'Cart Logs' =>
-                        $cartSql . " ORDER BY Entry_Date DESC, Entry_ID DESC"
-                ];
-
-                $sectionFilterLabels = [
-                    'purchase_orders' => 'Purchase Order Logs',
-                    'stock_adjustment' => 'Adjustment Product Logs',
-                    'return to vendor' => 'Return to Vendor (RTV)',
-                    'exchange' => 'Exchange',
-                    'returned' => 'Return',
-                    'sales' => 'Sales Transaction Logs'
-                ];
-                $allowedLabels = $Role === 'ADMIN'
-                    ? array_keys($allSectionQueries)
-                    : array_values(array_intersect_key($sectionFilterLabels, array_flip($roleActivityFilters)));
-                $sectionQueries = array_filter($allSectionQueries, function ($query, $label) use ($allowedLabels) {
-                    return in_array($label, $allowedLabels, true);
-                }, ARRAY_FILTER_USE_BOTH);
-
-                $allSectionData = [];
-                $allData = [];
-                $maxSectionCount = 0;
-                foreach ($sectionQueries as $label => $sql) {
-                    $stmt = $conn->prepare($sql);
+                    // Revenue gate, mirrored from sales.php (case-insensitive).
+                    $salesTopRevOK = "UPPER(COALESCE(s.Status,'')) NOT IN ('PAYMENT VERIFICATION','VOIDED','CANCELLED','CANCELED')";
+                    $salesTopConds = [$salesTopRevOK];
+                    $salesTopParams = [];
                     if ($is_date_filter) {
-                        $dateStart = $date_from . ' 00:00:00';
-                        $dateEnd = $date_to . ' 23:59:59';
-                        if ($label === 'Cart Logs') {
-                            $stmt->bindValue(':cart_date_from', $dateStart);
-                            $stmt->bindValue(':cart_date_to', $dateEnd);
-                        } elseif ($label === 'Return to Vendor (RTV)') {
-                            $stmt->bindValue(':date_from', $dateStart);
-                            $stmt->bindValue(':date_to', $dateEnd);
-                        } else {
-                            $stmt->bindValue(':date_from', $dateStart);
-                            $stmt->bindValue(':date_to', $dateEnd);
-                        }
+                        $salesTopConds[] = "s.Sale_Date BETWEEN :sales_top_from AND :sales_top_to";
+                        $salesTopParams[':sales_top_from'] = $date_from . ' 00:00:00';
+                        $salesTopParams[':sales_top_to'] = $date_to . ' 23:59:59';
                     }
-                    $stmt->execute();
-                    $secData = $stmt->fetchAll(PDO::FETCH_ASSOC);
-                    if ($label === 'Purchase Order Logs') {
-                        $secData = filterAssortedParentRows($secData);
+                    if ($isAuditLogScoped) {
+                        $salesTopConds[] = "s.User_ID = :sales_top_uid";
+                        $salesTopParams[':sales_top_uid'] = $scopedUserId;
                     }
-                    if (!empty($secData)) {
-
-                        // Count unique activity/transaction logs only.
-                        // Child/detail rows with the same Entry_ID count as ONE log.
-                        $uniqueLogIds = [];
-
-                        foreach ($secData as $row) {
-                            $entryId = $row['Entry_ID'] ?? null;
-
-                            if ($entryId !== null && $entryId !== '') {
-                                $uniqueLogIds[$entryId] = true;
-                            }
-                        }
-
-                        $secCount = count($uniqueLogIds);
-
-                        if ($secCount > $maxSectionCount) {
-                            $maxSectionCount = $secCount;
-                        }
-
-                        $totalRecords += $secCount;
-
-                        $allData = array_merge($allData, $secData);
-
-                        $allSectionData[$label] = $render_full_table
-                            ? $secData
-                            : array_slice($secData, $offset, $limit);
+                    // Date/scope only here; the revenue gate stays in the CASE so the
+                    // totals query mirrors the sales.php subquery structure.
+                    $salesTopScopeWhere = [];
+                    if ($is_date_filter) {
+                        $salesTopScopeWhere[] = "s.Sale_Date BETWEEN :sales_top_from AND :sales_top_to";
                     }
-                }
-                $totalPages = $render_full_table ? 1 : max(1, (int) ceil($maxSectionCount / $limit));
-                $reportData = $allSectionData;
-            } else {
-                $stmt = $conn->prepare($finalSql);
-                if ($is_date_filter) {
-                    if ($activity_filter === 'void_items') {
-                        $stmt->bindValue(':cart_date_from', $date_from . ' 00:00:00');
-                        $stmt->bindValue(':cart_date_to', $date_to . ' 23:59:59');
-                    } else {
-                        $stmt->bindValue(':date_from', $date_from . ' 00:00:00');
-                        $stmt->bindValue(':date_to', $date_to . ' 23:59:59');
+                    if ($isAuditLogScoped) {
+                        $salesTopScopeWhere[] = "s.User_ID = :sales_top_uid";
                     }
-                }
-                $stmt->execute();
-                $allData = $stmt->fetchAll(PDO::FETCH_ASSOC);
-                if ($activity_filter === 'purchase_orders') {
-                    $allData = filterAssortedParentRows($allData);
-                }
-                $totalRecords = count($allData);
+                    $salesTopScopeSql = $salesTopScopeWhere ? ('WHERE ' . implode(' AND ', $salesTopScopeWhere)) : '';
 
-                $totalPages = $render_full_table ? 1 : max(1, (int) ceil($totalRecords / $limit));
-                $reportData = $render_full_table ? $allData : array_slice($allData, $offset, $limit);
-            }
-
-            $summary['cart_action_count'] = 0;
-            $summary['total_adjustments'] = 0;
-            $summary['damaged_count'] = 0;
-            $summary['total_sales_count'] = 0;
-            $summary['total_sales_amount'] = 0;
-            $summary['sale_row_count'] = 0;
-            $summary['sales_units_sold'] = 0;
-            $summary['sales_total_revenue'] = 0;
-            $summary['sales_total_profit'] = 0;
-            $summary['rtv_requests'] = 0;
-            $summary['rtv_approved'] = 0;
-            $summary['rtv_rejected'] = 0;
-            $summary['rtv_returned'] = 0;
-            $summary['rtv_completed_value'] = 0;
-            $summary['returned_transactions'] = 0;
-            $summary['total_returned_value'] = 0;
-            $summary['total_returned_items'] = 0;
-            $summary['exchange_transactions'] = 0;
-            $summary['void_transactions'] = 0;
-            $summary['total_void_value'] = 0;
-            $summary['purchase_orders'] = 0;
-            $summary['total_purchase_value'] = 0;
-
-            $uniqueSales = [];
-            $uniquePurchaseOrders = [];
-            foreach ($allData as $row) {
-                $activityType = strtoupper(trim($row['Activity_Type'] ?? ''));
-                $status = strtoupper(trim($row['Status'] ?? ''));
-                $isDamaged = (($row['Is_Damaged'] ?? '') === 'YES') || stripos($row['Notes'] ?? '', '[DAMAGED PRODUCT]') !== false;
-
-                if (strtoupper($row['Source'] ?? '') === 'CART') {
-                    $summary['cart_action_count']++;
-                }
-
-                if ($activityType === 'ADJUSTMENT' || $activityType === 'STOCK ADDITION' || $activityType === 'ADD PRODUCT') {
-                    $summary['total_adjustments']++;
-                }
-
-                if ($isDamaged) {
-                    $summary['damaged_count']++;
-                }
-
-                if ($activityType === 'SALE') {
-                    $normalizedStatus = strtoupper(trim((string) ($row['Status'] ?? '')));
-                    $isCancelledVoided = in_array($normalizedStatus, ['CANCELLED', 'VOIDED', 'VOID'], true);
-
-                    if (!$isCancelledVoided) {
-                        $saleKey = trim((string) ($row['Reference_Number'] ?? $row['Sale_ID'] ?? ''));
-                        if ($saleKey !== '') {
-                            $uniqueSales[$saleKey] = true;
-                            $summary['sale_row_count']++;
-                            $summary['sales_units_sold'] += floatval($row['Qty_Changed'] ?? 0);
-                        }
-                    }
-                }
-
-                if ($activityType === 'RETURN' || $activityType === 'RETURNED') {
-                    $summary['returned_transactions']++;
-                    $summary['total_returned_value'] += floatval($row['Revenue'] ?? 0);
-                    $summary['total_returned_items'] += abs(floatval($row['Qty_Changed'] ?? 0));
-                }
-                if ($activityType === 'EXCHANGE') {
-                    $summary['exchange_transactions']++;
-                }
-                if ($activityType === 'VOID' || in_array($status, ['CANCELLED', 'CANCELLED'], true) || in_array($status, ['CANCELLED', 'Cancelled'], true)) {
-                    $summary['void_transactions']++;
-                    $summary['total_void_value'] += floatval($row['Void_Value'] ?? $row['Revenue'] ?? 0);
-                }
-                if ($activityType === 'PURCHASE ORDER' || $activityType === 'PURCHASE') {
-                    $referenceId = $row['Reference_ID'] ?? null;
-                    if ($referenceId !== null && $referenceId !== '') {
-                        $uniquePurchaseOrders[$referenceId] = true;
-                    }
-                    $qty = abs(floatval($row['Qty_Changed'] ?? 0));
-                    $costPrice = floatval($row['Cost_Price'] ?? 0);
-                    $summary['total_purchase_value'] += $qty * $costPrice;
-                }
-
-                if ($activity_filter === 'return to vendor') {
-                    if ($status === 'PENDING') {
-                        $summary['rtv_requests']++;
-                    } elseif ($status === 'RETURNED' || $status === 'APPROVED') {
-                        $summary['rtv_approved']++;
-                    } elseif ($status === 'REJECTED') {
-                        $summary['rtv_rejected']++;
-                    } elseif ($status === 'COMPLETED') {
-                        $summary['rtv_returned']++;
-                        $summary['rtv_completed_value'] += floatval($row['Cost_Price'] ?? 0) * floatval($row['Qty_Changed'] ?? 0);
-                    }
-                }
-            }
-
-            $summary['total_sales_count'] = 0;
-            $summary['total_sales_amount'] = 0;
-            $summary['sales_total_profit'] = 0;
-            $summary['sales_total_revenue'] = 0;
-            $summary['sale_row_count'] = 0;
-            $summary['sales_units_sold'] = 0;
-
-            if (!empty($uniqueSales)) {
-                $saleTransactionKeys = array_keys($uniqueSales);
-                $placeholders = implode(',', array_fill(0, count($saleTransactionKeys), '?'));
-                $salesStmt = $conn->prepare(
-                    "SELECT s.Sale_ID, s.Transaction_Number, s.Status,
-                            CASE
-                                WHEN s.Status = 'EXCHANGED' THEN COALESCE((
-                                    SELECT SUM(ad.Unit_Price * ad.Quantity)
-                                    FROM activity_details ad
-                                    JOIN activity a ON a.Activity_ID = ad.Activity_ID
-                                    WHERE a.Activity_Type = 'EXCHANGE'
-                                      AND a.Status = 'COMPLETED'
-                                      AND a.Reference_ID = s.Sale_ID
-                                    ORDER BY a.Activity_ID DESC
-                                    LIMIT 1
-                                ), 0)
-                                + COALESCE((
-                                    SELECT SUM(si2.Price * si2.Quantity)
-                                    FROM sales_item si2
-                                    WHERE si2.Sale_ID = s.Sale_ID
-                                      AND si2.Status = 'SOLD'
-                                ), 0)
-                                WHEN EXISTS (SELECT 1 FROM sales_item returned_si WHERE returned_si.Sale_ID = s.Sale_ID AND returned_si.Status = 'RETURNED')
-                                THEN COALESCE((
-                                    SELECT SUM(si3.Price * si3.Quantity)
-                                    FROM sales_item si3
-                                    WHERE si3.Sale_ID = s.Sale_ID
-                                      AND si3.Status = 'RETURNED'
-                                ), 0)
-                                ELSE s.Total
-                            END AS Total,
-                            COALESCE(SUM((si.Price - p.Cost_Price) * si.Quantity), 0) AS Total_Profit,
-                            COALESCE(SUM(si.Quantity), 0) AS Units_Sold
-                     FROM sales s
-                     LEFT JOIN sales_item si ON si.Sale_ID = s.Sale_ID
-                     LEFT JOIN product_variants pv ON si.Variant_ID = pv.Variant_ID
-                     LEFT JOIN products p ON pv.Product_ID = p.Product_ID
-                     WHERE COALESCE(s.Transaction_Number, CAST(s.Sale_ID AS CHAR)) IN ($placeholders)
-                       AND UPPER(TRIM(COALESCE(s.Status, ''))) NOT IN ('CANCELLED', 'VOIDED', 'VOID', 'PAYMENT VERIFICATION', 'RE-UPLOAD PROOF OF PAYMENT')
-                     GROUP BY s.Sale_ID, s.Transaction_Number, s.Status"
-                );
-                $salesStmt->execute($saleTransactionKeys);
-                $salesSummary = $salesStmt->fetchAll(PDO::FETCH_ASSOC);
-
-                foreach ($salesSummary as $saleRow) {
-                    $summary['total_sales_amount'] += floatval($saleRow['Total'] ?? 0);
-                    $summary['sales_total_profit'] += floatval($saleRow['Total_Profit'] ?? 0);
-                    $summary['sales_units_sold'] += floatval($saleRow['Units_Sold'] ?? 0);
-                }
-
-                $summary['sale_row_count'] = count($uniqueSales);
-                $summary['total_sales_count'] = count($uniqueSales);
-                $summary['sales_total_revenue'] = $summary['total_sales_amount'];
-            }
-
-            if ($activity_filter === 'sales') {
-                $salesTotalWhere = "UPPER(TRIM(COALESCE(s.Status, ''))) NOT IN ('VOIDED', 'CANCELLED', 'PAYMENT VERIFICATION', 'PAYMENT_VERIFICATION')";
-                $salesTotalParams = [];
-                if ($is_date_filter) {
-                    $salesTotalWhere .= " AND s.Sale_Date BETWEEN :sales_total_from AND :sales_total_to";
-                    $salesTotalParams[':sales_total_from'] = $date_from . ' 00:00:00';
-                    $salesTotalParams[':sales_total_to'] = $date_to . ' 23:59:59';
-                }
-                $salesTotalStmt = $conn->prepare("SELECT COALESCE(SUM(
-                    CASE
+                    // Per-sale NET total — identical branches to sales.php.
+                    $salesTopNetExpr = "CASE
                         WHEN s.Status = 'EXCHANGED' THEN COALESCE((
                             SELECT SUM(ad.Unit_Price * ad.Quantity)
                             FROM activity_details ad
@@ -2554,152 +3326,274 @@ WHERE ($date_cond)
                             WHERE a.Activity_Type = 'EXCHANGE'
                               AND a.Status = 'COMPLETED'
                               AND a.Reference_ID = s.Sale_ID
-                        ), 0) + COALESCE((
+                            ORDER BY a.Activity_ID DESC
+                            LIMIT 1
+                        ), 0)
+                        + COALESCE((
                             SELECT SUM(si2.Price * si2.Quantity)
                             FROM sales_item si2
-                            WHERE si2.Sale_ID = s.Sale_ID AND si2.Status = 'SOLD'
+                            WHERE si2.Sale_ID = s.Sale_ID
+                              AND si2.Status = 'SOLD'
                         ), 0)
-                        WHEN EXISTS (
-                            SELECT 1 FROM sales_item returned_si
-                            WHERE returned_si.Sale_ID = s.Sale_ID AND returned_si.Status = 'RETURNED'
-                        ) THEN COALESCE((
-                            SELECT SUM(si3.Price * si3.Quantity)
-                            FROM sales_item si3
-                            WHERE si3.Sale_ID = s.Sale_ID AND si3.Status = 'RETURNED'
+                        WHEN EXISTS (SELECT 1 FROM sales_item si2 WHERE si2.Sale_ID = s.Sale_ID AND si2.Status = 'RETURNED')
+                        THEN COALESCE((
+                            SELECT SUM(si2.Price * si2.Quantity)
+                            FROM sales_item si2
+                            WHERE si2.Sale_ID = s.Sale_ID
+                              AND si2.Status = 'RETURNED'
                         ), 0)
                         ELSE s.Total
-                    END
-                ), 0)
-                FROM sales s
-                WHERE $salesTotalWhere");
-                foreach ($salesTotalParams as $k => $v) {
-                    $salesTotalStmt->bindValue($k, $v);
+                    END";
+
+                    // Historical batch cost of one sales_item row (same helper as the
+                    // rest of reports.php — cost stays tied to the PO batch).
+                    //
+                    // PROMO / B1T1 NOTE — enforced profit formula:
+                    //   Profit = Actual Paid (s.Total branch above) − Cost of ALL
+                    //   units handed to the customer.
+                    // Both writers (walk-in POS.php, online process_payment.php)
+                    // record sales_item.Quantity as the TOTAL units given: paid +
+                    // B1T1 free units together (free = floor(qty/2), discount =
+                    // free × unit price, stock is decremented by the same qty),
+                    // and promo freebies (e.g. socks) are stored as extra Price=0
+                    // rows. So costing every non-returned/non-exchanged line at
+                    // its full Quantity already costs every free/given unit, and
+                    // s.Total is already net of manual/promo discounts and points
+                    // (verified: Total = Subtotal − Discount − Promo − Points on
+                    // every row). Negative results are kept as-is (loss).
+                    // Owner policy: the Sock-Freebies promo category is EXCLUDED
+                    // from profit cost (its lines carry no revenue either), so
+                    // freebie socks never move Total Profit. Revenue is untouched.
+                    // The COALESCE(..., 0) only guarantees a unit with a genuinely
+                    // unknown cost still contributes a row instead of vanishing
+                    // from SUM() via NULL; it changes no existing figure.
+                    $salesTopHistCogs = "COALESCE((" . historicalBatchCostExpr('si2', 's', 'p2.Cost_Price') . "), 0)";
+                    $salesTopSoldCogs = "COALESCE((SELECT SUM(si2.Quantity * ({$salesTopHistCogs}))
+                        FROM sales_item si2
+                        JOIN product_variants pv2 ON pv2.Variant_ID = si2.Variant_ID
+                        JOIN products p2 ON p2.Product_ID = pv2.Product_ID
+                        LEFT JOIN category c2 ON c2.Category_ID = p2.Category_ID
+                        WHERE si2.Sale_ID = s.Sale_ID
+                          AND UPPER(COALESCE(si2.Status, '')) NOT IN ('RETURNED', 'EXCHANGED')
+                          AND COALESCE(c2.Category_Name, '') != 'Sock-Freebies'), 0)";
+                    $salesTopReturnedCogs = "COALESCE((SELECT SUM(si2.Quantity * ({$salesTopHistCogs}))
+                        FROM sales_item si2
+                        JOIN product_variants pv2 ON pv2.Variant_ID = si2.Variant_ID
+                        JOIN products p2 ON p2.Product_ID = pv2.Product_ID
+                        LEFT JOIN category c2 ON c2.Category_ID = p2.Category_ID
+                        WHERE si2.Sale_ID = s.Sale_ID
+                          AND UPPER(COALESCE(si2.Status, '')) = 'RETURNED'
+                          AND COALESCE(c2.Category_Name, '') != 'Sock-Freebies'), 0)";
+                    // Cost of the replacement items handed out on an exchange (latest
+                    // COMPLETED exchange only, mirroring the revenue branch). Valued
+                    // at product cost since exchange lines carry selling prices.
+                    $salesTopReplCogs = "COALESCE((SELECT SUM(ad.Quantity * COALESCE(p3.Cost_Price, 0))
+                        FROM activity_details ad
+                        JOIN activity a ON a.Activity_ID = ad.Activity_ID
+                        LEFT JOIN product_variants pv3 ON pv3.Variant_ID = ad.Variant_ID
+                        LEFT JOIN products p3 ON p3.Product_ID = pv3.Product_ID
+                        LEFT JOIN category c3 ON c3.Category_ID = p3.Category_ID
+                        WHERE a.Activity_Type = 'EXCHANGE'
+                          AND a.Status = 'COMPLETED'
+                          AND a.Reference_ID = s.Sale_ID
+                          AND COALESCE(c3.Category_Name, '') != 'Sock-Freebies'
+                          AND a.Activity_ID = (SELECT MAX(a2.Activity_ID) FROM activity a2
+                              WHERE a2.Activity_Type = 'EXCHANGE' AND a2.Status = 'COMPLETED'
+                                AND a2.Reference_ID = s.Sale_ID)), 0)";
+                    $salesTopExchCogs = "COALESCE((SELECT SUM(si2.Quantity * ({$salesTopHistCogs}))
+                        FROM sales_item si2
+                        JOIN product_variants pv2 ON pv2.Variant_ID = si2.Variant_ID
+                        JOIN products p2 ON p2.Product_ID = pv2.Product_ID
+                        LEFT JOIN category c2 ON c2.Category_ID = p2.Category_ID
+                        WHERE si2.Sale_ID = s.Sale_ID AND si2.Status = 'SOLD'
+                          AND COALESCE(c2.Category_Name, '') != 'Sock-Freebies'), 0) + ({$salesTopReplCogs})";
+                    // Cost of goods follows the same branches as revenue, so profit
+                    // always compares like with like.
+                    $salesTopCogsExpr = "CASE
+                        WHEN s.Status = 'EXCHANGED' THEN ({$salesTopExchCogs})
+                        WHEN EXISTS (SELECT 1 FROM sales_item si2 WHERE si2.Sale_ID = s.Sale_ID AND si2.Status = 'RETURNED')
+                        THEN ({$salesTopReturnedCogs})
+                        ELSE ({$salesTopSoldCogs})
+                    END";
+                    // Net units actually sold (returned/exchanged lines don't count).
+                    $salesTopUnitsExpr = "COALESCE((SELECT SUM(si2.Quantity)
+                        FROM sales_item si2
+                        WHERE si2.Sale_ID = s.Sale_ID
+                          AND UPPER(COALESCE(si2.Status, '')) NOT IN ('RETURNED', 'EXCHANGED')), 0)";
+
+                    // Totals over ALL matching sales (no LIMIT) — this is what the
+                    // Total Sales / Total Profit boxes show.
+                    $salesTopTotalsStmt = $conn->prepare("
+                        SELECT
+                            COALESCE(SUM(CASE WHEN {$salesTopRevOK} THEN ({$salesTopNetExpr}) ELSE 0 END), 0) AS Total_Sales,
+                            COALESCE(SUM(CASE WHEN {$salesTopRevOK} THEN ({$salesTopCogsExpr}) ELSE 0 END), 0) AS Total_COGS,
+                            COALESCE(SUM(CASE WHEN {$salesTopRevOK} THEN ({$salesTopUnitsExpr}) ELSE 0 END), 0) AS Total_Units,
+                            COUNT(DISTINCT CASE WHEN {$salesTopRevOK} THEN s.Sale_ID END) AS Txn_Count
+                        FROM sales s
+                        {$salesTopScopeSql}
+                    ");
+                    $salesTopTotalsStmt->execute($salesTopParams);
+                    $salesTopTotals = $salesTopTotalsStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+                    $salesTopTotalRevenue = (float) ($salesTopTotals['Total_Sales'] ?? 0);
+                    $salesTopTotalProfit = (float) ($salesTopTotals['Total_Sales'] ?? 0) - (float) ($salesTopTotals['Total_COGS'] ?? 0);
+                    $salesTopTotalUnits = (int) ($salesTopTotals['Total_Units'] ?? 0);
+
+                    // Graph: top 10 products by net units sold under the same sale
+                    // set (returned/exchanged lines excluded from ranking too).
+                    // Sock-Freebies are promo giveaways, not sold products, so they
+                    // are excluded from this ranking only (same predicate used in
+                    // sales.php / the View modal). Money boxes below intentionally
+                    // still cover every sale so they keep tallying sales.php.
+                    $salesTopWhere = implode(' AND ', $salesTopConds);
+                    $salesTopStmt = $conn->prepare("
+                        SELECT p.Product_Name, p.Brand,
+                               SUM(si.Quantity) AS Units_Sold,
+                               SUM(si.Subtotal) AS Revenue,
+                               COUNT(DISTINCT s.Sale_ID) AS Txn_Count
+                        FROM sales s
+                        JOIN sales_item si ON si.Sale_ID = s.Sale_ID
+                        JOIN product_variants pv ON pv.Variant_ID = si.Variant_ID
+                        JOIN products p ON p.Product_ID = pv.Product_ID
+                        LEFT JOIN category cat ON cat.Category_ID = p.Category_ID
+                        WHERE {$salesTopWhere}
+                          AND UPPER(COALESCE(si.Status, '')) NOT IN ('RETURNED', 'EXCHANGED')
+                          AND COALESCE(cat.Category_Name, '') != 'Sock-Freebies'
+                        GROUP BY p.Product_ID, p.Product_Name, p.Brand
+                        ORDER BY Units_Sold DESC
+                        LIMIT 10
+                    ");
+                    $salesTopStmt->execute($salesTopParams);
+                    $salesTopProducts = $salesTopStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+                    foreach ($salesTopProducts as $stp) {
+                        $salesTopMaxUnits = max($salesTopMaxUnits, (int) ($stp['Units_Sold'] ?? 0));
+                    }
+                    $salesTopSubtitle = $is_date_filter
+                        ? ('Units sold · ' . $date_from . ' to ' . $date_to)
+                        : 'Units sold · all recorded sales';
+                } catch (Exception $e) {
+                    $salesTopProducts = [];
                 }
-                $salesTotalStmt->execute();
-                $summary['total_sales_amount'] = (float) ($salesTotalStmt->fetchColumn() ?: 0);
-                $summary['sales_total_revenue'] = $summary['total_sales_amount'];
             }
 
-            if ($activity_filter === 'purchase_orders') {
-                $summary['purchase_orders'] = count($uniquePurchaseOrders);
-
-                if ($summary['purchase_orders'] === 0) {
-                    $poWhere = "1=1";
-                    $poParams = [];
-                    if ($is_date_filter) {
-                        $poWhere = "Order_Date BETWEEN :po_date_from AND :po_date_to";
-                        $poParams[':po_date_from'] = $date_from . ' 00:00:00';
-                        $poParams[':po_date_to'] = $date_to . ' 23:59:59';
+            // Attach line items for audit rows that represent multi-product transactions.
+            foreach ($reportData as $idx => $r) {
+                $reportData[$idx]['details_data'] = [];
+                if (($r['Source_Table'] ?? '') === 'daily_audits' && !empty($r['Source_ID'])) {
+                    try {
+                        $detailStmt = $conn->prepare("SELECT ad.Expected_Qty, ad.Counted_Qty, ad.Variance, ad.Reason,
+                            pv.SKU, p.Product_Name, p.Brand,
+                            sz.Size, sz.Size_Unit, cl.Color_Name
+                            FROM audit_details ad
+                            LEFT JOIN product_variants pv ON ad.Variant_ID = pv.Variant_ID
+                            LEFT JOIN products p ON pv.Product_ID = p.Product_ID
+                            LEFT JOIN sizes sz ON pv.Size_ID = sz.Size_ID
+                            LEFT JOIN colors cl ON pv.Color_ID = cl.Color_ID
+                            WHERE ad.Audit_ID = ? ORDER BY p.Brand, p.Product_Name ASC");
+                        $detailStmt->execute([(int) $r['Source_ID']]);
+                        $reportData[$idx]['details_data'] = $detailStmt->fetchAll(PDO::FETCH_ASSOC);
+                    } catch (PDOException $e) {
                     }
-                    $poStmt = $conn->prepare("SELECT COUNT(*) AS po_count, COALESCE(SUM(Total_Cost), 0) AS po_total FROM purchase_orders WHERE $poWhere");
-                    foreach ($poParams as $k => $v) {
-                        $poStmt->bindValue($k, $v);
+                } elseif (($r['Source_Table'] ?? '') === 'activity'
+                    && in_array(strtoupper((string) ($r['Activity_Type'] ?? '')), ['PURCHASE ORDER', 'PURCHASE'], true)
+                    && trim((string) ($r['Transaction_Number'] ?? '')) !== '') {
+                    try {
+                        $detailStmt = $conn->prepare("
+                            SELECT po.PO_Number, po.Quantity_Ordered, po.Quantity_Received, po.Status,
+                                   COALESCE(rtv.Returned_Qty, 0) AS Quantity_Returned,
+                                   p.Brand, p.Product_Name, pv.SKU,
+                                   sz.Size, sz.Size_Unit, cl.Color_Name
+                            FROM purchase_orders po
+                            LEFT JOIN product_variants pv ON po.Variant_ID = pv.Variant_ID
+                            LEFT JOIN products p ON pv.Product_ID = p.Product_ID
+                            LEFT JOIN sizes sz ON pv.Size_ID = sz.Size_ID
+                            LEFT JOIN colors cl ON pv.Color_ID = cl.Color_ID
+                            LEFT JOIN (
+                                SELECT PO_ID, SUM(Quantity) AS Returned_Qty
+                                FROM rtv_records
+                                WHERE PO_ID IS NOT NULL
+                                GROUP BY PO_ID
+                            ) rtv ON rtv.PO_ID = po.Purchase_Order_ID
+                            WHERE po.PO_Number = ?
+                            ORDER BY po.Purchase_Order_ID ASC
+                        ");
+                        $detailStmt->execute([trim((string) $r['Transaction_Number'])]);
+                        $reportData[$idx]['details_data'] = $detailStmt->fetchAll(PDO::FETCH_ASSOC);
+                    } catch (PDOException $e) {
                     }
-                    $poStmt->execute();
-                    $poSummary = $poStmt->fetch(PDO::FETCH_ASSOC);
-                    $summary['purchase_orders'] = (int) ($poSummary['po_count'] ?? 0);
-                    if ($summary['total_purchase_value'] === 0) {
-                        $summary['total_purchase_value'] = floatval($poSummary['po_total'] ?? 0);
-                    }
-                }
-            }
-
-            $summary['total_sales_amount'] = $summary['sales_total_revenue'];
-            $summary['total_activities'] = $totalRecords;
-
-            // Build multi-series activity chart dataset (grouped by period: day, month, year)
-            $activityChartData = [];
-            $seenChartLogs = [];
-
-            // Initialize default keys for period
-            if ($activityChartPeriod === 'year') {
-                $periodKeys = ['2025', '2026'];
-            } elseif ($activityChartPeriod === 'day') {
-                $daysInMonth = cal_days_in_month(CAL_GREGORIAN, $activityChartMonth, $activityChartYear);
-                $periodKeys = range(1, $daysInMonth);
-            } else {
-                $periodKeys = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-            }
-
-            if ($activity_filter === 'all') {
-                foreach ($periodKeys as $pKey) {
-                    $activityChartData[$pKey] = [
-                        'Sales Transactions' => 0,
-                        'Exchanges' => 0,
-                        'Returns' => 0,
-                        'Purchase Orders' => 0,
-                        'Stock Adjustments' => 0,
-                        'Return to Vendor' => 0,
-                        'Cart Logs' => 0
-                    ];
-                }
-            } else {
-                foreach ($periodKeys as $pKey) {
-                    $activityChartData[$pKey] = 0;
-                }
-            }
-
-            foreach ($allData as $row) {
-                $activityType = strtoupper(trim((string) ($row['Activity_Type'] ?? '')));
-                $entryId = (string) ($row['Entry_ID'] ?? '');
-                if ($entryId === '') {
-                    continue;
-                }
-
-                $dateValue = $row['Entry_Date'] ?? null;
-                $timestamp = $dateValue ? strtotime($dateValue) : false;
-                if ($timestamp === false) {
-                    continue;
-                }
-
-                if (
-                    $activityChartPeriod === 'day'
-                    && ((int) date('Y', $timestamp) !== $activityChartYear
-                        || (int) date('n', $timestamp) !== $activityChartMonth)
-                ) {
-                    continue;
-                }
-                if (
-                    $activityChartPeriod === 'year'
-                    && !in_array((int) date('Y', $timestamp), [2025, 2026], true)
-                ) {
-                    continue;
-                }
-
-                $periodKey = match ($activityChartPeriod) {
-                    'year' => date('Y', $timestamp),
-                    'day' => (int) date('j', $timestamp),
-                    default => date('M', $timestamp),
-                };
-
-                if ($activity_filter === 'all') {
-                    $chartLabel = match (true) {
-                        $activityType === 'SALE' => 'Sales Transactions',
-                        $activityType === 'EXCHANGE' => 'Exchanges',
-                        in_array($activityType, ['RETURN', 'RETURNED'], true) => 'Returns',
-                        in_array($activityType, ['PURCHASE ORDER', 'PURCHASE'], true) => 'Purchase Orders',
-                        in_array($activityType, ['ADJUSTMENT', 'STOCK ADDITION', 'ADD PRODUCT'], true) => 'Stock Adjustments',
-                        $activityType === 'RTV' => 'Return to Vendor',
-                        in_array($activityType, ['VOID', 'CART'], true) => 'Cart Logs',
-                        default => null,
-                    };
-                    if ($chartLabel === null || isset($seenChartLogs[$periodKey][$chartLabel][$entryId])) {
-                        continue;
-                    }
-                    $seenChartLogs[$periodKey][$chartLabel][$entryId] = true;
-                    if (isset($activityChartData[$periodKey][$chartLabel])) {
-                        $activityChartData[$periodKey][$chartLabel]++;
-                    }
-                } else {
-                    if (isset($seenChartLogs[$periodKey][$entryId])) {
-                        continue;
-                    }
-                    $seenChartLogs[$periodKey][$entryId] = true;
-                    if (isset($activityChartData[$periodKey])) {
-                        $activityChartData[$periodKey]++;
+                } elseif (($r['Source_Table'] ?? '') === 'rtv_records' && !empty($r['Source_ID'])) {
+                    try {
+                        $rtvLookup = $conn->prepare("SELECT PO_ID FROM rtv_records WHERE rtv_id = ? LIMIT 1");
+                        $rtvLookup->execute([(int) $r['Source_ID']]);
+                        $poId = (int) ($rtvLookup->fetchColumn() ?: 0);
+                        $rtvWhere = $poId > 0 ? 'r.PO_ID = ?' : 'r.rtv_id = ?';
+                        $detailStmt = $conn->prepare("
+                            SELECT r.rtv_id AS RTV_ID, po.PO_Number, r.Quantity,
+                                   r.Status AS RTV_Status, r.Reason AS Return_Reason,
+                                   p.Brand, p.Product_Name, pv.SKU,
+                                   sz.Size, sz.Size_Unit, cl.Color_Name
+                            FROM rtv_records r
+                            LEFT JOIN purchase_orders po ON r.PO_ID = po.Purchase_Order_ID
+                            LEFT JOIN product_variants pv ON r.Variant_ID = pv.Variant_ID
+                            LEFT JOIN products p ON pv.Product_ID = p.Product_ID
+                            LEFT JOIN sizes sz ON pv.Size_ID = sz.Size_ID
+                            LEFT JOIN colors cl ON pv.Color_ID = cl.Color_ID
+                            WHERE $rtvWhere
+                            ORDER BY r.rtv_id ASC
+                        ");
+                        $detailStmt->execute([$poId > 0 ? $poId : (int) $r['Source_ID']]);
+                        $rtvItems = $detailStmt->fetchAll(PDO::FETCH_ASSOC);
+                        foreach ($rtvItems as &$rtvItem) {
+                            $reason = trim((string) ($rtvItem['Return_Reason'] ?? ''));
+                            if (preg_match('/\bReason:\s*(.*?)(?:\s+Notes:|$)/i', $reason, $reasonMatch)) {
+                                $reason = trim($reasonMatch[1]);
+                            }
+                            $rtvItem['Return_Reason'] = $reason;
+                        }
+                        unset($rtvItem);
+                        $reportData[$idx]['details_data'] = $rtvItems;
+                    } catch (PDOException $e) {
                     }
                 }
             }
+            break;
+
+        case 'daily_audit':
+            $reportTitle = 'Daily Inventory Audit';
+            $reportDescription = 'Daily manual inventory counts (Start & End of Day) grouped by audit date';
+
+            $dailyAuditDateSql = $is_date_filter ? "AND DATE(da.Audit_Date) BETWEEN :date_from AND :date_to" : "";
+            $dailyAuditParams = $is_date_filter ? [':date_from' => $date_from, ':date_to' => $date_to] : [];
+
+            // Each row = one Audit_Date (SOD and EOD combined), newest date first
+            $dailyAuditSql = "
+                SELECT
+                    da.Audit_Date,
+                    MIN(COALESCE(CONCAT(u1.First_Name, ' ', u1.Last_Name), 'Unknown User')) AS Initiator,
+                    MAX(CASE WHEN da.Audit_Type = 'SOD' THEN da.Status END) AS SOD_Status,
+                    MAX(CASE WHEN da.Audit_Type = 'EOD' THEN da.Status END) AS EOD_Status,
+                    MAX(CASE WHEN da.Audit_Type = 'SOD' THEN da.Audit_ID END) AS SOD_Audit_ID,
+                    MAX(CASE WHEN da.Audit_Type = 'EOD' THEN da.Audit_ID END) AS EOD_Audit_ID,
+                    (SELECT COUNT(DISTINCT ad.Variant_ID)
+                        FROM daily_audits d1
+                        JOIN audit_details ad ON ad.Audit_ID = d1.Audit_ID
+                        WHERE d1.Audit_Date = da.Audit_Date) AS Total_Items,
+                    (SELECT COALESCE(SUM(ABS(ad2.Variance)), 0)
+                        FROM daily_audits d2
+                        JOIN audit_details ad2 ON ad2.Audit_ID = d2.Audit_ID
+                        WHERE d2.Audit_Date = da.Audit_Date) AS Total_Variance
+                FROM daily_audits da
+                LEFT JOIN users u1 ON da.Initiated_By = u1.User_ID
+                WHERE 1=1 {$dailyAuditDateSql}
+                GROUP BY da.Audit_Date
+                ORDER BY da.Audit_Date DESC
+            ";
+            $dailyAuditStmt = $conn->prepare($dailyAuditSql);
+            $dailyAuditStmt->execute($dailyAuditParams);
+            $allDailyAudits = $dailyAuditStmt->fetchAll(PDO::FETCH_ASSOC);
+
+            $totalRecords = count($allDailyAudits);
+            $totalPages = $render_full_table ? 1 : max(1, ceil($totalRecords / $limit));
+            $reportData = $render_full_table ? $allDailyAudits : array_slice($allDailyAudits, $offset, $limit);
             break;
 
         case 'customers':
@@ -2817,7 +3711,7 @@ WHERE ($date_cond)
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 
     <!-- External Stylesheets -->
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css?v=<?php echo filemtime('style.css'); ?>">
     <!-- Flatpickr datepicker -->
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
 
@@ -3135,14 +4029,13 @@ WHERE ($date_cond)
 
         /* --- Hierarchical Inventory Movement Styles (Inventory Health) --- */
         .parent-entry-row {
-            background: rgba(255, 255, 255, 0.03);
             border-top: 2px solid rgba(255, 255, 255, 0.1);
             font-weight: 600;
             transition: background 0.15s ease;
         }
 
         .parent-entry-row:hover {
-            background: rgba(255, 255, 255, 0.06);
+            background: rgba(255, 255, 255, 0.03);
         }
 
         .parent-entry-row td {
@@ -3152,27 +4045,24 @@ WHERE ($date_cond)
 
         .parent-badge-tag {
             display: inline-block;
-            padding: 2px 6px;
-            border-radius: 4px;
             font-size: 0.72rem;
-            font-weight: 700;
+            font-weight: 600;
             text-transform: uppercase;
-            background: rgba(193, 27, 23, 0.15);
-            color: #ff5e57;
-            border: 1px solid rgba(193, 27, 23, 0.3);
+            letter-spacing: 0.05em;
+            color: var(--text-muted);
             margin-right: 6px;
         }
 
         .child-movement-row {
             display: none;
             /* hidden by default — expand via toggle button */
-            background: rgba(0, 0, 0, 0.18);
+            background: transparent;
             border-bottom: 1px solid rgba(255, 255, 255, 0.04);
             font-size: 0.86rem;
         }
 
         .child-movement-row:hover {
-            background: rgba(0, 0, 0, 0.28);
+            background: rgba(255, 255, 255, 0.02);
         }
 
         .child-movement-row td {
@@ -3207,6 +4097,8 @@ WHERE ($date_cond)
             cursor: pointer;
             display: inline-flex;
             align-items: center;
+            justify-content: center;
+            text-align: center;
             gap: 5px;
             transition: all 0.2s;
         }
@@ -3325,53 +4217,31 @@ WHERE ($date_cond)
             margin: 6mm;
         }
 
+        /* Health Report Table - responsive wrapper */
+        .health-report-table-wrapper {
+            overflow-x: auto;
+            -webkit-overflow-scrolling: touch;
+            width: 100%;
+        }
+
         .health-report-table {
-            table-layout: fixed;
+            table-layout: auto;
+            min-width: 500px;
+            width: 100%;
         }
 
         .health-report-table th,
         .health-report-table td {
             padding: 9px 10px;
+            white-space: normal;
+            word-break: break-word;
         }
 
-        .health-report-table th:nth-child(1),
-        .health-report-table td:nth-child(1) {
-            width: 29%;
-        }
-
-        .health-report-table th:nth-child(2),
-        .health-report-table td:nth-child(2) {
-            width: 13%;
-        }
-
-        .health-report-table th:nth-child(3),
-        .health-report-table td:nth-child(3) {
-            width: 14%;
-        }
-
-        .health-report-table th:nth-child(4),
-        .health-report-table td:nth-child(4) {
-            width: 9%;
-        }
-
-        .health-report-table th:nth-child(5),
-        .health-report-table td:nth-child(5) {
-            width: 7%;
-        }
-
-        .health-report-table th:nth-child(6),
-        .health-report-table td:nth-child(6) {
-            width: 8%;
-        }
-
-        .health-report-table th:nth-child(7),
-        .health-report-table td:nth-child(7) {
-            width: 11%;
-        }
-
-        .health-report-table th:nth-child(8),
-        .health-report-table td:nth-child(8) {
-            width: 9%;
+        /* Product name column */
+        .health-report-table td:first-child,
+        .health-report-table th:first-child {
+            white-space: normal;
+            min-width: 140px;
         }
 
         .health-report-table .parent-badge-tag,
@@ -3386,6 +4256,123 @@ WHERE ($date_cond)
 
         .health-report-table td:first-child strong {
             overflow-wrap: anywhere;
+        }
+
+        /* --- Consistent font size across ALL report tables --- */
+        .report-table th,
+        .report-table td {
+            font-size: 0.875rem;
+        }
+
+        @media (max-width: 768px) {
+
+            .health-report-table th,
+            .health-report-table td {
+                font-size: 0.78rem;
+                padding: 6px 7px;
+                white-space: normal !important;
+                word-break: break-word !important;
+            }
+        }
+
+        /* --- Inventory Health: compact screen view + scroll panes (screen only) --- */
+        @media screen {
+            .health-report-table-wrapper {
+                max-height: 66vh;
+                overflow: auto;
+                -webkit-overflow-scrolling: touch;
+                overscroll-behavior: contain;
+            }
+
+            .health-report-table {
+                min-width: 1200px !important;
+            }
+
+            .health-report-table thead th {
+                position: sticky;
+                top: 0;
+                z-index: 2;
+                background: var(--bg-card) !important;
+            }
+
+            .parent-entry-row td {
+                padding: 4px 7px !important;
+                font-size: 0.7rem !important;
+                line-height: 1.15 !important;
+            }
+
+            .parent-entry-row td strong {
+                font-size: 0.72rem !important;
+            }
+
+            .parent-entry-row td code {
+                font-size: 0.65rem !important;
+            }
+
+            .health-report-table .badge {
+                font-size: 0.62rem !important;
+            }
+
+            .health-report-table-wrapper::-webkit-scrollbar {
+                height: 8px;
+                width: 8px;
+            }
+
+            .health-report-table-wrapper::-webkit-scrollbar-thumb {
+                background: rgba(128, 128, 128, 0.45);
+                border-radius: 4px;
+            }
+
+            .inv-health-subnav .btn,
+            .inv-health-filters .btn {
+                height: 28px !important;
+                padding: 0 10px !important;
+                font-size: 11px !important;
+                border-radius: 14px !important;
+            }
+        }
+
+        .sales-payment-summary-box {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+            margin: 14px 0 16px 0;
+            align-items: center;
+        }
+
+        .sales-payment-summary-box .sales-summary-mini-card {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 8px 14px;
+            font-size: 13px;
+            box-shadow: var(--shadow-sm);
+        }
+
+        .sales-payment-summary-box .sales-summary-mini-card .label {
+            color: var(--text-secondary);
+            font-weight: 600;
+        }
+
+        .sales-payment-summary-box .sales-summary-mini-card.cash .val {
+            color: #27ae60;
+            font-size: 14px;
+            font-weight: 700;
+        }
+
+        .sales-payment-summary-box .sales-summary-mini-card.paymaya .val {
+            color: #00b4d8;
+            font-size: 14px;
+            font-weight: 700;
+        }
+
+        .sales-payment-summary-box .sales-summary-mini-card.gcash .val {
+            color: #0077b6;
+            font-size: 14px;
+            font-weight: 700;
         }
 
         @media print {
@@ -3411,11 +4398,11 @@ WHERE ($date_cond)
                 color: #000000 !important;
                 margin: 0 !important;
                 padding: 0 !important;
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif !important;
+                font-family: 'Jakarta Sans', sans-serif !important;
                 font-size: 10pt !important;
             }
 
-            body * {
+            body *:not(.activity-bar-fill) {
                 box-shadow: none !important;
                 text-shadow: none !important;
                 color: #000000 !important;
@@ -3486,6 +4473,46 @@ WHERE ($date_cond)
                 box-shadow: none !important;
                 padding: 0 !important;
                 margin: 0 !important;
+            }
+
+            .sales-payment-summary-box {
+                display: flex !important;
+                visibility: visible !important;
+                flex-direction: row !important;
+                flex-wrap: wrap !important;
+                gap: 12px !important;
+                margin: 8px 0 14px 0 !important;
+                page-break-inside: avoid !important;
+                break-inside: avoid !important;
+            }
+
+            .sales-payment-summary-box * {
+                visibility: visible !important;
+            }
+
+            .sales-payment-summary-box .sales-summary-mini-card {
+                display: inline-flex !important;
+                visibility: visible !important;
+                align-items: center !important;
+                gap: 6px !important;
+                background: #f8fafc !important;
+                border: 1px solid #333333 !important;
+                border-radius: 4px !important;
+                padding: 6px 12px !important;
+                font-size: 9.5pt !important;
+                color: #000000 !important;
+                -webkit-print-color-adjust: exact !important;
+                print-color-adjust: exact !important;
+            }
+
+            .sales-payment-summary-box .sales-summary-mini-card .label {
+                color: #222222 !important;
+                font-weight: 600 !important;
+            }
+
+            .sales-payment-summary-box .sales-summary-mini-card .val {
+                color: #000000 !important;
+                font-weight: 700 !important;
             }
 
             .print-only-header {
@@ -3608,7 +4635,6 @@ WHERE ($date_cond)
             .status-badge,
             .badge,
             .variance-badge,
-            .activity-badge,
             .btn {
                 border: 1px solid #111111 !important;
                 background: #ffffff !important;
@@ -3690,129 +4716,178 @@ WHERE ($date_cond)
             }
         }
 
-        /* --- HUB STYLES (ULTRA-COMPACT STATUS BAR) --- */
-        .hub-container {
-            padding: 5px 0;
-            animation: fadeIn 0.6s cubic-bezier(0.16, 1, 0.3, 1);
-        }
-
-        .report-hub-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-            gap: 10px;
-            padding: 5px;
-        }
-
-        .hub-card {
-            background: var(--bg-card);
-            border: 1px solid var(--border-color);
-            border-radius: 10px;
-            padding: 10px 14px;
-            text-decoration: none;
-            display: flex;
+        /* --- HEADER CATEGORY DROPDOWN & LABEL --- */
+        .page-header .header-category-filter-wrap {
+            display: inline-flex;
             align-items: center;
             gap: 12px;
-            transition: all 0.3s ease;
+            margin: 0;
+            padding: 0;
+        }
+
+        .page-header .header-category-select-box {
+            margin: 0;
             position: relative;
-            overflow: hidden;
+            background: #EEEEEE;
+            border: 1.30px solid #E5E4E2;
+            padding: 0;
+            border-radius: 20px;
+            color: black;
+            font-size: 13px;
+            font-weight: 800;
+            white-space: nowrap;
+            display: inline-flex;
+            align-items: center;
+            cursor: pointer;
+            box-sizing: border-box;
+            transition: all 0.2s ease;
         }
 
-        .hub-card:hover {
-            transform: translateY(-2px);
-            border-color: #ff4d4d;
-            background: var(--bg-primary);
+        [data-theme='dark'] .page-header .header-category-select-box {
+            background: #262626;
+            color: #ffffff;
+            border: 1px solid #383838;
         }
 
-        .hub-card-icon {
-            width: 32px;
-            height: 32px;
-            background: rgba(255, 77, 77, 0.1);
-            color: #ff4d4d;
-            border-radius: 6px;
-            display: flex;
+        .page-header .header-category-select-box:hover,
+        .page-header .header-category-select-box:focus-within {
+            box-shadow: 0 0 0 2px rgba(193, 27, 23, 0.2);
+        }
+
+        [data-theme='dark'] .page-header .header-category-select-box:hover,
+        [data-theme='dark'] .page-header .header-category-select-box:focus-within {
+            box-shadow: 0 0 0 2px rgba(255, 82, 82, 0.3);
+        }
+
+        .page-header .header-category-select {
+            appearance: none;
+            -webkit-appearance: none;
+            -moz-appearance: none;
+            background: transparent !important;
+            border: none !important;
+            outline: none !important;
+            font-size: 13px;
+            font-weight: 800;
+            color: black !important;
+            font-family: inherit;
+            cursor: pointer;
+            padding: 8px 36px 8px 14px !important;
+            margin: 0 !important;
+            box-shadow: none !important;
+            line-height: normal;
+            width: 100%;
+            box-sizing: border-box;
+        }
+
+        [data-theme='dark'] .page-header .header-category-select {
+            color: #ffffff !important;
+        }
+
+        .page-header .header-category-select option {
+            background: #ffffff;
+            color: #111111;
+            font-size: 13px;
+            font-weight: 600;
+            padding: 6px 10px;
+        }
+
+        [data-theme='dark'] .page-header .header-category-select option {
+            background: #262626;
+            color: #ffffff;
+        }
+
+        .page-header .header-category-dropdown-arrow {
+            position: absolute;
+            right: 12px;
+            top: 50%;
+            transform: translateY(-50%);
+            display: inline-flex;
             align-items: center;
             justify-content: center;
-            font-size: 1rem;
+            color: #666666;
+            fill: currentColor;
+            pointer-events: none;
             flex-shrink: 0;
         }
 
-        .fa-heart-pulse {
-            animation: heartPulse 2s infinite;
+        [data-theme='dark'] .page-header .header-category-dropdown-arrow {
+            color: #aaaaaa;
         }
 
-        @keyframes heartPulse {
-
-            0%,
-            100% {
-                transform: scale(1);
-                opacity: 1;
-            }
-
-            50% {
-                transform: scale(1.1);
-                opacity: 0.8;
-            }
+        .page-header .header-category-text {
+            font-size: 13px;
+            font-weight: 700;
+            color: var(--text-secondary, #666666);
+            letter-spacing: 0.2px;
+            white-space: nowrap;
+            user-select: none;
         }
 
-        .hub-card-info {
+        [data-theme='dark'] .page-header .header-category-text {
+            color: #aaaaaa;
+        }
+
+        /* --- ACTIVITY FILTER TOOLBAR (CONTAINER & HOVER EFFECT REMOVED) --- */
+        .activity-filter-card {
+            background: transparent !important;
+            border: none !important;
+            border-radius: 0 !important;
+            box-shadow: none !important;
+            padding: 0 !important;
+            margin-bottom: 22px !important;
+            transform: none !important;
+            transition: none !important;
+            display: block !important;
+        }
+
+        .activity-filter-card:hover {
+            transform: none !important;
+            box-shadow: none !important;
+            border-color: transparent !important;
+            background: transparent !important;
+        }
+
+        .activity-filter-card .activity-filter-form,
+        .activity-filter-form {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-end;
+            gap: 12px 14px;
+            width: 100%;
+            margin: 0;
+            padding: 0;
+        }
+
+        .activity-filter-card .filter-field,
+        .activity-filter-card>form>div:not(.filter-actions) {
             display: flex;
             flex-direction: column;
-            gap: 0;
-            flex-grow: 1;
-            overflow: hidden;
-        }
-
-        .hub-card-label {
-            color: var(--text-secondary);
-            font-weight: 500;
-            font-size: 0.75rem;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-        }
-
-        .hub-card-metric {
-            color: var(--text-primary);
-            font-size: 0.95rem;
-            font-weight: 700;
-        }
-
-        .hub-card-category {
-            display: none;
-        }
-
-        .activity-filter-card {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 15px;
-            align-items: flex-end;
-            background: var(--bg-card);
-            border: 1px solid var(--border-color);
-            border-radius: 12px;
-            padding: 12px 16px 14px;
-            box-shadow: var(--shadow);
-        }
-
-        .activity-filter-card>form {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 15px;
-            width: 100%;
-            align-items: flex-end;
-        }
-
-        .activity-filter-card>form>div:not(.filter-actions) {
-            flex: 1 1 160px;
-            min-width: 120px;
+            justify-content: flex-end;
+            flex: 1 1 140px;
+            min-width: 125px;
+            gap: 6px;
             padding: 0;
+            margin: 0;
         }
 
         .activity-filter-card label {
             display: block;
-            margin-bottom: 6px;
+            margin: 0 0 1px 0;
+            padding: 0;
             color: var(--text-secondary);
             font-size: 11px;
             font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            line-height: 1.2;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            user-select: none;
+        }
+
+        [data-theme='dark'] .activity-filter-card label {
+            color: #aaaaaa;
         }
 
         .activity-filter-card input[type="text"],
@@ -3822,87 +4897,161 @@ WHERE ($date_cond)
         .activity-filter-card .flatpickr-input,
         .activity-filter-card .flatpickr-alt {
             width: 100%;
-            padding: 5px 8px;
-            border-radius: 6px;
+            height: 36px;
+            padding: 0 14px;
+            border-radius: 20px;
             border: 1px solid var(--border-color);
             background: var(--bg-primary);
             color: var(--text-primary);
-            font-size: 12px;
-            height: 32px;
+            font-size: 11.5px;
+            font-weight: 600;
             box-sizing: border-box;
+            transition: border-color 0.2s ease, box-shadow 0.2s ease;
+            font-family: inherit;
         }
 
         .activity-filter-card input::placeholder {
             color: var(--text-secondary);
-            opacity: 0.7;
+            opacity: 0.65;
+            font-size: 11.5px;
+            font-weight: 500;
+        }
+
+        .activity-filter-card input:focus,
+        .activity-filter-card select:focus,
+        .activity-filter-card .flatpickr-input:focus {
+            outline: none;
+            border-color: var(--accent-primary, #c11b17);
+            box-shadow: 0 0 0 2px rgba(193, 27, 23, 0.15);
+        }
+
+        [data-theme='dark'] .activity-filter-card input:focus,
+        [data-theme='dark'] .activity-filter-card select:focus,
+        [data-theme='dark'] .activity-filter-card .flatpickr-input:focus {
+            border-color: #ff5252;
+            box-shadow: 0 0 0 2px rgba(255, 82, 82, 0.25);
         }
 
         .activity-filter-card .filter-actions {
-            display: flex;
-            flex-direction: row;
+            display: inline-flex;
+            flex-wrap: wrap;
+            align-items: center;
             justify-content: flex-end;
             gap: 6px;
-            flex: 0 0 auto;
             margin-left: auto;
-            align-items: center;
             padding: 0;
+            align-self: flex-end;
+            flex: 0 0 auto;
         }
 
-        /* Activity badge variants */
-        .activity-badge {
+        .activity-filter-card .filter-actions .btn,
+        .activity-filter-card .filter-actions .print-btn,
+        .activity-filter-card .filter-actions .excel-btn,
+        .activity-filter-card .filter-actions .report-action-btn {
+            box-sizing: border-box;
+            height: 38px;
+            min-height: 38px;
+            max-height: 38px;
+            padding: 0 18px;
+            font-size: 11.5px;
+            font-weight: 700;
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            color: #fff;
-            padding: 6px 12px;
-            border-radius: 18px;
-            font-size: 0.78rem;
-            font-weight: 700;
-            white-space: nowrap;
-        }
-
-        .activity-badge-refund {
-            background: #e74c3c;
-        }
-
-        .activity-badge-sale {
-            background: #2ecc71;
-        }
-
-        .activity-badge-po {
-            background: #3498db;
-        }
-
-        .activity-badge-cart {
-            background: #9b59b6;
-        }
-
-        .activity-badge-damaged {
-            background: #e67e22;
-        }
-
-        .activity-badge-adjust {
-            background: #f1c40f;
-            background: #1abc9c;
-            color: #222;
-        }
-
-        .activity-filter-card .filter-actions .note {
-            color: var(--text-secondary);
-            font-size: 0.85rem;
+            gap: 6px;
+            border-radius: 24px;
+            cursor: pointer;
+            text-decoration: none;
+            border: none;
             margin: 0;
-            line-height: 1.4;
+            white-space: nowrap;
+            transition: all 0.2s ease;
         }
 
-        @media (max-width: 1100px) {
-            .activity-filter-card>form>div {
-                flex: 1 1 100%;
+        .activity-filter-card .filter-actions .btn-primary {
+            background: var(--accent-primary, #c11b17);
+            color: #ffffff;
+        }
+
+        .activity-filter-card .filter-actions .btn-primary:hover {
+            background: #a31512;
+            transform: translateY(-1px);
+            box-shadow: 0 3px 10px rgba(193, 27, 23, 0.25);
+        }
+
+        .activity-filter-card .filter-actions .btn-secondary,
+        .activity-filter-card .filter-actions .report-action-btn {
+            background: var(--bg-card, #ffffff);
+            color: var(--text-primary);
+            border: 1px solid var(--border-color);
+        }
+
+        [data-theme='dark'] .activity-filter-card .filter-actions .btn-secondary,
+        [data-theme='dark'] .activity-filter-card .filter-actions .report-action-btn {
+            background: var(--bg-card);
+            color: var(--text-primary);
+            border: 1px solid var(--border-color);
+        }
+
+        .activity-filter-card .filter-actions .btn-secondary:hover,
+        .activity-filter-card .filter-actions .report-action-btn:hover {
+            background: var(--bg-primary);
+            border-color: var(--text-secondary);
+            transform: translateY(-1px);
+        }
+
+        .activity-filter-card .filter-actions .print-btn {
+            background: var(--bg-card, #ffffff);
+            color: var(--text-primary);
+            border: 1px solid var(--border-color);
+        }
+
+        [data-theme='dark'] .activity-filter-card .filter-actions .print-btn {
+            background: var(--bg-card);
+            color: var(--text-primary);
+            border: 1px solid var(--border-color);
+        }
+
+        .activity-filter-card .filter-actions .print-btn:hover {
+            background: var(--bg-primary);
+            border-color: var(--text-secondary);
+            transform: translateY(-1px);
+        }
+
+        .activity-filter-card .filter-actions .excel-btn {
+            background: #107c41 !important;
+            color: #ffffff !important;
+            border: none !important;
+        }
+
+        .activity-filter-card .filter-actions .excel-btn:hover {
+            background: #0b5c30 !important;
+            transform: translateY(-1px) !important;
+            box-shadow: 0 3px 10px rgba(16, 124, 65, 0.25) !important;
+        }
+
+        @media (max-width: 900px) {
+            .activity-filter-card .filter-actions {
+                width: 100%;
+                justify-content: flex-end;
+                margin-left: 0;
+                margin-top: 4px;
             }
         }
 
-        @media (max-width: 720px) {
-            .activity-filter-card {
-                grid-template-columns: 1fr;
+        @media (max-width: 600px) {
+            .activity-filter-card>form>div:not(.filter-actions),
+            .activity-filter-card .filter-field {
+                flex: 1 1 100%;
+                min-width: 100%;
+            }
+            .activity-filter-card .filter-actions {
+                width: 100%;
+                justify-content: stretch;
+            }
+            .activity-filter-card .filter-actions button,
+            .activity-filter-card .filter-actions a {
+                flex: 1 1 auto;
             }
         }
 
@@ -3918,7 +5067,7 @@ WHERE ($date_cond)
             }
         }
 
-        /* ── Activity Log Bar Chart (Clustered Multi-Series Layout) ──── */
+        /* --- Activity Log Bar Chart (Clustered Multi-Series Layout) --- */
         .activity-bar-chart {
             background: var(--bg-card);
             border: 1px solid var(--border-color);
@@ -3926,6 +5075,24 @@ WHERE ($date_cond)
             padding: 20px 24px 22px;
             margin-bottom: 18px;
             box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
+        }
+
+        .activity-charts-row {
+            display: flex;
+            gap: 18px;
+            margin-bottom: 18px;
+        }
+
+        .activity-charts-row .activity-bar-chart {
+            flex: 1;
+            min-width: 0;
+            margin-bottom: 0;
+        }
+
+        @media (max-width: 900px) {
+            .activity-charts-row {
+                flex-direction: column;
+            }
         }
 
         .activity-bar-chart-header {
@@ -4006,8 +5173,9 @@ WHERE ($date_cond)
             display: flex;
             align-items: flex-end;
             gap: 4px;
-            height: 140px;
-            padding-bottom: 28px;
+            height: 150px;
+            padding-top: 14px;
+            padding-bottom: 54px;
             position: relative;
             border-bottom: 2px solid rgba(255, 255, 255, 0.12);
         }
@@ -4016,7 +5184,7 @@ WHERE ($date_cond)
         .activity-bar-chart-plot::before {
             content: '';
             position: absolute;
-            inset: 0 0 28px 0;
+            inset: 14px 0 54px 0;
             background-image: repeating-linear-gradient(to bottom,
                     rgba(255, 255, 255, 0.05),
                     rgba(255, 255, 255, 0.05) 1px,
@@ -4036,9 +5204,26 @@ WHERE ($date_cond)
             gap: 6px;
         }
 
+        .activity-bar-chart-week .activity-bar-chart-plot {
+            justify-content: center;
+            gap: 14px;
+            overflow: hidden;
+            height: 210px;
+            padding-bottom: 64px;
+        }
+
+        /* Keep the gridlines aligned with the shortened bar area above the
+           two-line axis label. */
+        .activity-bar-chart-week .activity-bar-chart-plot::before {
+            inset: 14px 0 64px 0;
+        }
+
         .activity-bar-chart-day .activity-bar-chart-plot {
-            justify-content: space-between;
+            justify-content: flex-start;
             gap: 2px;
+            overflow-x: auto;
+            overflow-y: hidden;
+            scrollbar-width: thin;
         }
 
         /* Group container for multi-series period slots */
@@ -4054,7 +5239,8 @@ WHERE ($date_cond)
         }
 
         .activity-bar-chart-month .activity-bar-group {
-            flex: 0 0 72px;
+            flex: 1 1 0;
+            min-width: 0;
             max-width: 72px;
         }
 
@@ -4063,8 +5249,17 @@ WHERE ($date_cond)
             max-width: 160px;
         }
 
+        /* Weeks stretch to fill the plot so the axis uses the full width and the
+           "Week N" labels get room instead of colliding. */
+        .activity-bar-chart-week .activity-bar-group {
+            flex: 1 1 0;
+            min-width: 0;
+            max-width: 130px;
+        }
+
         .activity-bar-chart-day .activity-bar-group {
-            flex: 1;
+            flex: 0 0 38px;
+            max-width: 38px;
         }
 
         .activity-bar-cluster {
@@ -4082,6 +5277,10 @@ WHERE ($date_cond)
 
         .activity-bar-chart-year .activity-bar-cluster {
             gap: 6px;
+        }
+
+        .activity-bar-chart-week .activity-bar-cluster {
+            gap: 5px;
         }
 
         /* Flexible Bar Item */
@@ -4106,12 +5305,20 @@ WHERE ($date_cond)
             max-width: 7px;
         }
 
+        .activity-bar-chart-week .activity-bar-item {
+            max-width: 58px;
+        }
+
+        .activity-bar-chart-week .activity-bar-cluster .activity-bar-item {
+            max-width: 26px;
+        }
+
         .activity-bar-chart-month .activity-bar-item {
             max-width: 72px;
         }
 
         .activity-bar-chart-month .activity-bar-cluster .activity-bar-item {
-            max-width: 20px;
+            max-width: 16px;
         }
 
         .activity-bar-chart-year .activity-bar-item {
@@ -4155,13 +5362,16 @@ WHERE ($date_cond)
         }
 
         .activity-bar-value {
+            position: absolute;
+            left: 50%;
+            transform: translateX(-50%);
             font-size: 0.62rem;
             font-weight: 700;
             color: var(--text-secondary);
-            margin-bottom: 2px;
             line-height: 1;
             transition: color 0.15s;
             white-space: nowrap;
+            pointer-events: none;
         }
 
         .activity-bar-chart-day .activity-bar-value {
@@ -4174,17 +5384,18 @@ WHERE ($date_cond)
 
         /* Zero values: dim appearance */
         .activity-bar-item[data-zero="1"] .activity-bar-fill {
-            opacity: 0.14;
+            opacity: 0.25;
             background: var(--border-color) !important;
         }
 
         .activity-bar-item[data-zero="1"] .activity-bar-value {
-            opacity: 0;
+            opacity: 0.4;
+            color: var(--border-color);
         }
 
         .activity-bar-label {
             position: absolute;
-            bottom: -22px;
+            bottom: -30px;
             left: 50%;
             transform: translateX(-50%);
             font-size: 0.66rem;
@@ -4193,10 +5404,40 @@ WHERE ($date_cond)
             white-space: nowrap;
             text-align: center;
             line-height: 1;
+            min-width: 44px;
         }
 
         .activity-bar-chart-day .activity-bar-label {
             font-size: 0.62rem;
+        }
+
+        .activity-bar-chart-week .activity-bar-label {
+            font-size: 0.72rem;
+            min-width: 0;
+        }
+
+        /* Date range under each week so the axis is readable without hovering. */
+        .activity-bar-sublabel {
+            display: block;
+            margin-top: 4px;
+            font-size: 0.58rem;
+            font-weight: 500;
+            letter-spacing: 0.01em;
+            color: var(--text-secondary);
+            opacity: 0.75;
+        }
+
+        .activity-bar-chart-week .activity-bar-value {
+            font-size: 0.7rem;
+        }
+
+        .activity-bar-chart-year .activity-bar-label {
+            min-width: 56px;
+        }
+
+        .activity-bar-chart-month .activity-bar-label {
+            font-size: 0.6rem;
+            min-width: 28px;
         }
 
         /* Tooltip on hover */
@@ -4269,14 +5510,18 @@ WHERE ($date_cond)
                 display: flex !important;
                 align-items: flex-end !important;
                 overflow: visible !important;
-                height: 130px !important;
-                padding-bottom: 24px !important;
+                height: 150px !important;
+                padding: 14px 0 54px !important;
                 border-bottom: 2px solid #555 !important;
+            }
+
+            .activity-bar-chart-plot::before {
+                background: none !important;
             }
 
             .activity-bar-group,
             .activity-bar-item {
-                height: 106px !important;
+                height: 100% !important;
                 flex: 1 1 0 !important;
                 min-width: 0 !important;
                 max-width: none !important;
@@ -4284,13 +5529,12 @@ WHERE ($date_cond)
             }
 
             .activity-bar-cluster {
-                height: 106px !important;
+                height: 100% !important;
             }
 
             .activity-bar-track {
-                height: 92px !important;
-                flex: none !important;
-                background: #f0f0f0 !important;
+                height: 100% !important;
+                flex: 1 !important;
                 overflow: visible !important;
                 border-radius: 3px 3px 0 0 !important;
                 -webkit-print-color-adjust: exact !important;
@@ -4308,17 +5552,56 @@ WHERE ($date_cond)
                 color-adjust: exact !important;
             }
 
+            .activity-bar-fill::after {
+                background: none !important;
+            }
+
+            .activity-bar-value {
+                position: absolute !important;
+                left: 50% !important;
+                transform: translateX(-50%);
+                font-size: 8pt !important;
+                font-weight: 700 !important;
+                color: #000 !important;
+                -webkit-text-fill-color: #000 !important;
+                margin-bottom: 0 !important;
+                line-height: 1 !important;
+                white-space: nowrap !important;
+                z-index: 2 !important;
+            }
+
             .activity-bar-chart-year .activity-bar-group {
                 flex: 0 1 150px !important;
             }
 
-            .activity-bar-chart-day .activity-bar-group {
-                flex: 1 1 0 !important;
+            .activity-bar-chart-week .activity-bar-group {
+                flex: 0 1 26px !important;
+            }
+
+            /* Paper is far narrower than the screen layout, so the per-week date
+               range would collide with the neighbouring label. Drop it. */
+            .activity-bar-sublabel {
+                display: none !important;
             }
 
             .activity-bar-item[data-zero="1"] .activity-bar-fill {
                 background: #f0f0f0 !important;
                 opacity: 0.25 !important;
+            }
+
+            .activity-bar-item[data-zero="1"] .activity-bar-value {
+                color: #999 !important;
+                -webkit-text-fill-color: #999 !important;
+                opacity: 0.6 !important;
+            }
+
+            .activity-bar-chart-plot .activity-bar-label {
+                bottom: -30px !important;
+                min-width: 0 !important;
+                font-size: 7pt !important;
+                color: #000 !important;
+                white-space: nowrap !important;
+                visibility: visible !important;
             }
 
             .activity-bar-legend {
@@ -4405,14 +5688,14 @@ WHERE ($date_cond)
             }
         }
 
-        /* ── Reports-page modal theming ── */
+        /* --- Reports-page modal theming --- */
         .rpt-modal-content {
-            background: var(--bg-card);
-            border: 1px solid var(--border-color);
-            color: var(--text-primary);
+            background: #EEEEEE !important;
+            border: 1px solid #d1d5db !important;
+            color: #111827 !important;
             margin: 5% auto;
             padding: 20px;
-            border-radius: 12px;
+            border-radius: 14px;
             box-shadow: 0 5px 30px rgba(0, 0, 0, 0.35);
         }
 
@@ -4433,17 +5716,17 @@ WHERE ($date_cond)
             justify-content: space-between;
             align-items: center;
             margin-bottom: 20px;
-            border-bottom: 1px solid var(--border-color);
+            border-bottom: 1px solid #d1d5db;
             padding-bottom: 10px;
         }
 
         .rpt-modal-header h2 {
             margin: 0;
-            color: var(--text-primary);
+            color: #111827;
         }
 
         .rpt-modal-close {
-            color: var(--text-secondary);
+            color: #4b5563;
             font-size: 28px;
             font-weight: bold;
             cursor: pointer;
@@ -4463,6 +5746,391 @@ WHERE ($date_cond)
         .rpt-modal-body {
             max-height: 500px;
             overflow-y: auto;
+            overflow-x: auto;
+            -webkit-overflow-scrolling: touch;
+        }
+
+        .rpt-modal-body .report-table {
+            min-width: 860px;
+        }
+
+        .rpt-modal-body .report-table td:last-child {
+            white-space: normal !important;
+            overflow-wrap: break-word;
+            word-break: break-word;
+            min-width: 160px;
+            max-width: 320px;
+        }
+
+        /* --- Modal compaction: audit details + inventory movement --- */
+        .rpt-modal-body {
+            max-height: 48vh;
+        }
+
+        #auditEventModal .rpt-modal-body {
+            padding: 14px !important;
+        }
+
+        #auditEventModal .rpt-modal-body .report-table {
+            min-width: 900px;
+        }
+
+        #auditEventModal .rpt-modal-body .report-table th,
+        #auditEventModal .rpt-modal-body .report-table td {
+            padding: 6px 8px !important;
+            font-size: 0.76rem !important;
+        }
+
+        #auditEventModal .rpt-modal-body .report-table th {
+            font-size: 0.68rem !important;
+            text-transform: uppercase;
+            letter-spacing: 0.03em;
+        }
+
+        #inventoryMovementModal .rpt-modal-content {
+            max-height: 68vh !important;
+            display: flex;
+            flex-direction: column;
+        }
+
+        #inventoryMovementModal .rpt-modal-header {
+            flex: 0 0 auto;
+            margin-bottom: 0;
+        }
+
+        #invMoveModalBody {
+            flex: 1 1 auto;
+            min-height: 0;
+            max-height: 52vh !important;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            padding: 14px !important;
+        }
+
+        #invMoveModalBody > div:first-child {
+            margin-bottom: 0 !important;
+        }
+
+        .invMove-scroll-area {
+            flex: 1 1 auto;
+            min-height: 0;
+            overflow-y: auto;
+            overflow-x: auto;
+            -webkit-overflow-scrolling: touch;
+            padding-right: 4px;
+        }
+
+        #invMoveModalBody .report-table thead th,
+        #auditEventModal .rpt-modal-body .report-table thead th {
+            position: sticky;
+            top: 0;
+            z-index: 2;
+            background: var(--bg-primary) !important;
+        }
+
+        #invMoveModalBody .report-table {
+            min-width: 900px;
+        }
+
+        #invMoveModalBody .report-table th,
+        #invMoveModalBody .report-table td {
+            font-size: 0.76rem !important;
+        }
+
+        #invMoveModalBody .report-table tbody td {
+            white-space: nowrap;
+        }
+
+        #invMoveModalBody .report-table td:last-child {
+            white-space: normal !important;
+            overflow-wrap: break-word;
+            word-break: break-word;
+            min-width: 180px;
+            max-width: 300px;
+        }
+
+        /* --- Modal compaction: daily inventory audit + customer hub modals --- */
+        /* No horizontal scrollbar: drop the min-width floor and let cells wrap. */
+        #dailyAuditModal .rpt-modal-content,
+        #customerHistoryModal .rpt-modal-content,
+        #customerReviewsModal .rpt-modal-content {
+            overflow: hidden;
+        }
+
+        #dailyAuditModal .rpt-modal-body,
+        #customerHistoryModal .rpt-modal-body,
+        #customerReviewsModal .rpt-modal-body {
+            overflow-x: hidden;
+        }
+
+        #dailyAuditModal .rpt-modal-body .report-table,
+        #customerHistoryModal .rpt-modal-body .report-table,
+        #customerReviewsModal .rpt-modal-body .report-table {
+            min-width: 0;
+            width: 100%;
+        }
+
+        #dailyAuditModal .rpt-modal-body .report-table {
+            table-layout: fixed;
+        }
+
+        /* Customers Hub: let the browser allocate column width from the content so
+           nothing spills into the neighbouring column. */
+        #customerHistoryModal .rpt-modal-body .report-table,
+        #customerReviewsModal .rpt-modal-body .report-table {
+            table-layout: auto;
+        }
+
+        #dailyAuditModal .rpt-modal-body .report-table th,
+        #dailyAuditModal .rpt-modal-body .report-table td,
+        #customerHistoryModal .rpt-modal-body .report-table th,
+        #customerHistoryModal .rpt-modal-body .report-table td,
+        #customerReviewsModal .rpt-modal-body .report-table th,
+        #customerReviewsModal .rpt-modal-body .report-table td {
+            white-space: normal;
+            overflow-wrap: break-word;
+            word-break: break-word;
+        }
+
+        /* Daily Inventory Audit, Customer Order History and Customer Reviews all
+           share one box size so the three modals are visually identical. */
+        #dailyAuditModal .rpt-modal-content,
+        #customerHistoryModal .rpt-modal-content,
+        #customerReviewsModal .rpt-modal-content {
+            max-width: 1000px;
+            width: 90%;
+            margin: 4% auto;
+            padding: 16px;
+        }
+
+        #dailyAuditModal .rpt-modal-header,
+        #customerHistoryModal .rpt-modal-header,
+        #customerReviewsModal .rpt-modal-header {
+            margin-bottom: 12px;
+            padding-bottom: 8px;
+        }
+
+        #dailyAuditModal .rpt-modal-header h2,
+        #customerHistoryModal .rpt-modal-header h2,
+        #customerReviewsModal .rpt-modal-header h2 {
+            font-size: 1.05rem;
+        }
+
+        #dailyAuditModal .rpt-modal-body,
+        #customerHistoryModal .rpt-modal-body,
+        #customerReviewsModal .rpt-modal-body {
+            max-height: 42vh;
+            padding: 12px !important;
+        }
+
+        #dailyAuditModal .rpt-modal-footer {
+            margin-top: 12px;
+        }
+
+        #dailyAuditModal .rpt-modal-body .report-table th,
+        #dailyAuditModal .rpt-modal-body .report-table td {
+            padding: 5px 6px !important;
+            font-size: 0.74rem !important;
+        }
+
+        #dailyAuditModal .rpt-modal-body .report-table thead th {
+            font-size: 0.66rem !important;
+        }
+
+        /* Daily Audit modal: keep the 10-column table usable — allow
+           horizontal scrolling with a min-width floor instead of crushing
+           and clipping columns (both themes). */
+        #dailyAuditModal .rpt-modal-body {
+            overflow-x: auto !important;
+        }
+
+        #dailyAuditModal .rpt-modal-body .report-table {
+            min-width: 900px !important;
+        }
+
+        /* Daily Audit summary "Not recorded" badges: beat the global
+           .status-pending white-text rule so the text stays readable. */
+        #dailyAuditSummaryInfo .status-badge.status-pending {
+            background: var(--bg-surface-strong, rgba(0, 0, 0, 0.08)) !important;
+            color: var(--text-secondary) !important;
+            border: 1px solid var(--border-color) !important;
+        }
+
+        /* Match the modal content to the system theme */
+        #dailyAuditModal .rpt-modal-content,
+        #customerHistoryModal .rpt-modal-content,
+        #customerReviewsModal .rpt-modal-content {
+            background: #EEEEEE !important;
+            color: #111827 !important;
+        }
+
+        #dailyAuditModal .rpt-modal-content *,
+        #customerHistoryModal .rpt-modal-content *,
+        #customerReviewsModal .rpt-modal-content * {
+            color: #111827;
+        }
+
+        #dailyAuditModal .rpt-modal-content .report-table thead th,
+        #customerHistoryModal .rpt-modal-content .report-table thead th,
+        #customerReviewsModal .rpt-modal-content .report-table thead th {
+            background: #e2e4e8 !important;
+            color: #111827 !important;
+            border-color: #cbd5e1 !important;
+        }
+
+        #dailyAuditModal .rpt-modal-content .report-table td,
+        #customerHistoryModal .rpt-modal-content .report-table td,
+        #customerReviewsModal .rpt-modal-content .report-table td {
+            background: #ffffff !important;
+            color: #1f2937 !important;
+            border-color: #e2e8f0 !important;
+        }
+
+        [data-theme='dark'] #dailyAuditModal .rpt-modal-content {
+            background: #111111 !important;
+            color: #e5e7eb !important;
+            border-color: #333333 !important;
+        }
+
+        [data-theme='dark'] #dailyAuditModal .rpt-modal-header,
+        [data-theme='dark'] #dailyAuditModal .rpt-modal-body,
+        [data-theme='dark'] #dailyAuditModal .rpt-modal-footer {
+            background: #111111 !important;
+            border-color: #333333 !important;
+        }
+
+        [data-theme='dark'] #dailyAuditModal .rpt-modal-content * {
+            color: #e5e7eb !important;
+        }
+
+        [data-theme='dark'] #dailyAuditModal .rpt-modal-content .report-table thead th {
+            background: #292929 !important;
+            color: #f3f4f6 !important;
+            border-color: #404040 !important;
+        }
+
+        [data-theme='dark'] #dailyAuditModal .rpt-modal-content .report-table td {
+            background: #1b1b1b !important;
+            color: #e5e7eb !important;
+            border-color: #333333 !important;
+        }
+
+        [data-theme='dark'] #dailyAuditModal .rpt-modal-content .status-badge.status-staff {
+            background: rgba(99, 102, 241, 0.2) !important;
+            color: #c7d2fe !important;
+            border-color: rgba(99, 102, 241, 0.35) !important;
+        }
+
+        [data-theme='dark'] #dailyAuditModal .rpt-modal-content .status-badge.status-pending {
+            background: #262626 !important;
+            color: #d1d5db !important;
+            border-color: #525252 !important;
+        }
+
+        /* Customer Order History follows the active theme independently. */
+        [data-theme='dark'] #customerHistoryModal .rpt-modal-content {
+            background: #111111 !important;
+            color: #ffffff !important;
+            border-color: #333333 !important;
+        }
+
+        [data-theme='dark'] #customerHistoryModal .rpt-modal-header,
+        [data-theme='dark'] #customerHistoryModal .rpt-modal-body {
+            background: #111111 !important;
+            border-color: #333333 !important;
+        }
+
+        [data-theme='dark'] #customerHistoryModal .rpt-modal-content * {
+            color: #ffffff !important;
+        }
+
+        [data-theme='dark'] #customerHistoryModal .rpt-modal-content .report-table thead th {
+            background: #292929 !important;
+            color: #ffffff !important;
+            border-color: #404040 !important;
+        }
+
+        [data-theme='dark'] #customerHistoryModal .rpt-modal-content .report-table td {
+            background: #1b1b1b !important;
+            color: #ffffff !important;
+            border-color: #333333 !important;
+        }
+
+        #customerHistoryModal .rpt-modal-content .status-badge {
+            color: #000000 !important;
+        }
+
+        [data-theme='dark'] #customerHistoryModal .rpt-modal-content .status-badge {
+            color: #ffffff !important;
+        }
+
+        /* Customers Hub table cells — same compact density as the audit table.
+           No !important needed here: these cells carry no inline styles. */
+        #customerHistoryModal .rpt-modal-body .report-table th,
+        #customerHistoryModal .rpt-modal-body .report-table td,
+        #customerReviewsModal .rpt-modal-body .report-table th,
+        #customerReviewsModal .rpt-modal-body .report-table td {
+            padding: 5px 6px;
+            font-size: 0.74rem;
+        }
+
+        /* Order History: Date | TXN # | Order Type | Payment | Status | Total */
+        #customerHistoryModal .rpt-modal-body .report-table th:nth-child(1),
+        #customerHistoryModal .rpt-modal-body .report-table td:nth-child(1) {
+            width: 18%;
+        }
+
+        #customerHistoryModal .rpt-modal-body .report-table th:nth-child(2),
+        #customerHistoryModal .rpt-modal-body .report-table td:nth-child(2) {
+            width: 22%;
+        }
+
+        #customerHistoryModal .rpt-modal-body .report-table th:nth-child(3),
+        #customerHistoryModal .rpt-modal-body .report-table td:nth-child(3),
+        #customerHistoryModal .rpt-modal-body .report-table th:nth-child(4),
+        #customerHistoryModal .rpt-modal-body .report-table td:nth-child(4) {
+            width: 15%;
+        }
+
+        #customerHistoryModal .rpt-modal-body .report-table th:nth-child(5),
+        #customerHistoryModal .rpt-modal-body .report-table td:nth-child(5) {
+            width: 14%;
+        }
+
+        #customerHistoryModal .rpt-modal-body .report-table th:nth-child(6),
+        #customerHistoryModal .rpt-modal-body .report-table td:nth-child(6) {
+            width: 16%;
+        }
+
+        /* Customer Reviews: Date | Product | Rating | Comment */
+        #customerReviewsModal .rpt-modal-body .report-table th:nth-child(1),
+        #customerReviewsModal .rpt-modal-body .report-table td:nth-child(1) {
+            width: 16%;
+        }
+
+        #customerReviewsModal .rpt-modal-body .report-table th:nth-child(2),
+        #customerReviewsModal .rpt-modal-body .report-table td:nth-child(2) {
+            width: 30%;
+        }
+
+        #customerReviewsModal .rpt-modal-body .report-table th:nth-child(3),
+        #customerReviewsModal .rpt-modal-body .report-table td:nth-child(3) {
+            width: 14%;
+        }
+
+        #customerReviewsModal .rpt-modal-body .report-table th:nth-child(4),
+        #customerReviewsModal .rpt-modal-body .report-table td:nth-child(4) {
+            width: 40%;
+        }
+
+        /* Neutralise the shared .rpt-modal-body td:last-child width clamp so the
+           per-column widths above are what actually apply. */
+        #customerHistoryModal .rpt-modal-body .report-table td:last-child,
+        #customerReviewsModal .rpt-modal-body .report-table td:last-child {
+            min-width: 0;
+            max-width: none;
         }
 
         /* report-table inside modals */
@@ -4588,66 +6256,102 @@ WHERE ($date_cond)
         .report-table thead th {
             background: linear-gradient(180deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0.02));
             color: var(--text-primary);
-            font-size: 10px;
+            font-size: 9.5px;
             font-weight: 800;
             text-transform: uppercase;
             letter-spacing: 0.05em;
             border-bottom: 1px solid var(--border-color);
-            padding: 6px 8px;
+            padding: 4px 6px;
             white-space: nowrap;
         }
 
         .report-table tbody td {
-            padding: 4px 8px;
-            border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+            padding: 2.5px 6px;
+            border-bottom: 1px solid var(--border-color);
             vertical-align: middle;
-            font-size: 11px;
+            font-size: 10.5px;
             white-space: nowrap;
-            line-height: 1.25;
+            line-height: 1.15;
         }
 
         .report-table tbody tr:hover {
-            background: rgba(214, 60, 47, 0.04);
+            background: transparent;
         }
 
         .status-badge {
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            min-width: 120px;
-            padding: 6px 10px;
-            border-radius: 999px;
-            font-size: 0.72rem;
-            font-weight: 800;
+            padding: 3px 10px;
+            font-size: 0.68rem;
+            font-weight: 700;
             letter-spacing: 0.04em;
             text-transform: uppercase;
+            border-radius: 20px;
+            background: transparent;
+        }
+
+        .status-admin {
+            background: #fee2e2 !important;
+            color: #b91c1c !important;
+            border: 1px solid #fca5a5 !important;
+        }
+
+        .status-staff {
+            background: #e0e7ff !important;
+            color: #3730a3 !important;
+            border: 1px solid #c7d2fe !important;
+        }
+
+        .status-cashier {
+            background: #fef3c7 !important;
+            color: #92400e !important;
+            border: 1px solid #fde68a !important;
+        }
+
+        [data-theme='dark'] .status-admin {
+            background: rgba(193, 27, 23, 0.25) !important;
+            color: #fca5a5 !important;
+            border: 1px solid rgba(193, 27, 23, 0.45) !important;
+        }
+
+        [data-theme='dark'] .status-staff {
+            background: rgba(99, 102, 241, 0.2) !important;
+            color: #c7d2fe !important;
+            border: 1px solid rgba(99, 102, 241, 0.35) !important;
+        }
+
+        [data-theme='dark'] .status-cashier {
+            background: rgba(245, 158, 11, 0.2) !important;
+            color: #fde68a !important;
+            border: 1px solid rgba(245, 158, 11, 0.35) !important;
         }
 
         .status-completed,
         .status-complete {
-            background: rgba(46, 157, 82, 0.15);
-            color: #7ae0a4;
+            background: transparent;
+            color: #16a34a;
         }
 
         .status-cancelled,
         .status-canceled,
         .status-void-transaction {
-            background: rgba(239, 68, 68, 0.12);
-            color: #ff8d8d;
+            background: transparent;
+            color: #dc2626;
         }
 
         .status-pending,
         .status-payment-verification,
         .status-preparing-order {
-            background: rgba(240, 173, 78, 0.12);
-            color: #f9c56b;
+            background: transparent;
+            color: #d97706;
         }
 
         .status-delivered,
         .status-delivery-confirmation-pending,
         .status-voided {
-            background: rgba(59, 130, 246, 0.12);
-            color: #8ab6ff;
+            background: transparent;
+            color: #0284c7;
         }
 
         .badge {
@@ -4663,7 +6367,57 @@ WHERE ($date_cond)
             letter-spacing: 0.03em;
         }
 
-        /* ── Shift Report Enhanced Stat Cards ── */
+        /* --- Action Buttons with #EEEEEE Background & High Visibility Icons --- */
+        .btn-info,
+        .inventory-health-view-btn,
+        .view-receipt-btn,
+        .view-order-history-btn,
+        .view-customer-reviews-btn {
+            background: #EEEEEE !important;
+            color: #1a1a1a !important;
+            border: 1.2px solid #d4d4d8 !important;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08) !important;
+            border-radius: 8px !important;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            gap: 5px;
+        }
+
+        .btn-info:hover,
+        .inventory-health-view-btn:hover,
+        .view-receipt-btn:hover,
+        .view-order-history-btn:hover,
+        .view-customer-reviews-btn:hover {
+            background: #e0e0e0 !important;
+            border-color: #c4c4c8 !important;
+            transform: translateY(-1px);
+        }
+
+        .btn-info i,
+        .btn-info svg,
+        .inventory-health-view-btn i,
+        .view-receipt-btn i,
+        .report-table i.fa-eye,
+        i.fa-eye {
+            color: #0284c7 !important;
+            fill: #0284c7 !important;
+            display: inline-block !important;
+        }
+
+        .view-order-history-btn i {
+            color: #b45309 !important;
+            display: inline-block !important;
+        }
+
+        .view-customer-reviews-btn i {
+            color: #d97706 !important;
+            display: inline-block !important;
+        }
+
+        /* --- Shift Report Enhanced Stat Cards --- */
         .shift-report-banner {
             display: flex;
             align-items: center;
@@ -4729,7 +6483,7 @@ WHERE ($date_cond)
 
         .xread-stat-card {
             background: linear-gradient(160deg, rgba(255, 255, 255, 0.03) 0%, rgba(255, 255, 255, 0.01) 100%);
-            border: 1px solid var(--border-color);
+            border: 1px solid var(--card-border-color);
             border-radius: 10px;
             padding: 14px 16px;
             display: flex;
@@ -4795,10 +6549,10 @@ WHERE ($date_cond)
         }
 
         .xread-stat-card .card-label {
-            font-size: 10px;
+            font-size: 0.72rem;
             font-weight: 700;
             text-transform: uppercase;
-            letter-spacing: 0.05em;
+            letter-spacing: 0.5px;
             color: var(--text-secondary);
             margin-bottom: 4px;
         }
@@ -4830,10 +6584,360 @@ WHERE ($date_cond)
         .xread-stat-card.ic-purple .card-value {
             color: #8b5cf6;
         }
+
+        /* ── Remove Border / Card Container Around Table ── */
+        .card.report-table-card,
+        .report-table-card {
+            background: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+            padding-left: 0 !important;
+            padding-right: 0 !important;
+        }
+        .report-table {
+            border: none !important;
+            border-radius: 0 !important;
+            background: transparent !important;
+        }
+
+        /* ── Pagination Arrow Visibility & Styling ── */
+        .reports-page .page-link,
+        .main-content .page-link {
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            width: 32px !important;
+            height: 32px !important;
+            border-radius: 8px !important;
+            text-decoration: none !important;
+            cursor: pointer !important;
+            transition: all 0.2s ease !important;
+        }
+        .reports-page .page-link i,
+        .reports-page .page-link i.fas,
+        .main-content .page-link i,
+        .main-content .page-link i.fas {
+            display: inline-block !important;
+            font-size: 13px !important;
+            line-height: 1 !important;
+            opacity: 1 !important;
+            visibility: visible !important;
+        }
+        /* Light mode pagination */
+        .reports-page .page-link,
+        [data-theme='light'] .reports-page .page-link {
+            background: #EEEEEE !important;
+            border: 1.2px solid #d4d4d8 !important;
+            color: #111827 !important;
+        }
+        .reports-page .page-link i,
+        [data-theme='light'] .reports-page .page-link i {
+            color: #111827 !important;
+        }
+        .reports-page .page-link:hover,
+        [data-theme='light'] .reports-page .page-link:hover {
+            background: #e0e0e0 !important;
+            border-color: #c4c4c8 !important;
+        }
+        /* Dark mode pagination */
+        [data-theme='dark'] .reports-page .page-link {
+            background: #262626 !important;
+            border: 1.2px solid #3f3f46 !important;
+            color: #ffffff !important;
+        }
+        [data-theme='dark'] .reports-page .page-link i {
+            color: #ffffff !important;
+        }
+        [data-theme='dark'] .reports-page .page-link:hover {
+            background: #333333 !important;
+            border-color: #52525b !important;
+        }
+
+        /* ── Action Buttons & Icons (Daily Inventory Movement, Audit Logs, Customer List) ── */
+        .reports-page td.no-print,
+        .reports-page .report-table td.no-print {
+            text-align: center !important;
+            vertical-align: middle !important;
+        }
+
+        .reports-page .action-buttons,
+        .reports-page .action-btns {
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            gap: 6px !important;
+            margin: 0 auto !important;
+            vertical-align: middle !important;
+        }
+
+        .main-content .view-order-history-btn,
+        .main-content .view-customer-reviews-btn,
+        .reports-page .action-buttons .btn:not(.btn-secondary),
+        .reports-page .action-buttons button:not(.btn-secondary),
+        .reports-page .action-btns .btn,
+        .reports-page .action-btns button,
+        .reports-page .btn-info:not(.inventory-health-view-btn) {
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            text-align: center !important;
+            width: 28px !important;
+            min-width: 28px !important;
+            max-width: 28px !important;
+            height: 28px !important;
+            min-height: 28px !important;
+            max-height: 28px !important;
+            padding: 0 !important;
+            margin: 0 !important;
+            gap: 0 !important;
+            border-radius: 8px !important;
+            background: #EEEEEE !important;
+            border: 1.2px solid #d4d4d8 !important;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08) !important;
+            cursor: pointer !important;
+            text-decoration: none !important;
+            transition: all 0.2s ease !important;
+            box-sizing: border-box !important;
+            font-size: 0 !important;
+            line-height: 1 !important;
+            overflow: hidden !important;
+            vertical-align: middle !important;
+        }
+        .reports-page .action-buttons .btn:hover,
+        .reports-page .action-buttons button:hover,
+        .reports-page .btn-info:hover {
+            background: #e4e4e7 !important;
+            border-color: #a1a1aa !important;
+            transform: translateY(-1px);
+        }
+        .reports-page .action-buttons svg,
+        .reports-page .action-buttons button svg,
+        .reports-page .action-buttons .btn svg,
+        .reports-page .action-btns svg,
+        .reports-page .btn-info svg,
+        .reports-page .view-order-history-btn svg,
+        .reports-page .view-customer-reviews-btn svg {
+            width: 16px !important;
+            height: 16px !important;
+            margin: 0 auto !important;
+            padding: 0 !important;
+            display: block !important;
+            vertical-align: middle !important;
+            flex-shrink: 0 !important;
+        }
+        .reports-page .action-buttons .btn-info svg,
+        .reports-page .action-buttons button.btn-info svg,
+        .reports-page .action-buttons .btn-info i,
+        .reports-page .action-buttons button.btn-info i {
+            color: #0284c7 !important;
+            fill: #0284c7 !important;
+            opacity: 1 !important;
+            visibility: visible !important;
+        }
+        .reports-page .action-buttons i,
+        .reports-page .action-buttons button i,
+        .reports-page .action-buttons .btn i,
+        .reports-page .action-btns i,
+        .reports-page .btn-info i,
+        .main-content .view-order-history-btn i,
+        .main-content .view-order-history-btn i.fas,
+        .reports-page .action-buttons .view-order-history-btn i {
+            color: #b45309 !important;
+            margin: 0 auto !important;
+            padding: 0 !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            text-align: center !important;
+            font-size: 12px !important;
+            width: 16px !important;
+            height: 16px !important;
+            line-height: 1 !important;
+            opacity: 1 !important;
+            visibility: visible !important;
+            flex-shrink: 0 !important;
+        }
+        .main-content .view-customer-reviews-btn i,
+        .main-content .view-customer-reviews-btn i.fas,
+        .reports-page .action-buttons .view-customer-reviews-btn i {
+            color: #d97706 !important;
+            margin: 0 auto !important;
+            padding: 0 !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            text-align: center !important;
+            font-size: 12px !important;
+            line-height: 1 !important;
+            width: 16px !important;
+            height: 16px !important;
+            opacity: 1 !important;
+            visibility: visible !important;
+            flex-shrink: 0 !important;
+        }
+        .reports-page .action-buttons .view-variants-btn i {
+            color: #0284c7 !important;
+        }
+        /* Dark mode Action buttons */
+        [data-theme='dark'] .main-content .view-order-history-btn,
+        [data-theme='dark'] .main-content .view-customer-reviews-btn,
+        [data-theme='dark'] .reports-page .action-buttons .btn,
+        [data-theme='dark'] .reports-page .action-buttons button {
+            background: #262626 !important;
+            border: 1.2px solid #3f3f46 !important;
+            color: #ffffff !important;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4) !important;
+        }
+        [data-theme='dark'] .main-content .view-order-history-btn:hover,
+        [data-theme='dark'] .main-content .view-customer-reviews-btn:hover,
+        [data-theme='dark'] .reports-page .action-buttons .btn:hover,
+        [data-theme='dark'] .reports-page .action-buttons button:hover {
+            background: #333333 !important;
+            border-color: #52525b !important;
+        }
+        [data-theme='dark'] .reports-page .action-buttons .btn-info svg,
+        [data-theme='dark'] .reports-page .action-buttons button.btn-info svg,
+        [data-theme='dark'] .reports-page .action-buttons .btn-info i,
+        [data-theme='dark'] .reports-page .action-buttons button.btn-info i {
+            color: #38bdf8 !important;
+            fill: #38bdf8 !important;
+        }
+        [data-theme='dark'] .main-content .view-order-history-btn i,
+        [data-theme='dark'] .reports-page .action-buttons .view-order-history-btn i {
+            color: #fbbf24 !important;
+        }
+        [data-theme='dark'] .main-content .view-customer-reviews-btn i,
+        [data-theme='dark'] .reports-page .action-buttons .view-customer-reviews-btn i {
+            color: #f59e0b !important;
+        }
+        [data-theme='dark'] .reports-page .action-buttons .view-variants-btn i {
+            color: #38bdf8 !important;
+        }
+
+        /* ── Audit Logs Activity Badges ── */
+        .audit-activity-badge {
+            display: inline-flex !important;
+            align-items: center !important;
+            gap: 5px !important;
+            padding: 3px 10px !important;
+            border-radius: 6px !important;
+            font-size: 0.75rem !important;
+            font-weight: 700 !important;
+            white-space: nowrap !important;
+            line-height: 1.4 !important;
+        }
+        .audit-activity-badge i,
+        .audit-activity-badge i.fas {
+            display: inline-block !important;
+            font-size: 11px !important;
+            line-height: 1 !important;
+            opacity: 1 !important;
+            visibility: visible !important;
+        }
+
+        /* Light Mode Badges: High-contrast pastel background with clear dark text */
+        .audit-activity-badge.act-sales {
+            background: #dcfce7 !important;
+            color: #15803d !important;
+            border: 1px solid #86efac !important;
+        }
+        .audit-activity-badge.act-sales i { color: #15803d !important; }
+
+        .audit-activity-badge.act-auth {
+            background: #dbeafe !important;
+            color: #1d4ed8 !important;
+            border: 1px solid #93c5fd !important;
+        }
+        .audit-activity-badge.act-auth i { color: #1d4ed8 !important; }
+
+        .audit-activity-badge.act-danger {
+            background: #fee2e2 !important;
+            color: #b91c1c !important;
+            border: 1px solid #fca5a5 !important;
+        }
+        .audit-activity-badge.act-danger i { color: #b91c1c !important; }
+
+        .audit-activity-badge.act-warning {
+            background: #fef3c7 !important;
+            color: #92400e !important;
+            border: 1px solid #fcd34d !important;
+        }
+        .audit-activity-badge.act-warning i { color: #92400e !important; }
+
+        .audit-activity-badge.act-info {
+            background: #e0f2fe !important;
+            color: #0369a1 !important;
+            border: 1px solid #7dd3fc !important;
+        }
+        .audit-activity-badge.act-info i { color: #0369a1 !important; }
+
+        .audit-activity-badge.act-purple {
+            background: #f3e8ff !important;
+            color: #7e22ce !important;
+            border: 1px solid #d8b4fe !important;
+        }
+        .audit-activity-badge.act-purple i { color: #7e22ce !important; }
+
+        .audit-activity-badge.act-neutral {
+            background: #f3f4f6 !important;
+            color: #374151 !important;
+            border: 1px solid #d1d5db !important;
+        }
+        .audit-activity-badge.act-neutral i { color: #374151 !important; }
+
+        /* Dark Mode Badges */
+        [data-theme='dark'] .audit-activity-badge.act-sales {
+            background: rgba(34, 197, 94, 0.2) !important;
+            color: #86efac !important;
+            border: 1px solid rgba(34, 197, 94, 0.4) !important;
+        }
+        [data-theme='dark'] .audit-activity-badge.act-sales i { color: #86efac !important; }
+
+        [data-theme='dark'] .audit-activity-badge.act-auth {
+            background: rgba(59, 130, 246, 0.2) !important;
+            color: #93c5fd !important;
+            border: 1px solid rgba(59, 130, 246, 0.4) !important;
+        }
+        [data-theme='dark'] .audit-activity-badge.act-auth i { color: #93c5fd !important; }
+
+        [data-theme='dark'] .audit-activity-badge.act-danger {
+            background: rgba(239, 68, 68, 0.2) !important;
+            color: #fca5a5 !important;
+            border: 1px solid rgba(239, 68, 68, 0.4) !important;
+        }
+        [data-theme='dark'] .audit-activity-badge.act-danger i { color: #fca5a5 !important; }
+
+        [data-theme='dark'] .audit-activity-badge.act-warning {
+            background: rgba(245, 158, 11, 0.2) !important;
+            color: #fde68a !important;
+            border: 1px solid rgba(245, 158, 11, 0.4) !important;
+        }
+        [data-theme='dark'] .audit-activity-badge.act-warning i { color: #fde68a !important; }
+
+        [data-theme='dark'] .audit-activity-badge.act-info {
+            background: rgba(14, 165, 233, 0.2) !important;
+            color: #7dd3fc !important;
+            border: 1px solid rgba(14, 165, 233, 0.4) !important;
+        }
+        [data-theme='dark'] .audit-activity-badge.act-info i { color: #7dd3fc !important; }
+
+        [data-theme='dark'] .audit-activity-badge.act-purple {
+            background: rgba(168, 85, 247, 0.2) !important;
+            color: #d8b4fe !important;
+            border: 1px solid rgba(168, 85, 247, 0.4) !important;
+        }
+        [data-theme='dark'] .audit-activity-badge.act-purple i { color: #d8b4fe !important; }
+
+        [data-theme='dark'] .audit-activity-badge.act-neutral {
+            background: rgba(156, 163, 175, 0.2) !important;
+            color: #e5e7eb !important;
+            border: 1px solid rgba(156, 163, 175, 0.4) !important;
+        }
+        [data-theme='dark'] .audit-activity-badge.act-neutral i { color: #e5e7eb !important; }
     </style>
 </head>
 
-<body>
+<body class="reports-page">
 
     <?php include 'includes/sidebar.php'; ?>
 
@@ -4853,7 +6957,7 @@ WHERE ($date_cond)
             <!-- Professional Print Header (Visible only on print) -->
             <div class="print-only-header" style="display:none;">
                 <div style="flex:0 0 85px; margin-top:20px;">
-                    <img src="IMAGES/koslogo.png" alt="Logo" style="max-width:85px; max-height:45px; object-fit:contain;">
+                    <img src="IMAGES/header-logo.png" alt="Logo" style="max-width:85px; max-height:45px; object-fit:contain;">
                 </div>
                 <div style="flex:1;">
                     <div style="display:flex; justify-content:space-between; align-items:baseline;">
@@ -4890,15 +6994,16 @@ WHERE ($date_cond)
                                 <?php echo htmlspecialchars(ucwords(strtolower($status_filter))); ?>
                             </div>
                         <?php endif; ?>
-                        <?php if ($report_type === 'activity_logs' && !empty($activity_filter) && $activity_filter !== 'all'): ?>
-                            <div><strong>Activity Filter:</strong>
+                        <?php if ($report_type === 'audit_logs' && !empty($activity_filter) && $activity_filter !== 'all'): ?>
+                            <div><strong>Activity:</strong>
                                 <?php echo htmlspecialchars(ucwords(str_replace('_', ' ', $activity_filter))); ?>
                             </div>
                         <?php endif; ?>
-                        <?php if ($report_type === 'audit_logs' && !empty($activity_filter) && $activity_filter !== 'all'): ?>
-                            <div><strong>Audit Type:</strong>
-                                <?php echo htmlspecialchars($activity_filter === 'SOD' ? 'Start of Day' : ($activity_filter === 'EOD' ? 'End of Day' : $activity_filter)); ?>
-                            </div>
+                        <?php if ($report_type === 'audit_logs' && !empty($audit_user_filter)): ?>
+                            <div><strong>User:</strong> <?php echo htmlspecialchars($audit_user_filter); ?></div>
+                        <?php endif; ?>
+                        <?php if ($report_type === 'audit_logs' && !empty($audit_role_filter) && $audit_role_filter !== 'all'): ?>
+                            <div><strong>User Type:</strong> <?php echo htmlspecialchars($audit_role_filter); ?></div>
                         <?php endif; ?>
                         <?php if ($report_type === 'customers' && !empty($search)): ?>
                             <div><strong>Search Term:</strong> "
@@ -4911,164 +7016,60 @@ WHERE ($date_cond)
         <?php endif; ?>
 
         <div class="page-header no-print">
-            <p class="date">
-                <?php echo date('l, F j, Y'); ?>
-            </p>
+            <div class="header-left">
+                <?php
+                $categoryDropdownOptions = [
+                    'audit_logs' => 'Audit Logs',
+                    'stock_movement' => 'Inventory Movement',
+                    'daily_audit' => 'Daily Inventory Movement',
+                    'customers' => 'Customers List'
+                ];
+                $userPermittedCategories = array_filter($categoryDropdownOptions, function($key) use ($allowedReports, $Role) {
+                    if (!isset($allowedReports[$Role])) return true;
+                    return in_array($key, $allowedReports[$Role]);
+                }, ARRAY_FILTER_USE_KEY);
+                if (empty($userPermittedCategories)) {
+                    $userPermittedCategories = $categoryDropdownOptions;
+                }
+                ?>
+                <div class="header-category-filter-wrap">
+                    <span class="header-category-text">Select Record Category</span>
+                    <div class="header-category-select-box" onclick="const sel=document.getElementById('reportCategoryDropdown'); if(event.target!==sel){ try{ if(typeof sel.showPicker==='function') sel.showPicker(); else { sel.focus(); } }catch(e){ sel.focus(); } }">
+                        <select class="header-category-select" id="reportCategoryDropdown" onchange="if(this.value) window.location.href='reports.php?report_type=' + this.value;" aria-label="Select Record Category">
+                            <?php if (!array_key_exists($report_type, $userPermittedCategories)): ?>
+                                <option value="" disabled selected hidden>Select Record Category</option>
+                            <?php endif; ?>
+                            <?php foreach ($userPermittedCategories as $catVal => $catLabel): ?>
+                                <option value="<?php echo htmlspecialchars($catVal); ?>" <?php echo ($report_type === $catVal) ? 'selected' : ''; ?>>
+                                    <?php echo htmlspecialchars($catLabel); ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                        <svg class="header-category-dropdown-arrow" xmlns="http://www.w3.org/2000/svg" height="18px" viewBox="0 -960 960 960" width="18px" fill="currentColor">
+                            <path d="M480-360 280-560h400L480-360Z"/>
+                        </svg>
+                    </div>
+                </div>
+            </div>
             <h1 class="page-title">
                 <?php echo $report_type ? 'Reports' : 'Command Center'; ?>
             </h1>
-            <div class="user-header-info">
+            <div class="header-right">
                 <?php include 'includes/notif_bell.php'; ?>
-                <span class="user-name">
-                    <?php echo htmlspecialchars($First_Name . ' ' . $Last_Name); ?>
-                </span>
-                <span class="role-badge <?php echo strtolower($Role); ?>">
-                    <?php echo $Role; ?>
-                </span>
+                <div class="user-profile-section user-header-info">
+                    <?php include 'includes/theme_toggle.php'; ?>
+                    <div class="user-profile-details">
+                        <span class="user-role <?php echo strtolower(str_replace(' ', '_', $Role)); ?>"><?php echo htmlspecialchars(str_replace('_', ' ', $Role)); ?></span>
+                        <span class="user-name"><?php echo htmlspecialchars($First_Name . ' ' . $Last_Name); ?></span>
+                    </div>
+                    <div class="user-avatar-circle <?php echo strtolower(str_replace(' ', '_', $Role)); ?>">
+                        <i class="fas fa-user"></i>
+                    </div>
+                </div>
             </div>
         </div>
-        <?php if (!empty($activityHubCards)): ?>
-            <!-- Activity Log Shortcut Cards -->
-            <div class="hub-container no-print">
-                <div class="report-hub-grid">
-                    <?php foreach ($activityHubCards as $card): ?>
-                        <a href="<?php echo $card['href']; ?>" class="hub-card">
-                            <div class="hub-card-icon">
-                                <i class="<?php echo $card['icon']; ?>"></i>
-                            </div>
-                            <div class="hub-card-info">
-                                <div class="hub-card-label">
-                                    <?php echo htmlspecialchars($card['label']); ?>
-                                </div>
-                                <div class="hub-card-metric">
-                                    <?php echo htmlspecialchars($card['metric']); ?>
-                                </div>
-                            </div>
-                        </a>
-                    <?php endforeach; ?>
-                </div>
-            </div>
-        <?php endif; ?>
 
-        <!-- Activity Metrics (shown under Activity Hub for quick access) -->
-        <?php if ($report_type === 'activity_logs'): ?>
-            <?php
-            $af = $activity_filter ?? 'all';
-            if ($af === 'sales') {
-                $sales_transactions = $summary['total_sales_count'] ?? 0;
-                $total_sales = $summary['sales_total_revenue'] ?? $summary['total_sales_amount'] ?? 0;
-                $total_items = $summary['sales_units_sold'] ?? 0;
-                $total_profit = $summary['sales_total_profit'] ?? 0;
-                ?>
-                <div class="summary-grid" style="margin-top:18px;">
-                    <div class="summary-box">
-                        <h4>Sales Transactions</h4>
-                        <div class="value"><?php echo htmlspecialchars(number_format($sales_transactions)); ?></div>
-                    </div>
-                    <div class="summary-box revenue">
-                        <h4>Total Sales</h4>
-                        <div class="value">₱<?php echo number_format($total_sales, 2); ?></div>
-                    </div>
-                    <div class="summary-box">
-                        <h4>Total Items Sold</h4>
-                        <div class="value"><?php echo htmlspecialchars(number_format($total_items)); ?></div>
-                    </div>
-                    <div class="summary-box profit">
-                        <h4>Total Profit</h4>
-                        <div class="value">₱<?php echo number_format($total_profit, 2); ?></div>
-                    </div>
-                </div>
-                <?php
-            } elseif ($af === 'return to vendor') {
-                $rtv_requests = $summary['rtv_requests'] ?? 0;
-                $rtv_approved = $summary['rtv_approved'] ?? 0;
-                $rtv_rejected = $summary['rtv_rejected'] ?? 0;
-                $rtv_returned = $summary['rtv_returned'] ?? 0;
-                $rtv_completed_value = $summary['rtv_completed_value'] ?? 0;
-                ?>
-                <div class="summary-grid" style="margin-top:18px;">
-                    <div class="summary-box">
-                        <h4>RTV Requests</h4>
-                        <div class="value"><?php echo htmlspecialchars(number_format($rtv_requests)); ?></div>
-                    </div>
-                    <div class="summary-box warning">
-                        <h4>Approved / Returned</h4>
-                        <div class="value"><?php echo htmlspecialchars(number_format($rtv_approved)); ?></div>
-                    </div>
-                    <div class="summary-box">
-                        <h4>Rejected</h4>
-                        <div class="value"><?php echo htmlspecialchars(number_format($rtv_rejected)); ?></div>
-                    </div>
-                    <div class="summary-box profit">
-                        <h4>Completed RTVs</h4>
-                        <div class="value"><?php echo htmlspecialchars(number_format($rtv_returned)); ?></div>
-                    </div>
-                    <div class="summary-box revenue">
-                        <h4>Completed Value</h4>
-                        <div class="value">₱<?php echo number_format($rtv_completed_value, 2); ?></div>
-                    </div>
-                </div>
-                <?php
-            } elseif ($af === 'stock_adjustment') {
-                $primary_value = $summary['damaged_count'] ?? count($reportData);
-                $secondary_value = $summary['total_adjustments'] ?? 0;
-                ?>
-                <div class="summary-grid" style="margin-top:18px;">
-                    <div class="summary-box">
-                        <h4>Adjustment Product Logs</h4>
-                        <div class="value"><?php echo htmlspecialchars($primary_value); ?></div>
-                    </div>
-                    <div class="summary-box warning">
-                        <h4>Total Adjustments</h4>
-                        <div class="value" style="color: #e67e22;"><?php echo htmlspecialchars($secondary_value); ?></div>
-                    </div>
-                </div>
-                <?php
-            } elseif ($af === 'returned') {
-                ?>
-                <div class="summary-grid" style="margin-top:18px;">
-                    <div class="summary-box">
-                        <h4>Returned Transactions</h4>
-                        <div class="value"><?php echo htmlspecialchars($summary['returned_transactions'] ?? 0); ?></div>
-                    </div>
-                    <div class="summary-box warning">
-                        <h4>Total Returned Items</h4>
-                        <div class="value" style="color: #e67e22;">
-                            <?php echo htmlspecialchars($summary['total_returned_items'] ?? 0); ?>
-                        </div>
-                    </div>
-                    <div class="summary-box revenue">
-                        <h4>Total Returned Value</h4>
-                        <div class="value">₱<?php echo number_format($summary['total_returned_value'] ?? 0, 2); ?></div>
-                    </div>
-                </div>
-                <?php
-            } elseif ($af === 'exchange') {
-                ?>
-                <div class="summary-grid" style="margin-top:18px;">
-                    <div class="summary-box">
-                        <h4>Exchange Transactions</h4>
-                        <div class="value"><?php echo htmlspecialchars($summary['exchange_transactions'] ?? 0); ?></div>
-                    </div>
-                </div>
-                <?php
-            } elseif ($af === 'purchase_orders') {
-                ?>
-                <div class="summary-grid" style="margin-top:18px;">
-                    <div class="summary-box">
-                        <h4>Purchase Orders</h4>
-                        <div class="value"><?php echo htmlspecialchars($summary['purchase_orders'] ?? 0); ?></div>
-                    </div>
-                    <div class="summary-box revenue">
-                        <h4>Total Purchase Value</h4>
-                        <div class="value">₱<?php echo number_format($summary['total_purchase_value'] ?? 0, 2); ?></div>
-                    </div>
-                </div>
-                <?php
-            } else {
-            }
-            ?>
-        <?php endif; ?>
+
 
         <?php if ($error_msg): ?>
             <div class="alert alert-error">
@@ -5077,6 +7078,30 @@ WHERE ($date_cond)
             </div>
             <?php
         endif; ?>
+
+        <?php if ($report_type === 'stock_movement'): ?>
+            <!-- Inventory sub-tabs: Movement list | Product Catalog (top-level view switcher) -->
+            <?php
+            $smTabBase = $_GET;
+            unset($smTabBase['p']);
+            $smTabMovement = http_build_query(array_merge($smTabBase, ['sm_view' => 'movement']));
+            $smTabCatalog = http_build_query(array_merge($smTabBase, ['sm_view' => 'catalog']));
+            ?>
+            <style>
+                .sm-view-tabs { display: inline-flex; gap: 4px; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 26px; padding: 5px; margin: 2px 0 18px 0; box-shadow: var(--shadow-sm); }
+                .sm-view-tabs a { display: inline-flex; align-items: center; gap: 8px; padding: 10px 22px; border-radius: 22px; font-size: 0.8rem; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-secondary); text-decoration: none; transition: all 0.2s ease; }
+                .sm-view-tabs a:hover { color: var(--text-primary); }
+                .sm-view-tabs a.active { background: var(--accent-gradient); color: #fff; box-shadow: 0 3px 8px rgba(193, 27, 23, 0.35); }
+            </style>
+            <div class="no-print sm-view-tabs">
+                <a href="?<?php echo htmlspecialchars($smTabMovement); ?>" class="<?php echo ($sm_view ?? 'movement') !== 'catalog' ? 'active' : ''; ?>">
+                    <i class="fas fa-exchange-alt"></i> Inventory Movement
+                </a>
+                <a href="?<?php echo htmlspecialchars($smTabCatalog); ?>" class="<?php echo ($sm_view ?? 'movement') === 'catalog' ? 'active' : ''; ?>">
+                    <i class="fas fa-boxes-stacked"></i> Product Catalog
+                </a>
+            </div>
+        <?php endif; ?>
 
         <!-- Shift Report Banner (x_read only) -->
         <?php if ($report_type === 'x_read'): ?>
@@ -5096,53 +7121,37 @@ WHERE ($date_cond)
             </div>
         <?php endif; ?>
 
-        <?php if (in_array($report_type, ['stock_performance', 'stock_movement'])): ?>
-            <!-- Inventory Health & Movement Sub-Navigation Tabs -->
-            <div class="no-print" style="display:flex; gap:10px; margin: 15px 0 12px 0;">
-                <a href="reports.php?report_type=stock_performance"
-                    class="btn <?php echo $report_type === 'stock_performance' ? 'btn-primary' : 'btn-secondary'; ?>"
-                    style="height:36px; padding:0 18px; font-size:13px; font-weight:700; display:inline-flex; align-items:center; gap:8px; border-radius:20px; text-decoration:none;">
-                    <i class="fas fa-heart-pulse"></i> Inventory Health
-                </a>
-                <a href="reports.php?report_type=stock_movement"
-                    class="btn <?php echo $report_type === 'stock_movement' ? 'btn-primary' : 'btn-secondary'; ?>"
-                    style="height:36px; padding:0 18px; font-size:13px; font-weight:700; display:inline-flex; align-items:center; gap:8px; border-radius:20px; text-decoration:none;">
-                    <i class="fas fa-exchange-alt"></i> Inventory Movement
-                </a>
-            </div>
-        <?php endif; ?>
-
         <?php if ($report_type === 'customers'): ?>
-            <div class="card no-print activity-filter-card">
+            <div class="no-print activity-filter-card">
                 <form method="GET" action="reports.php" class="activity-filter-form" id="customerFilterForm">
                     <input type="hidden" name="report_type" value="customers">
-                    <div>
+                    <div class="filter-field">
                         <label>SEARCH CUSTOMER</label>
                         <input type="text" name="search" placeholder="Name, FB name, or contact"
                             value="<?php echo htmlspecialchars($search ?? ''); ?>">
                     </div>
-                    <div>
+                    <div class="filter-field">
                         <label>DATE FROM</label>
                         <input type="text" name="date_from" class="date-picker" placeholder="dd/mm/yyyy"
                             value="<?php echo htmlspecialchars($date_from); ?>">
                     </div>
-                    <div>
+                    <div class="filter-field">
                         <label>DATE TO</label>
                         <input type="text" name="date_to" class="date-picker" placeholder="dd/mm/yyyy"
                             value="<?php echo htmlspecialchars($date_to); ?>">
                     </div>
-                    <div>
+                    <div class="filter-field">
                         <label>CHART GROUPING</label>
                         <select name="customer_chart_period">
                             <option value="year" <?php echo $customerChartPeriod === 'year' ? 'selected' : ''; ?>>Per Year
                             </option>
                             <option value="month" <?php echo $customerChartPeriod === 'month' ? 'selected' : ''; ?>>Per Month
                             </option>
-                            <option value="day" <?php echo $customerChartPeriod === 'day' ? 'selected' : ''; ?>>Per Date
+                            <option value="day" <?php echo $customerChartPeriod === 'day' ? 'selected' : ''; ?>>Per Day
                             </option>
                         </select>
                     </div>
-                    <div>
+                    <div class="filter-field">
                         <label>CHART YEAR</label>
                         <select name="customer_chart_year">
                             <?php foreach ([2025, 2026] as $chartYear): ?>
@@ -5150,7 +7159,7 @@ WHERE ($date_cond)
                             <?php endforeach; ?>
                         </select>
                     </div>
-                    <div>
+                    <div class="filter-field">
                         <label>CHART MONTH</label>
                         <select name="customer_chart_month">
                             <?php for ($chartMonth = 1; $chartMonth <= 12; $chartMonth++): ?>
@@ -5158,17 +7167,14 @@ WHERE ($date_cond)
                             <?php endfor; ?>
                         </select>
                     </div>
-                    <div class="filter-actions" style="justify-content:flex-end; gap:6px;">
-                        <button type="submit" class="btn btn-primary"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px;">
+                    <div class="filter-actions">
+                        <button type="submit" class="btn btn-primary">
                             <i class="fas fa-filter"></i> Apply Filter
                         </button>
-                        <a href="reports.php?report_type=customers" class="btn btn-secondary report-action-btn"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px; text-decoration:none; border:none; margin:0;">
+                        <a href="reports.php?report_type=customers" class="btn btn-secondary report-action-btn">
                             <i class="fas fa-undo"></i> Clear Filters
                         </a>
-                        <button type="button" class="print-btn"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px; border:none; margin:0;">
+                        <button type="button" class="print-btn">
                             <i class="fas fa-print"></i> Print Report
                         </button>
                     </div>
@@ -5207,11 +7213,11 @@ WHERE ($date_cond)
                         <?php $cnt = (int) $count; ?>
                         <div class="activity-bar-item" data-zero="<?php echo $cnt === 0 ? '1' : '0'; ?>"
                             title="<?php echo htmlspecialchars($chartLabel . ': ' . number_format($cnt)); ?>">
-                            <div class="activity-bar-value"><?php echo $cnt > 0 ? number_format($cnt) : ''; ?></div>
                             <div class="activity-bar-track">
                                 <div class="activity-bar-fill"
                                     style="height: <?php echo max(3, ($cnt / $customerChartMax) * 100); ?>%; background: linear-gradient(180deg, #ff4757 0%, #c0392b 100%) !important;">
                                 </div>
+                                <div class="activity-bar-value" style="bottom: calc(<?php echo max(3, ($cnt / $customerChartMax) * 100); ?>% + 4px);"><?php echo number_format($cnt); ?></div>
                             </div>
                             <div class="activity-bar-label"><?php echo htmlspecialchars($chartLabel); ?></div>
                         </div>
@@ -5220,8 +7226,42 @@ WHERE ($date_cond)
             </div>
         <?php endif; ?>
 
+        <?php if ($report_type === 'daily_audit'): ?>
+            <!-- Daily Inventory Movement Filter Bar (No container, matching Customer List & Inventory Movement) -->
+            <div class="no-print activity-filter-card">
+                <form method="GET" action="reports.php" class="activity-filter-form" id="dailyAuditFilterForm">
+                    <input type="hidden" name="report_type" value="daily_audit">
+                    <div class="filter-field">
+                        <label>DATE FROM</label>
+                        <input type="text" name="date_from" class="date-picker" placeholder="dd/mm/yyyy"
+                            value="<?php echo htmlspecialchars($date_from); ?>">
+                    </div>
+                    <div class="filter-field">
+                        <label>DATE TO</label>
+                        <input type="text" name="date_to" class="date-picker" placeholder="dd/mm/yyyy"
+                            max="<?php echo date('Y-m-d'); ?>" value="<?php echo htmlspecialchars($date_to); ?>">
+                    </div>
+                    <div class="filter-actions">
+                        <button type="submit" class="btn btn-primary">
+                            <i class="fas fa-filter"></i> Apply Filter
+                        </button>
+                        <a href="reports.php?report_type=daily_audit" class="btn btn-secondary report-action-btn">
+                            <i class="fas fa-undo"></i> Clear Filters
+                        </a>
+                        <button type="button" class="print-btn">
+                            <i class="fas fa-print"></i> Print Report
+                        </button>
+                        <button type="button" class="excel-btn">
+                            <i class="fas fa-file-excel"></i> Export to Excel
+                        </button>
+                    </div>
+                </form>
+            </div>
+        <?php endif; ?>
+
         <!-- Filters -->
         <?php if ($report_type && in_array($report_type, ['sales_summary', 'transaction_history', 'product_sales', 'stock_performance', 'receiving_history', 'top_selling', 'purchase_orders', 'sales_trends', 'x_read'])): ?>
+            <h2 class="section-title"><i class="fas fa-filter"></i> Report Configuration &amp; Filters</h2>
             <form method="GET" action="reports.php" class="no-print">
                 <input type="hidden" name="report_type" value="<?php echo htmlspecialchars($report_type); ?>">
                 <div class="filters">
@@ -5301,20 +7341,20 @@ WHERE ($date_cond)
 
                     <div style="margin-left:auto; display:flex; gap:6px; align-items:flex-end; flex-shrink:0;">
                         <button type="submit" class="btn btn-primary"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px;">
+                            style="height:36px; padding:0 16px; font-size:11px; font-weight:700; display:inline-flex; align-items:center; gap:6px; border-radius:24px;">
                             <i class="fas fa-filter"></i> Apply Filter
                         </button>
                         <a href="reports.php?report_type=<?php echo htmlspecialchars($report_type); ?>"
                             class="btn btn-secondary report-action-btn"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px; text-decoration:none; border:none; margin:0;">
+                            style="height:36px; padding:0 16px; font-size:11px; font-weight:700; display:inline-flex; align-items:center; gap:6px; border-radius:24px; text-decoration:none; border:none; margin:0;">
                             <i class="fas fa-undo"></i> Clear Filters
                         </a>
                         <button type="button" class="print-btn"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px; border:none; margin:0;">
+                            style="height:36px; padding:0 16px; font-size:11px; font-weight:700; display:inline-flex; align-items:center; gap:6px; border-radius:24px; border:none; margin:0;">
                             <i class="fas fa-print"></i> Print Report
                         </button>
                         <button type="button" class="excel-btn"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px; border:none; margin:0;">
+                            style="height:36px; padding:0 16px; font-size:11px; font-weight:700; display:inline-flex; align-items:center; gap:6px; border-radius:24px; border:none; margin:0;">
                             <i class="fas fa-file-excel"></i> Export to Excel
                         </button>
                     </div>
@@ -5343,8 +7383,8 @@ WHERE ($date_cond)
         <?php endif; ?>
 
         <!-- Summary Section -->
-        <?php if (!empty($summary)): ?>
-            <?php if ($report_type !== 'x_read'): ?>
+        <?php if (!empty($summary) && $report_type !== 'stock_movement'): ?>
+             <?php if ($report_type !== 'x_read'): ?>
                 <div class="summary-grid">
                 <?php endif; ?>
                 <?php
@@ -5500,6 +7540,12 @@ WHERE ($date_cond)
                             <h4>Pending</h4>
                             <div class="value">
                                 <?php echo $summary['pending']; ?>
+                            </div>
+                        </div>
+                        <div class="summary-box" style="border-left: 4px solid #3b82f6;">
+                            <h4>Approved</h4>
+                            <div class="value">
+                                <?php echo $summary['approved'] ?? 0; ?>
                             </div>
                         </div>
                         <div class="summary-box profit">
@@ -5665,27 +7711,36 @@ WHERE ($date_cond)
                         break;
 
                     case 'audit_logs':
-                        $totalAudits = count($reportData);
-                        $completedCount = count(array_filter($reportData, fn($a) => ($a['Status'] ?? '') === 'APPROVED'));
-                        $totalVariance = array_sum(array_column($reportData, 'Total_Variance'));
+                        $totalEvents = count($allAuditLogs);
+                        $loginEvents = count(array_filter($allAuditLogs, fn($a) => in_array(($a['Activity_Type'] ?? ''), ['LOGIN', 'LOGOUT', 'LOGIN_FAILED', 'ACCOUNT_LOCKED', 'LOGIN_BLOCKED'], true)));
+                        $failedLoginEvents = count(array_filter($allAuditLogs, fn($a) => in_array(($a['Activity_Type'] ?? ''), ['LOGIN_FAILED', 'ACCOUNT_LOCKED', 'LOGIN_BLOCKED'], true)));
+                        $pwEvents = count(array_filter($allAuditLogs, fn($a) => in_array(($a['Activity_Type'] ?? ''), ['PASSWORD_CHANGE', 'FORGOT_PASSWORD'], true)));
+                        $auditEvents = count(array_filter($allAuditLogs, fn($a) => in_array(($a['Activity_Type'] ?? ''), ['SOD', 'EOD'], true)));
+                        $transactionEvents = count(array_filter($allAuditLogs, fn($a) => stripos((string) ($a['Details'] ?? ''), '[INFO UPDATE]') === false && in_array(($a['Activity_Type'] ?? ''), ['SALE', 'EXCHANGE', 'RETURN', 'RETURNED', 'PURCHASE ORDER', 'ADJUSTMENT', 'STOCK ADDITION', 'ADD PRODUCT', 'STOCK DISCREPANCY', 'RETURN_SUPPLIER', 'VOIDED', 'CANCELLED', 'RTV'], true)));
                         ?>
                         <div class="summary-box">
-                            <h4>Total Audits</h4>
-                            <div class="value">
-                                <?php echo number_format($totalAudits); ?>
-                            </div>
+                            <h4>Total Events</h4>
+                            <div class="value"><?php echo number_format($totalEvents); ?></div>
                         </div>
                         <div class="summary-box profit">
-                            <h4>Completed Audits</h4>
-                            <div class="value">
-                                <?php echo number_format($completedCount); ?>
-                            </div>
+                            <h4>Login / Logout</h4>
+                            <div class="value"><?php echo number_format($loginEvents); ?></div>
                         </div>
                         <div class="summary-box cost">
-                            <h4>Total Variance</h4>
-                            <div class="value">
-                                <?php echo number_format($totalVariance); ?>
-                            </div>
+                            <h4>Failed Logins / Locks</h4>
+                            <div class="value"><?php echo number_format($failedLoginEvents); ?></div>
+                        </div>
+                        <div class="summary-box cost">
+                            <h4>Password Events</h4>
+                            <div class="value"><?php echo number_format($pwEvents); ?></div>
+                        </div>
+                        <div class="summary-box">
+                            <h4>Inventory Audits</h4>
+                            <div class="value"><?php echo number_format($auditEvents); ?></div>
+                        </div>
+                        <div class="summary-box">
+                            <h4>Transactions</h4>
+                            <div class="value"><?php echo number_format($transactionEvents); ?></div>
                         </div>
                         <?php
                         break;
@@ -5694,24 +7749,8 @@ WHERE ($date_cond)
 
 
                     case 'stock_movement':
-                        ?>
-                        <div class="summary-box">
-                            <h4>Total Movements</h4>
-                            <div class="value"><?php echo number_format($summary['sm_total'] ?? 0); ?></div>
-                        </div>
-                        <div class="summary-box profit">
-                            <h4>Total Stock Added (+)</h4>
-                            <div class="value">+<?php echo number_format($summary['sm_added'] ?? 0); ?></div>
-                        </div>
-                        <div class="summary-box cost">
-                            <h4>Total Stock Removed (−)</h4>
-                            <div class="value">−<?php echo number_format($summary['sm_removed'] ?? 0); ?></div>
-                        </div>
-                        <div class="summary-box">
-                            <h4>Unique SKUs Moved</h4>
-                            <div class="value"><?php echo number_format($summary['sm_skus'] ?? 0); ?></div>
-                        </div>
-                        <?php
+                        // Rendered below the table (after pagination) for this
+                        // report so filters + table stay at the top.
                         break;
 
 
@@ -5726,573 +7765,461 @@ WHERE ($date_cond)
         <!-- Report Data Table -->
         <?php if ($report_type === 'stock_movement'): ?>
             <!-- Stock Movement Filter Bar -->
-            <div class="card no-print activity-filter-card">
+            <div class="no-print activity-filter-card">
                 <form method="GET" class="activity-filter-form" id="smFilterForm">
                     <input type="hidden" name="report_type" value="stock_movement">
-                    <div>
-                        <label>Date From</label>
+                    <input type="hidden" name="sm_view" value="<?php echo ($sm_view ?? 'movement') === 'catalog' ? 'catalog' : 'movement'; ?>">
+                    <?php if (($sm_view ?? 'movement') !== 'catalog'): ?>
+                    <div class="filter-field">
+                        <label>DATE FROM</label>
                         <input type="text" name="date_from" class="date-picker" placeholder="dd/mm/yyyy"
                             value="<?php echo htmlspecialchars($date_from); ?>"
                             onchange="document.getElementById('smFilterForm').submit()">
                     </div>
-                    <div>
-                        <label>Date To</label>
+                    <div class="filter-field">
+                        <label>DATE TO</label>
                         <input type="text" name="date_to" class="date-picker" placeholder="dd/mm/yyyy"
                             max="<?php echo date('Y-m-d'); ?>" value="<?php echo htmlspecialchars($date_to); ?>"
                             onchange="document.getElementById('smFilterForm').submit()">
                     </div>
-                    <div>
-                        <label>Movement Type</label>
+                    <div class="filter-field">
+                        <label>MOVEMENT TYPE</label>
                         <select name="sm_type" onchange="document.getElementById('smFilterForm').submit()">
-                            <option value="all" <?php echo ($sm_type_filter ?? 'all') === 'all' ? 'selected' : ''; ?>>All
-                                Movements</option>
-                            <option value="SALE" <?php echo ($sm_type_filter ?? '') === 'SALE' ? 'selected' : ''; ?>>Sales
-                                (Stock Out)</option>
+                            <option value="all" <?php echo ($sm_type_filter ?? 'all') === 'all' ? 'selected' : ''; ?>>All Movements</option>
+                            <option value="SALE" <?php echo ($sm_type_filter ?? '') === 'SALE' ? 'selected' : ''; ?>>Sales (Stock Out)</option>
                             <option value="PURCHASE ORDER" <?php echo ($sm_type_filter ?? '') === 'PURCHASE ORDER' ? 'selected' : ''; ?>>Purchase Orders (Stock In)</option>
-                            <option value="RETURN" <?php echo ($sm_type_filter ?? '') === 'RETURN' ? 'selected' : ''; ?>>
-                                Customer Returns</option>
-                            <option value="EXCHANGE" <?php echo ($sm_type_filter ?? '') === 'EXCHANGE' ? 'selected' : ''; ?>>
-                                Exchanges</option>
-                            <option value="ADJUSTMENT" <?php echo ($sm_type_filter ?? '') === 'ADJUSTMENT' ? 'selected' : ''; ?>>
-                                Adjustments</option>
-                            <option value="VOID" <?php echo ($sm_type_filter ?? '') === 'VOID' ? 'selected' : ''; ?>>Void
-                                Transactions</option>
-                            <option value="RTV" <?php echo ($sm_type_filter ?? '') === 'RTV' ? 'selected' : ''; ?>>Return to
-                                Vendor (RTV)</option>
+                            <option value="RETURN" <?php echo ($sm_type_filter ?? '') === 'RETURN' ? 'selected' : ''; ?>>Customer Returns</option>
+                            <option value="EXCHANGE" <?php echo ($sm_type_filter ?? '') === 'EXCHANGE' ? 'selected' : ''; ?>>Exchanges</option>
+                            <option value="ADJUSTMENT" <?php echo ($sm_type_filter ?? '') === 'ADJUSTMENT' ? 'selected' : ''; ?>>Adjustments</option>
+                            <option value="VOID" <?php echo ($sm_type_filter ?? '') === 'VOID' ? 'selected' : ''; ?>>Void Transactions</option>
+                            <option value="RTV" <?php echo ($sm_type_filter ?? '') === 'RTV' ? 'selected' : ''; ?>>Return to Vendor (RTV)</option>
                         </select>
                     </div>
-                    <div class="filter-actions" style="justify-content:flex-end; gap:10px;">
-                        <a href="reports.php?report_type=stock_movement" class="btn btn-secondary report-action-btn"
-                            style="box-sizing:border-box; height:40px; width:150px; min-width:150px; display:inline-flex; align-items:center; justify-content:center; text-decoration:none; font-size:13px; font-weight:600; padding:0 16px; border-radius:8px; border:none; margin:0;">
-                            <i class="fas fa-undo" style="margin-right:6px;"></i> Clear Filters
+                    <?php endif; ?>
+                    <div class="filter-field">
+                        <label>PRODUCT</label>
+                        <select name="sm_product" onchange="document.getElementById('smFilterForm').submit()">
+                            <option value="">All Products</option>
+                            <?php foreach (($smProducts ?? []) as $smProd): ?>
+                                <option value="<?php echo (int) $smProd['Product_ID']; ?>" <?php echo (string) ($sm_product_filter ?? '') === (string) $smProd['Product_ID'] ? 'selected' : ''; ?>>
+                                    <?php echo htmlspecialchars(trim(($smProd['Brand'] ?? '') . ' - ' . ($smProd['Product_Name'] ?? ''), ' -')); ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="filter-field">
+                        <label>CATEGORY</label>
+                        <select name="category" onchange="document.getElementById('smFilterForm').submit()">
+                            <option value="">All Categories</option>
+                            <?php foreach (($categories ?? []) as $cat): ?>
+                                <option value="<?php echo $cat['Category_ID']; ?>" <?php echo (string) ($category_filter ?? '') === (string) $cat['Category_ID'] ? 'selected' : ''; ?>>
+                                    <?php echo htmlspecialchars($cat['Category_Name']); ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="filter-field">
+                        <label>BRAND</label>
+                        <select name="brand" onchange="document.getElementById('smFilterForm').submit()">
+                            <option value="">All Brands</option>
+                            <?php foreach (($brands ?? []) as $brand): ?>
+                                <option value="<?php echo htmlspecialchars($brand['Brand']); ?>" <?php echo ($brand_filter ?? '') == ($brand['Brand'] ?? '') ? 'selected' : ''; ?>>
+                                    <?php echo htmlspecialchars($brand['Brand']); ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="filter-actions">
+                        <a href="reports.php?report_type=stock_movement&sm_view=<?php echo ($sm_view ?? 'movement') === 'catalog' ? 'catalog' : 'movement'; ?>" class="btn btn-secondary report-action-btn">
+                            <i class="fas fa-undo"></i> Clear Filters
                         </a>
-                        <button type="button" class="print-btn"
-                            style="box-sizing:border-box; height:40px; width:150px; min-width:150px; display:inline-flex; align-items:center; justify-content:center; font-size:13px; font-weight:600; padding:0 16px; border-radius:8px; border:none; margin:0;">
+                        <button type="button" class="print-btn">
                             <i class="fas fa-print"></i> Print Report
                         </button>
-                        <button type="button" class="excel-btn"
-                            style="box-sizing:border-box; height:40px; width:150px; min-width:150px; display:inline-flex; align-items:center; justify-content:center; font-size:13px; font-weight:600; padding:0 16px; border-radius:8px; border:none; margin:0;">
+                        <button type="button" class="excel-btn">
                             <i class="fas fa-file-excel"></i> Export to Excel
                         </button>
                     </div>
                 </form>
             </div>
         <?php endif; ?>
-        <?php if ($report_type === 'activity_logs'): ?>
-            <!-- Activity Log Filter Bar -->
-            <div class="card no-print activity-filter-card">
-                <form method="GET" class="activity-filter-form" id="activityFilterForm">
-                    <input type="hidden" name="report_type" value="activity_logs">
-                    <div>
+
+
+        <?php if ($report_type === 'audit_logs'): ?>
+            <!-- Audit Log Filter Bar -->
+            <div class="no-print activity-filter-card">
+                <form method="GET" class="activity-filter-form" id="auditFilterForm">
+                    <input type="hidden" name="report_type" value="audit_logs">
+                    <div class="filter-field">
                         <label>DATE FROM</label>
                         <input type="text" name="date_from" class="date-picker" placeholder="dd/mm/yyyy"
                             value="<?php echo htmlspecialchars($date_from); ?>">
                     </div>
-                    <div>
+                    <div class="filter-field">
                         <label>DATE TO</label>
                         <input type="text" name="date_to" class="date-picker" placeholder="dd/mm/yyyy"
                             max="<?php echo date('Y-m-d'); ?>" value="<?php echo htmlspecialchars($date_to); ?>">
                     </div>
-                    <div>
-                        <label>FILTER BY TYPE</label>
+                    <div class="filter-field">
+                        <label>USER</label>
+                        <input type="text" name="audit_user" placeholder="<?php echo $isAuditLogScoped ? htmlspecialchars($Full_Name) : 'Search name...'; ?>"
+                            value="<?php echo htmlspecialchars($audit_user_filter); ?>"
+                            <?php echo $isAuditLogScoped ? 'readonly title="You can only view your own audit logs"' : ''; ?>
+                            style="<?php echo $isAuditLogScoped ? 'background:var(--bg-secondary); cursor:not-allowed;' : ''; ?>">
+                    </div>
+                    <div class="filter-field">
+                        <label>USER TYPE</label>
+                        <?php if ($isAuditLogScoped): ?>
+                            <select name="audit_role" disabled style="background:var(--bg-secondary); cursor:not-allowed;">
+                                <option value="<?php echo htmlspecialchars($Role); ?>" selected><?php echo htmlspecialchars(match(strtoupper($Role)) { 'CASHIER' => 'Cashier', 'INVENTORY_STAFF' => 'Inventory Staff', default => $Role }); ?> (My Role)</option>
+                            </select>
+                            <input type="hidden" name="audit_role" value="<?php echo htmlspecialchars($Role); ?>">
+                        <?php else: ?>
+                            <select name="audit_role">
+                                <option value="all" <?php echo $audit_role_filter === 'all' ? 'selected' : ''; ?>>All Types</option>
+                                <option value="ADMIN" <?php echo $audit_role_filter === 'ADMIN' ? 'selected' : ''; ?>>Admin</option>
+                                <option value="CASHIER" <?php echo $audit_role_filter === 'CASHIER' ? 'selected' : ''; ?>>Cashier</option>
+                                <option value="INVENTORY_STAFF" <?php echo $audit_role_filter === 'INVENTORY_STAFF' ? 'selected' : ''; ?>>Inventory Staff</option>
+                            </select>
+                        <?php endif; ?>
+                    </div>
+                    <div class="filter-field">
+                        <label>ACTIVITY TYPE</label>
                         <select name="activity_filter">
-                            <?php $visibleActivityFilters = $allowedActivityFilters[$Role] ?? []; ?>
-                            <?php if (in_array('all', $visibleActivityFilters, true)): ?>
-                                <option value="all" <?php echo ($activity_filter ?? 'all') === 'all' ? 'selected' : ''; ?>>All
-                                    Activities</option>
-                            <?php endif; ?>
-                            <?php if (in_array('purchase_orders', $visibleActivityFilters, true)): ?>
-                                <option value="purchase_orders" <?php echo ($activity_filter ?? 'all') === 'purchase_orders' ? 'selected' : ''; ?>>Purchase Order Logs</option>
-                            <?php endif; ?>
-                            <?php if (in_array('sales', $visibleActivityFilters, true)): ?>
-                                <option value="sales" <?php echo ($activity_filter ?? 'all') === 'sales' ? 'selected' : ''; ?>>
-                                    Sales Transaction Logs</option>
-                            <?php endif; ?>
-                            <?php if (in_array('stock_adjustment', $visibleActivityFilters, true)): ?>
-                                <option value="stock_adjustment" <?php echo ($activity_filter ?? 'all') === 'stock_adjustment' ? 'selected' : ''; ?>>Adjustment Product Logs</option>
-                            <?php endif; ?>
-                            <?php if (in_array('returned', $visibleActivityFilters, true)): ?>
-                                <option value="returned" <?php echo ($activity_filter ?? 'all') === 'returned' ? 'selected' : ''; ?>>Return</option>
-                            <?php endif; ?>
-                            <?php if (in_array('exchange', $visibleActivityFilters, true)): ?>
-                                <option value="exchange" <?php echo ($activity_filter ?? 'all') === 'exchange' ? 'selected' : ''; ?>>Exchange</option>
-                            <?php endif; ?>
-                            <?php if (in_array('return to vendor', $visibleActivityFilters, true)): ?>
-                                <option value="return to vendor" <?php echo ($activity_filter ?? 'all') === 'return to vendor' ? 'selected' : ''; ?>>Return to Vendor (RTV)</option>
-                            <?php endif; ?>
-                            <?php if (in_array('void_items', $visibleActivityFilters, true)): ?>
-                                <option value="void_items" <?php echo ($activity_filter ?? 'all') === 'void_items' ? 'selected' : ''; ?>>Cart Logs</option>
-                            <?php endif; ?>
-                        </select>
-                    </div>
-                    <div>
-                        <label>CHART GROUPING</label>
-                        <select name="chart_period">
-                            <option value="year" <?php echo ($activityChartPeriod ?? 'month') === 'year' ? 'selected' : ''; ?>>Per Year</option>
-                            <option value="month" <?php echo ($activityChartPeriod ?? 'month') === 'month' ? 'selected' : ''; ?>>Per Month</option>
-                            <option value="day" <?php echo ($activityChartPeriod ?? 'month') === 'day' ? 'selected' : ''; ?>>
-                                Per Day</option>
-                        </select>
-                    </div>
-                    <div>
-                        <label>CHART YEAR</label>
-                        <select name="chart_year">
-                            <?php foreach ([2025, 2026] as $chartYear): ?>
-                                <option value="<?php echo $chartYear; ?>" <?php echo ($activityChartYear ?? 2026) === $chartYear ? 'selected' : ''; ?>><?php echo $chartYear; ?></option>
+                            <?php
+                            $auditFilterOptions = [
+                                'all' => 'All Activities',
+                                'LOGIN' => 'Logged In',
+                                'LOGIN_FAILED' => 'Failed Login',
+                                'ACCOUNT_LOCKED' => 'Account Locked',
+                                'LOGIN_BLOCKED' => 'Login Blocked (Locked)',
+                                'LOGIN_ATTEMPTS_RESET' => 'Attempts Reset',
+                                'LOGOUT' => 'Logged Out',
+                                'PASSWORD_CHANGE' => 'Change Password',
+                                'FORGOT_PASSWORD' => 'Forgot Password',
+                                'SOD' => 'Start of Day Audit',
+                                'EOD' => 'End of Day Audit',
+                                'SALE' => 'Sales',
+                                'EXCHANGE' => 'Exchange Processed',
+                                'RETURN' => 'Return Processed',
+                                'PURCHASE_ORDER' => 'Purchase Order Created',
+                                'STOCK_ADJUSTMENT' => 'Stock Adjustment',
+                                'VOID' => 'Void Transaction',
+                                'CANCELLED' => 'Order Cancelled',
+                                'RTV' => 'Return to Vendor',
+                                'CART_LOG' => 'Cart Logs',
+                            ];
+                            // Only expose the activity types each role is allowed to view:
+                            //  - INVENTORY_STAFF → Purchase, RTV, Stock Adjustments
+                            //  - CASHIER        → Sales, Exchange, Returns, Voided, Cancelled
+                            //  - ADMIN          → everything
+                            if ($Role === 'INVENTORY_STAFF') {
+                                $auditFilterOptions = [
+                                    'all' => 'All Activities',
+                                    'LOGIN' => 'Logged In',
+                                    'LOGOUT' => 'Logged Out',
+                                    'ACCOUNT_LOCKED' => 'Account Locked',
+                                    'FORGOT_PASSWORD' => 'Forgot Password',
+                                    'PURCHASE_ORDER' => 'Purchase Order Created',
+                                    'RTV' => 'Return to Vendor',
+                                    'STOCK_ADJUSTMENT' => 'Stock Adjustment',
+                                ];
+                            } elseif ($Role === 'CASHIER') {
+                                $auditFilterOptions = [
+                                    'all' => 'All Activities',
+                                    'LOGIN' => 'Logged In',
+                                    'LOGOUT' => 'Logged Out',
+                                    'ACCOUNT_LOCKED' => 'Account Locked',
+                                    'FORGOT_PASSWORD' => 'Forgot Password',
+                                    'SALE' => 'Sales',
+                                    'EXCHANGE' => 'Exchange Processed',
+                                    'RETURN' => 'Return Processed',
+                                    'VOID' => 'Void Transaction',
+                                    'CANCELLED' => 'Order Cancelled',
+                                    'CART_LOG' => 'Cart Logs',
+                                ];
+                            }
+                            foreach ($auditFilterOptions as $val => $lbl):
+                            ?>
+                                <option value="<?php echo $val; ?>" <?php echo $activity_filter === $val ? 'selected' : ''; ?>><?php echo $lbl; ?></option>
                             <?php endforeach; ?>
                         </select>
                     </div>
-                    <div>
+                    <div class="filter-field">
+                        <label>CHART GROUPING</label>
+                        <select name="chart_period" onchange="const _cm = document.querySelector('[name=\'chart_month\']'); if (_cm) { _cm.disabled = this.value === 'year'; }">
+                            <option value="year" <?php echo $activityChartPeriod === 'year' ? 'selected' : ''; ?>>Per Year</option>
+                            <option value="month" <?php echo $activityChartPeriod === 'month' ? 'selected' : ''; ?>>Per Month</option>
+                            <option value="week" <?php echo $activityChartPeriod === 'week' ? 'selected' : ''; ?>>Per Week</option>
+                            <option value="day" <?php echo $activityChartPeriod === 'day' ? 'selected' : ''; ?>>Per Date</option>
+                        </select>
+                    </div>
+                    <div class="filter-field">
+                        <label>CHART YEAR</label>
+                        <select name="chart_year">
+                            <option value="2025" <?php echo $activityChartYear === 2025 ? 'selected' : ''; ?>>2025</option>
+                            <option value="2026" <?php echo $activityChartYear === 2026 ? 'selected' : ''; ?>>2026</option>
+                        </select>
+                    </div>
+                    <div class="filter-field">
                         <label>CHART MONTH</label>
-                        <select name="chart_month">
-                            <?php for ($chartMonth = 1; $chartMonth <= 12; $chartMonth++): ?>
-                                <option value="<?php echo $chartMonth; ?>" <?php echo ($activityChartMonth ?? 1) === $chartMonth ? 'selected' : ''; ?>><?php echo date('F', mktime(0, 0, 0, $chartMonth, 1)); ?></option>
+                        <select name="chart_month" <?php echo $activityChartPeriod === 'year' ? 'disabled' : ''; ?>>
+                            <?php for ($cm = 1; $cm <= 12; $cm++): ?>
+                                <option value="<?php echo $cm; ?>" <?php echo $activityChartMonth === $cm ? 'selected' : ''; ?>><?php echo date('M', mktime(0, 0, 0, $cm, 1)); ?></option>
                             <?php endfor; ?>
                         </select>
                     </div>
-                    <div class="filter-actions" style="justify-content:flex-end; gap:6px;">
-                        <button type="submit" class="btn btn-primary"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px;">
+
+                    <div class="filter-actions">
+                        <button type="submit" class="btn btn-primary">
                             <i class="fas fa-filter"></i> Apply Filter
                         </button>
-                        <a href="reports.php?report_type=activity_logs" class="btn btn-secondary report-action-btn"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px; text-decoration:none; border:none; margin:0;">
+                        <a href="reports.php?report_type=audit_logs" class="btn btn-secondary report-action-btn">
                             <i class="fas fa-undo"></i> Clear Filters
                         </a>
-                        <button type="button" class="print-btn"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px; border:none; margin:0;">
+                        <button type="button" class="print-btn">
                             <i class="fas fa-print"></i> Print Report
                         </button>
-                        <button type="button" class="excel-btn"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px; border:none; margin:0;">
+                        <button type="button" class="excel-btn">
                             <i class="fas fa-file-excel"></i> Export to Excel
                         </button>
                     </div>
                 </form>
             </div>
-        <?php endif; ?>
 
-        <?php if ($report_type === 'activity_logs'): ?>
-            <?php
-            $chartColors = [
-                'Sales' => 'linear-gradient(180deg, #ff4757 0%, #c0392b 100%)',
-                'Sales Transactions' => '#2ecc71',
-                'Sales Transaction Logs' => 'linear-gradient(180deg, #ff4757 0%, #c0392b 100%)',
-                'Exchanges' => '#9b59b6',
-                'Exchange' => 'linear-gradient(180deg, #9b59b6 0%, #8e44ad 100%)',
-                'Returns' => '#f1c40f',
-                'Returned' => 'linear-gradient(180deg, #f1c40f 0%, #f39c12 100%)',
-                'Return' => 'linear-gradient(180deg, #f1c40f 0%, #f39c12 100%)',
-                'Purchase Order Logs' => 'linear-gradient(180deg, #3498db 0%, #2980b9 100%)',
-                'Purchase Orders' => 'linear-gradient(180deg, #3498db 0%, #2980b9 100%)',
-                'Stock Adjustment' => 'linear-gradient(180deg, #e67e22 0%, #d35400 100%)',
-                'Adjustment Product Logs' => 'linear-gradient(180deg, #e67e22 0%, #d35400 100%)',
-                'Return To Vendor' => 'linear-gradient(180deg, #e74c3c 0%, #c0392b 100%)',
-                'Return To Vendor (RTV)' => 'linear-gradient(180deg, #e74c3c 0%, #c0392b 100%)',
-                'Void Items' => 'linear-gradient(180deg, #34495e 0%, #2c3e50 100%)',
-                'Cart Logs' => 'linear-gradient(180deg, #34495e 0%, #2c3e50 100%)'
-            ];
+            <!-- Two Activity Bar Charts: Sales vs Purchase Orders (left), Sales / Exchanges / Returns (right) -->
+            <div class="activity-charts-row">
 
-            $chartDotColors = [
-                'Sales' => '#ff4757',
-                'Sales Transactions' => '#2ecc71',
-                'Sales Transaction Logs' => '#ff4757',
-                'Exchanges' => '#9b59b6',
-                'Exchange' => '#9b59b6',
-                'Returns' => '#f1c40f',
-                'Returned' => '#f1c40f',
-                'Return' => '#f1c40f',
-                'Purchase Order Logs' => '#3498db',
-                'Purchase Orders' => '#3498db',
-                'Stock Adjustment' => '#e67e22',
-                'Adjustment Product Logs' => '#e67e22',
-                'Return To Vendor' => '#e74c3c',
-                'Return To Vendor (RTV)' => '#e74c3c',
-                'Void Items' => '#34495e',
-                'Cart Logs' => '#34495e'
-            ];
-
-            $chartMax = 1;
-            $chartTotal = 0;
-            $seriesTotals = [
-                'Sales Transactions' => 0,
-                'Exchanges' => 0,
-                'Returns' => 0
-            ];
-
-            if ($activity_filter === 'all') {
-                foreach ($activityChartData as $pKey => $subArr) {
-                    if (is_array($subArr)) {
-                        foreach ($subArr as $actName => $cnt) {
-                            $seriesTotals[$actName] = ($seriesTotals[$actName] ?? 0) + $cnt;
-                            $chartTotal += $cnt;
-                            if ($cnt > $chartMax) {
-                                $chartMax = $cnt;
-                            }
-                        }
-                    }
-                }
-            } else {
-                foreach ($activityChartData as $pKey => $cnt) {
-                    $cntVal = (int) $cnt;
-                    $chartTotal += $cntVal;
-                    if ($cntVal > $chartMax) {
-                        $chartMax = $cntVal;
-                    }
-                }
-            }
-
-            $chartTitle = $activity_filter === 'all'
-                ? 'Activity Comparison'
-                : ucwords(str_replace('_', ' ', $activity_filter));
-            $chartSubtitle = $activity_filter === 'all'
-                ? 'Sales transactions, exchanges and returns grouped per ' . htmlspecialchars($activityChartPeriod)
-                : ($activityChartPeriod === 'day'
-                    ? 'Daily logs — ' . date('F', mktime(0, 0, 0, $activityChartMonth, 1)) . ' ' . $activityChartYear
-                    : 'Logs grouped per ' . htmlspecialchars($activityChartPeriod));
-            $chartClass = 'activity-bar-chart-' . htmlspecialchars($activityChartPeriod);
-            $filterColor = $chartColors[ucwords(str_replace('_', ' ', $activity_filter))] ?? 'linear-gradient(180deg, #ff4757 0%, #c0392b 100%)';
-            $filterDotColor = $chartDotColors[ucwords(str_replace('_', ' ', $activity_filter))] ?? '#ff4757';
-            ?>
-            <div class="activity-bar-chart <?php echo $chartClass; ?>" aria-label="Activity log bar chart">
-                <div class="activity-bar-chart-header">
-                    <div>
-                        <h3><?php echo htmlspecialchars($chartTitle); ?></h3>
-                        <span><?php echo htmlspecialchars($chartSubtitle); ?></span>
+                <div class="activity-bar-chart <?php echo $auditChartClass; ?>" aria-label="Sales vs Purchase Orders bar chart">
+                    <div class="activity-bar-chart-header">
+                        <div>
+                            <h3><i class="fas fa-chart-column" style="color:#3498db; margin-right:6px;"></i> <?php echo $Role === 'INVENTORY_STAFF' ? 'Purchase Orders &amp; RTVs' : ($Role === 'CASHIER' ? 'Sales &amp; Exchanges' : 'Sales vs Purchase Orders'); ?></h3>
+                            <span><?php echo $auditChartSubtitle; ?></span>
+                        </div>
+                        <div class="activity-bar-chart-total">
+                            <span class="total-num"><?php echo number_format($auditChartGrandA); ?></span>
+                            <span class="total-lbl">Total</span>
+                        </div>
                     </div>
-                    <div class="activity-bar-chart-total">
-                        <span class="total-num"><?php echo number_format($chartTotal); ?></span>
-                        <span class="total-lbl">Total Logs</span>
-                    </div>
-                </div>
-
-                <!-- Top Color Legend -->
-                <div class="activity-bar-legend">
-                    <?php if ($activity_filter === 'all'): ?>
-                        <?php $activityColors = ['Sales Transactions' => '#2ecc71', 'Exchanges' => '#9b59b6', 'Returns' => '#f1c40f', 'Purchase Orders' => '#3498db', 'Stock Adjustments' => '#e67e22', 'Return to Vendor' => '#e74c3c', 'Cart Logs' => '#34495e']; ?>
-                        <?php foreach ($activityColors as $legLabel => $legColor): ?>
+                    <div class="activity-bar-legend">
+                        <?php foreach ($auditChartTotalsA as $alLabel => $alCount): ?>
                             <div class="legend-item">
-                                <span class="legend-dot" style="background: <?php echo $legColor; ?> !important;"></span>
-                                <span><?php echo htmlspecialchars($legLabel); ?></span>
-                                <span class="legend-count">(<?php echo number_format($seriesTotals[$legLabel] ?? 0); ?>)</span>
+                                <span class="legend-dot" style="background:<?php echo $auditColorsA[$alLabel]; ?> !important;"></span>
+                                <span><?php echo $alLabel; ?></span>
+                                <span class="legend-count">(<?php echo number_format($alCount); ?>)</span>
                             </div>
                         <?php endforeach; ?>
-                    <?php else: ?>
-                        <div class="legend-item">
-                            <span class="legend-dot" style="background: <?php echo $filterDotColor; ?> !important;"></span>
-                            <span><?php echo htmlspecialchars($chartTitle); ?></span>
-                            <span class="legend-count">(<?php echo number_format($chartTotal); ?>)</span>
-                        </div>
-                    <?php endif; ?>
-                </div>
-
-                <div class="activity-bar-chart-plot">
-                    <?php if ($activity_filter === 'all'): ?>
-                        <?php foreach ($activityChartData as $pKey => $subArr): ?>
-                            <div class="activity-bar-group"
-                                title="<?php echo htmlspecialchars($activityChartPeriod . ' ' . $pKey); ?>">
+                    </div>
+                    <div class="activity-bar-chart-plot">
+                        <?php foreach ($auditChartDataA as $pk => $series): ?>
+                            <div class="activity-bar-group" title="<?php echo htmlspecialchars($auditBarTitles[$pk] ?? $pk); ?>">
                                 <div class="activity-bar-cluster">
-                                    <?php $activityColors = ['Sales Transactions' => '#2ecc71', 'Exchanges' => '#9b59b6', 'Returns' => '#f1c40f', 'Purchase Orders' => '#3498db', 'Stock Adjustments' => '#e67e22', 'Return to Vendor' => '#e74c3c', 'Cart Logs' => '#34495e']; ?>
-                                    <?php foreach ($activityColors as $actLabel => $actColor): ?>
-                                        <?php $cnt = (int) ($subArr[$actLabel] ?? 0); ?>
-                                        <div class="activity-bar-item" data-zero="<?php echo $cnt === 0 ? '1' : '0'; ?>"
-                                            title="<?php echo htmlspecialchars($pKey . ' - ' . $actLabel . ': ' . number_format($cnt)); ?>">
-                                            <div class="activity-bar-value"><?php echo $cnt > 0 ? number_format($cnt) : ''; ?></div>
+                                    <?php foreach ($series as $alLabel => $alCount): $alC = (int) $alCount; ?>
+                                        <div class="activity-bar-item" data-zero="<?php echo $alC === 0 ? '1' : '0'; ?>" title="<?php echo htmlspecialchars(($auditBarTitles[$pk] ?? $pk) . ': ' . $alLabel . ' = ' . number_format($alC)); ?>">
                                             <div class="activity-bar-track">
-                                                <div class="activity-bar-fill"
-                                                    style="height: <?php echo max(3, ($cnt / $chartMax) * 100); ?>%; background: <?php echo $actColor; ?> !important;">
-                                                </div>
+                                                <div class="activity-bar-fill" style="height:<?php echo number_format(max(3, ($alC / $auditChartMaxA) * 100), 1); ?>%; background:<?php echo $auditGradA[$alLabel]; ?>;"></div>
+                                                <div class="activity-bar-value" style="bottom:calc(<?php echo number_format(max(3, ($alC / $auditChartMaxA) * 100), 1); ?>% + 4px);"><?php echo number_format($alC); ?></div>
                                             </div>
                                         </div>
                                     <?php endforeach; ?>
                                 </div>
-                                <div class="activity-bar-label"><?php echo htmlspecialchars($pKey); ?></div>
+                                <div class="activity-bar-label"><?php echo htmlspecialchars($auditPeriodLabels[$pk] ?? $pk); ?><?php if (isset($auditPeriodRanges[$pk])): ?><span class="activity-bar-sublabel"><?php echo htmlspecialchars($auditPeriodRanges[$pk]); ?></span><?php endif; ?></div>
                             </div>
                         <?php endforeach; ?>
-                    <?php else: ?>
-                        <?php foreach ($activityChartData as $pKey => $count): ?>
-                            <?php $cnt = (int) $count; ?>
-                            <div class="activity-bar-item" data-zero="<?php echo $cnt === 0 ? '1' : '0'; ?>"
-                                title="<?php echo htmlspecialchars($pKey . ': ' . number_format($cnt)); ?>">
-                            <div class="activity-bar-value"><?php echo $cnt > 0 ? number_format($cnt) : ''; ?></div>
-                            <div class="activity-bar-track">
-                                <div class="activity-bar-fill"
-                                    style="height: <?php echo max(3, ($cnt / $chartMax) * 100); ?>%; background: <?php echo $filterColor; ?> !important;">
-                                </div>
-                            </div>
-                            <div class="activity-bar-label"><?php echo htmlspecialchars($pKey); ?></div>
+                    </div>
+                </div>
+
+                <div class="activity-bar-chart <?php echo $auditChartClass; ?>" aria-label="Sales, Exchanges, Returns, Voided and Cancelled bar chart">
+                    <div class="activity-bar-chart-header">
+                        <div>
+                            <h3><i class="fas fa-chart-column" style="color:<?php echo $Role === 'CASHIER' ? '#2ecc71' : '#9b59b6'; ?>; margin-right:6px;"></i>
+                                <?php echo match ($Role) {
+                                    'INVENTORY_STAFF' => 'Stock Adjustments',
+                                    'CASHIER' => 'Sales, Exchanges, Returns, Voided &amp; Cancelled',
+                                    default => 'Sales, Exchanges, Returns, Voided &amp; Cancelled',
+                                }; ?></h3>
+                            <span><?php echo $auditChartSubtitle; ?></span>
                         </div>
-                    <?php endforeach; ?>
+                        <div class="activity-bar-chart-total">
+                            <span class="total-num"><?php echo number_format($auditChartGrandB); ?></span>
+                            <span class="total-lbl">Total</span>
+                        </div>
+                    </div>
+                    <div class="activity-bar-legend">
+                        <?php foreach ($auditChartTotalsB as $alLabel => $alCount): ?>
+                            <div class="legend-item">
+                                <span class="legend-dot" style="background:<?php echo $auditColorsB[$alLabel]; ?> !important;"></span>
+                                <span><?php echo $alLabel; ?></span>
+                                <span class="legend-count">(<?php echo number_format($alCount); ?>)</span>
+                            </div>
+                        <?php endforeach; ?>
+                    </div>
+                    <div class="activity-bar-chart-plot">
+                        <?php foreach ($auditChartDataB as $pk => $series): ?>
+                            <div class="activity-bar-group" title="<?php echo htmlspecialchars($auditBarTitles[$pk] ?? $pk); ?>">
+                                <div class="activity-bar-cluster">
+                                    <?php foreach ($series as $alLabel => $alCount): $alC = (int) $alCount; ?>
+                                        <div class="activity-bar-item" data-zero="<?php echo $alC === 0 ? '1' : '0'; ?>" title="<?php echo htmlspecialchars(($auditBarTitles[$pk] ?? $pk) . ': ' . $alLabel . ' = ' . number_format($alC)); ?>">
+                                            <div class="activity-bar-track">
+                                                <div class="activity-bar-fill" style="height:<?php echo number_format(max(3, ($alC / $auditChartMaxB) * 100), 1); ?>%; background:<?php echo $auditGradB[$alLabel]; ?>;"></div>
+                                                <div class="activity-bar-value" style="bottom:calc(<?php echo number_format(max(3, ($alC / $auditChartMaxB) * 100), 1); ?>% + 4px);"><?php echo number_format($alC); ?></div>
+                                            </div>
+                                        </div>
+                                    <?php endforeach; ?>
+                                </div>
+                                <div class="activity-bar-label"><?php echo htmlspecialchars($auditPeriodLabels[$pk] ?? $pk); ?><?php if (isset($auditPeriodRanges[$pk])): ?><span class="activity-bar-sublabel"><?php echo htmlspecialchars($auditPeriodRanges[$pk]); ?></span><?php endif; ?></div>
+                            </div>
+                        <?php endforeach; ?>
+                    </div>
+                </div>
+
+            </div>
+
+            <?php if (!empty($isSalesActivityView)): ?>
+                <!-- Sales-only insight: Top Selling Products graph + ADMIN-only money boxes.
+                     Rendered only when the Record Category (Activity Type) filter is Sales.
+                     Existing charts, summary and table above/below are untouched. -->
+                <style>
+                    .sales-top-card { margin-bottom: 18px; }
+                    .sales-top-bars { display: flex; flex-direction: column; gap: 12px; margin-top: 6px; }
+                    .sales-top-row { display: grid; grid-template-columns: 30px minmax(160px, 260px) 1fr auto; gap: 12px; align-items: center; }
+                    .sales-top-rank { width: 28px; height: 28px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 0.8rem; color: #fff; background: linear-gradient(180deg, #2ecc71 0%, #27ae60 100%); }
+                    .sales-top-name { font-weight: 700; font-size: 0.85rem; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+                    .sales-top-sub { font-size: 0.72rem; color: var(--text-secondary); font-weight: 400; }
+                    .sales-top-track { height: 22px; background: var(--bg-primary); border: 1px solid var(--border-color); border-radius: 11px; overflow: hidden; position: relative; }
+                    .sales-top-fill { height: 100%; border-radius: 11px; background: linear-gradient(90deg, #2ecc71 0%, #27ae60 100%); transition: width 0.3s ease; }
+                    .sales-top-qty { font-weight: 800; font-size: 0.9rem; color: var(--text-primary); white-space: nowrap; text-align: right; }
+                    .sales-top-qty small { display: block; font-weight: 600; font-size: 0.7rem; color: var(--text-secondary); }
+                    .sales-top-empty { padding: 18px; text-align: center; color: var(--text-secondary); font-size: 0.85rem; }
+                    @media (max-width: 700px) {
+                        .sales-top-row { grid-template-columns: 30px 1fr auto; }
+                        .sales-top-track { grid-column: 2 / 4; }
+                    }
+                </style>
+
+                <?php if ($Role === 'ADMIN'): ?>
+                    <div class="summary-grid">
+                        <div class="summary-box revenue" title="Total Sales Revenue">
+                            <h4>Total Sales</h4>
+                            <div class="value">₱<?php echo number_format($salesTopTotalRevenue, 2); ?></div>
+                        </div>
+                        <div class="summary-box profit" title="Total Sales Profit">
+                            <h4>Total Profit</h4>
+                            <div class="value">₱<?php echo number_format($salesTopTotalProfit, 2); ?></div>
+                        </div>
+                    </div>
                 <?php endif; ?>
-            </div>
-        </div>
-    <?php endif; ?>
 
-        <?php if ($report_type === 'audit_logs'): ?>
-            <!-- Audit Log Filter Bar -->
-            <div class="card no-print activity-filter-card">
-                <form method="GET" class="activity-filter-form" id="auditFilterForm">
-                    <input type="hidden" name="report_type" value="audit_logs">
-                    <div>
-                        <label>DATE FROM</label>
-                        <input type="text" name="date_from" class="date-picker" placeholder="dd/mm/yyyy"
-                            value="<?php echo htmlspecialchars($date_from); ?>">
+                <div class="activity-bar-chart sales-top-card" aria-label="Top selling products chart">
+                    <div class="activity-bar-chart-header">
+                        <div>
+                            <h3><i class="fas fa-trophy" style="color:#f1c40f; margin-right:6px;"></i> Top Selling Products</h3>
+                            <span><?php echo htmlspecialchars($salesTopSubtitle); ?><?php echo $isAuditLogScoped ? ' · my sales' : ''; ?></span>
+                        </div>
+                        <div class="activity-bar-chart-total">
+                            <span class="total-num"><?php echo number_format($salesTopTotalUnits); ?></span>
+                            <span class="total-lbl">Units Sold</span>
+                        </div>
                     </div>
-                    <div>
-                        <label>DATE TO</label>
-                        <input type="text" name="date_to" class="date-picker" placeholder="dd/mm/yyyy"
-                            max="<?php echo date('Y-m-d'); ?>" value="<?php echo htmlspecialchars($date_to); ?>">
-                    </div>
-
-                    <div class="filter-actions" style="justify-content:flex-end; gap:6px;">
-                        <button type="submit" class="btn btn-primary"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px;">
-                            <i class="fas fa-filter"></i> Apply Filter
-                        </button>
-                        <a href="reports.php?report_type=audit_logs" class="btn btn-secondary report-action-btn"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px; text-decoration:none; border:none; margin:0;">
-                            <i class="fas fa-undo"></i> Clear Filters
-                        </a>
-                        <button type="button" class="print-btn"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px; border:none; margin:0;">
-                            <i class="fas fa-print"></i> Print Report
-                        </button>
-                        <button type="button" class="excel-btn"
-                            style="height:32px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px; border:none; margin:0;">
-                            <i class="fas fa-file-excel"></i> Export to Excel
-                        </button>
-                    </div>
-                </form>
-            </div>
+                    <?php if (!empty($salesTopProducts)): ?>
+                        <div class="sales-top-bars">
+                            <?php $salesTopRank = 1; ?>
+                            <?php foreach ($salesTopProducts as $stp): ?>
+                                <?php
+                                $stpUnits = (int) ($stp['Units_Sold'] ?? 0);
+                                $stpWidth = $salesTopMaxUnits > 0 ? max(2, ($stpUnits / $salesTopMaxUnits) * 100) : 2;
+                                $stpLabel = trim((string) ($stp['Brand'] ?? '')) !== ''
+                                    ? trim((string) ($stp['Brand'] ?? '')) . ' — ' . trim((string) ($stp['Product_Name'] ?? ''))
+                                    : trim((string) ($stp['Product_Name'] ?? ''));
+                                ?>
+                                <div class="sales-top-row" title="<?php echo htmlspecialchars($stpLabel . ': ' . number_format($stpUnits) . ' sold · ₱' . number_format((float) ($stp['Revenue'] ?? 0), 2) . ' revenue'); ?>">
+                                    <div class="sales-top-rank"><?php echo $salesTopRank++; ?></div>
+                                    <div>
+                                        <div class="sales-top-name"><?php echo htmlspecialchars($stpLabel); ?></div>
+                                        <div class="sales-top-sub"><?php echo number_format((int) ($stp['Txn_Count'] ?? 0)); ?> transaction(s)</div>
+                                    </div>
+                                    <div class="sales-top-track">
+                                        <div class="sales-top-fill" style="width:<?php echo number_format($stpWidth, 1); ?>%;"></div>
+                                    </div>
+                                    <div class="sales-top-qty"><?php echo number_format($stpUnits); ?> <small>sold · ₱<?php echo number_format((float) ($stp['Revenue'] ?? 0), 2); ?></small></div>
+                                </div>
+                            <?php endforeach; ?>
+                        </div>
+                    <?php else: ?>
+                        <div class="sales-top-empty">No completed sales found for the selected period.</div>
+                    <?php endif; ?>
+                </div>
+            <?php endif; ?>
         <?php endif; ?>
 
 
 
-        <div class="card">
-            <?php if ($report_type === 'stock_performance'): ?>
-                <?php
-                $hFilter = $health_filter ?? 'all';
-                $currGet = $_GET;
-                unset($currGet['health_filter'], $currGet['p']);
-                $baseQuery = http_build_query($currGet);
-                $allUrl = 'reports.php?' . ($baseQuery ? $baseQuery . '&' : '') . 'health_filter=all';
-                $slowUrl = 'reports.php?' . ($baseQuery ? $baseQuery . '&' : '') . 'health_filter=slow';
-                $fastUrl = 'reports.php?' . ($baseQuery ? $baseQuery . '&' : '') . 'health_filter=fast';
-                ?>
-                <div class="no-print"
-                    style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:15px; padding-bottom:12px; border-bottom:1px solid var(--border-color);">
-                    <!-- Inventory Health Category Filter Buttons -->
-                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                        <span
-                            style="font-weight:700; font-size:0.85rem; color:var(--text-secondary); text-transform:uppercase; letter-spacing:0.04em; margin-right:4px;">
-                            <i class="fas fa-heart-pulse" style="color:var(--accent-primary);"></i> Health Filter:
-                        </span>
-                        <a href="<?php echo htmlspecialchars($allUrl); ?>"
-                            class="btn <?php echo $hFilter === 'all' ? 'btn-primary' : 'btn-secondary'; ?>"
-                            style="height:32px; padding:0 12px; font-size:12px; font-weight:700; display:inline-flex; align-items:center; gap:6px; border-radius:20px; text-decoration:none;">
-                            <i class="fas fa-boxes"></i> All Items <span class="badge"
-                                style="background:rgba(255,255,255,0.2); padding:2px 6px; border-radius:10px; font-size:11px;"><?php echo $healthCounts['all'] ?? 0; ?></span>
-                        </a>
-                        <a href="<?php echo htmlspecialchars($slowUrl); ?>"
-                            class="btn <?php echo $hFilter === 'slow' ? 'btn-warning' : 'btn-secondary'; ?>"
-                            style="height:32px; padding:0 12px; font-size:12px; font-weight:700; display:inline-flex; align-items:center; gap:6px; border-radius:20px; text-decoration:none; <?php echo $hFilter === 'slow' ? 'background:#e67e22; color:#fff; border-color:#e67e22;' : ''; ?>">
-                            <i class="fas fa-arrow-trend-down"></i> Slow Moving Items <span class="badge"
-                                style="background:rgba(255,255,255,0.2); padding:2px 6px; border-radius:10px; font-size:11px;"><?php echo $healthCounts['slow'] ?? 0; ?></span>
-                        </a>
-                        <a href="<?php echo htmlspecialchars($fastUrl); ?>"
-                            class="btn <?php echo $hFilter === 'fast' ? 'btn-success' : 'btn-secondary'; ?>"
-                            style="height:32px; padding:0 12px; font-size:12px; font-weight:700; display:inline-flex; align-items:center; gap:6px; border-radius:20px; text-decoration:none; <?php echo $hFilter === 'fast' ? 'background:#27ae60; color:#fff; border-color:#27ae60;' : ''; ?>">
-                            <i class="fas fa-bolt"></i> Fast Moving Items <span class="badge"
-                                style="background:rgba(255,255,255,0.2); padding:2px 6px; border-radius:10px; font-size:11px;"><?php echo $healthCounts['fast'] ?? 0; ?></span>
-                        </a>
-                    </div>
-                </div>
-            <?php endif; ?>
-
-            <?php if ($report_type === 'stock_movement'): ?>
+        <div class="card report-table-card">
+            <?php if ($report_type === 'stock_movement' && ($sm_view ?? 'movement') !== 'catalog'): ?>
                 <div class="no-print"
                     style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px; padding-bottom:12px; border-bottom:1px solid var(--border-color);">
                     <div
                         style="font-weight:700; font-size:0.95rem; color:var(--text-primary); display:flex; align-items:center; gap:8px;">
                         <i class="fas fa-boxes" style="color:var(--accent-primary);"></i>
                         <span>Inventory Movement by Product &amp; Variant</span>
-                        <span style="font-size:0.8rem; font-weight:400; color:var(--text-secondary);">(Hierarchical
-                            View)</span>
+
                     </div>
                     <div style="display:flex; gap:8px;">
                         <button type="button" class="btn btn-sm btn-secondary" onclick="expandAllMovements()"
-                            style="font-size:0.8rem; padding:5px 12px; height:32px; border-radius:6px; display:inline-flex; align-items:center; gap:5px; border:none; cursor:pointer;">
+                            style="font-size:0.8rem; padding:5px 14px; height:32px; border-radius:20px; display:inline-flex; align-items:center; gap:5px; border:none; cursor:pointer;">
                             <i class="fas fa-expand-alt"></i> Expand All
                         </button>
                         <button type="button" class="btn btn-sm btn-secondary" onclick="collapseAllMovements()"
-                            style="font-size:0.8rem; padding:5px 12px; height:32px; border-radius:6px; display:inline-flex; align-items:center; gap:5px; border:none; cursor:pointer;">
+                            style="font-size:0.8rem; padding:5px 14px; height:32px; border-radius:20px; display:inline-flex; align-items:center; gap:5px; border:none; cursor:pointer;">
                             <i class="fas fa-compress-alt"></i> Collapse All
                         </button>
                     </div>
                 </div>
             <?php endif; ?>
 
-            <?php if (count($reportData) > 0): ?>
-                <?php
-                $isGroupedActivities = ($report_type === 'activity_logs' && ($activity_filter ?? 'all') === 'all');
-                $groups = $isGroupedActivities ? $reportData : [['label' => '', 'rows' => $reportData, 'filter' => $activity_filter]];
+            <?php if ($report_type === 'stock_movement'): ?>
+                <style>
+                    /* Inventory Movement readability: body text at the 0.9rem scale
+                       used by report tables elsewhere on this page (e.g. modals),
+                       headers match other table headers. Screen only, so print
+                       sizing is untouched. Scoped to .movement-table. */
+                    @media screen {
+                        .movement-table thead th { font-size: 0.7rem !important; }
+                        .movement-table tbody td { font-size: 0.9rem !important; line-height: 1.5 !important; }
+                        .movement-table tbody tr.parent-entry-row td,
+                        .movement-table tbody tr.parent-entry-row td * { font-size: 0.95rem !important; line-height: 1.5 !important; }
+                        .movement-table tbody tr.child-movement-row td,
+                        .movement-table tbody tr.child-movement-row td * { font-size: 0.85rem !important; line-height: 1.5 !important; }
+                        .movement-table tbody tr.child-movement-header td,
+                        .movement-table tbody tr.child-movement-header td * { font-size: 0.75rem !important; }
+                    }
+                </style>
+            <?php endif; ?>
 
-                if ($isGroupedActivities) {
-                    $groups = [];
-                    foreach ($reportData as $label => $rows) {
-                        if (count($rows) === 0)
-                            continue;
-
-                        $fakeAf = 'all';
-                        // map $label to $fakeAf
-                        if ($label === 'Purchase Order Logs')
-                            $fakeAf = 'purchase_orders';
-                        elseif ($label === 'Sales Transaction Logs')
-                            $fakeAf = 'sales';
-                        elseif ($label === 'Stock Adjustment Logs' || $label === 'Adjustment Product Logs')
-                            $fakeAf = 'stock_adjustment';
-                        elseif ($label === 'Return' || $label === 'Returned')
-                            $fakeAf = 'returned';
-                        elseif ($label === 'Exchange')
-                            $fakeAf = 'exchange';
-                        elseif ($label === 'Return to Vendor (RTV)')
-                            $fakeAf = 'return to vendor';
-                        elseif ($label === 'Cart Logs')
-                            $fakeAf = 'void_items';
-
-                        $groups[] = ['label' => $label, 'rows' => $rows, 'filter' => $fakeAf];
+            <?php
+                $uniqueLogIds = [];
+                foreach ($reportData as $r) {
+                    $k = $r['Entry_ID'] ?? ($r['Activity_ID'] ?? ($r['Activity_Number'] ?? ($r['Reference_Number'] ?? ($r['Sale_ID'] ?? null))));
+                    if ($k !== null && $k !== '') {
+                        $uniqueLogIds[$k] = true;
+                    } else {
+                        $uniqueLogIds[spl_object_hash((object) $r)] = true;
                     }
                 }
-                
-                // For grouped activities, show all groups
+                $groups = !empty($reportData) ? [['label' => '', 'rows' => $reportData, 'filter' => $activity_filter ?? 'all', 'unique_count' => count($uniqueLogIds)]] : [];
                 $displayGroups = $groups;
-                ?>
+            ?>
 
-                <?php if ($isGroupedActivities && count($reportData) > 0): ?>
-                    <style>
-                        .print-visual-summary {
-                            display: block;
-                            margin-bottom: 24px;
-                            page-break-inside: avoid;
-                            break-inside: avoid;
-                        }
-
-                        @media print {
-                            .print-visual-summary {
-                                display: block !important;
-                                visibility: visible !important;
-                                margin-bottom: 24px !important;
-                                page-break-inside: avoid !important;
-                                break-inside: avoid !important;
-                            }
-
-                            /* Prevent tables from breaking abruptly in print */
-                            .report-table-wrapper {
-                                page-break-inside: avoid;
-                                margin-bottom: 40px !important;
-                            }
-
-                            .print-visual-summary .chart-segment {
-                                -webkit-print-color-adjust: exact !important;
-                                print-color-adjust: exact !important;
-                                color-adjust: exact !important;
-                                height: 100% !important;
-                            }
-
-                            .print-visual-summary .legend-dot {
-                                -webkit-print-color-adjust: exact !important;
-                                print-color-adjust: exact !important;
-                                color-adjust: exact !important;
-                                display: inline-block !important;
-                            }
-
-                            .print-visual-summary h3,
-                            .print-visual-summary div,
-                            .print-visual-summary span {
-                                color: #000000 !important;
-                            }
-                        }
-                    </style>
-                    <div class="print-visual-summary">
-                        <h3 style="margin-bottom: 12px; font-weight: 700; font-size: 1.1rem; color: var(--text-primary);">
-                            Activity Breakdown Analytics</h3>
-                        <div
-                            style="width: 100%; height: 24px; display: flex; border-radius: 4px; overflow: hidden; background: #2c3e50; border: 1px solid rgba(255,255,255,0.1);">
-                            <?php
-                            $groupColors = [
-                                'Purchase Order Logs' => '#3498db',
-                                'Purchase Orders' => '#3498db',
-                                'Sales Transaction Logs' => '#2ecc71',
-                                'Sales Transactions' => '#2ecc71',
-                                'Sales' => '#2ecc71',
-                                'Stock Adjustment Logs' => '#e67e22',
-                                'Adjustment Product Logs' => '#e67e22',
-                                'Stock Adjustment' => '#e67e22',
-                                'Return' => '#f1c40f',
-                                'Returned' => '#f1c40f',
-                                'Returns' => '#f1c40f',
-                                'Exchange' => '#9b59b6',
-                                'Exchanges' => '#9b59b6',
-                                'Return to Vendor (RTV)' => '#e74c3c',
-                                'Return to Vendor' => '#e74c3c',
-                                'Return To Vendor' => '#e74c3c',
-                                'Void & Cancelled Transactions' => '#95a5a6',
-                                'Cart Logs' => '#34495e',
-                                'Void Items' => '#34495e',
-                            ];
-                            
-                            $grandTotal = 0;
-                            foreach ($displayGroups as $g) {
-                                $grandTotal += count($g['rows']);
-                            }
-
-                            foreach ($displayGroups as $g):
-                                $count = count($g['rows']);
-                                if ($count > 0 && $grandTotal > 0):
-                                    $pct = ($count / $grandTotal) * 100;
-                                    $bgColor = $groupColors[$g['label']] ?? '#7f8c8d';
-                                    ?>
-                                    <div class="chart-segment"
-                                        style="width: <?php echo $pct; ?>%; background: <?php echo $bgColor; ?> !important; border-right: 1px solid rgba(0,0,0,0.2);">
-                                    </div>
-                                    <?php
-                                endif;
-                            endforeach;
-                            ?>
-                        </div>
-                        <div style="display: flex; flex-wrap: wrap; gap: 15px; margin-top: 12px;">
-                            <?php foreach ($displayGroups as $g):
-                                $count = count($g['rows']);
-                                if ($count > 0):
-                                    $bgColor = $groupColors[$g['label']] ?? '#7f8c8d';
-                                    ?>
-                                    <div
-                                        style="display: flex; align-items: center; font-size: 0.8rem; color: var(--text-primary); font-weight: 600;">
-                                        <span class="legend-dot"
-                                            style="display:inline-block; width: 10px; height: 10px; border-radius: 50%; background: <?php echo $bgColor; ?> !important; margin-right: 6px;"></span>
-                                        <?php echo htmlspecialchars($g['label']) . ' (' . $count . ')'; ?>
-                                    </div>
-                                    <?php
-                                endif;
-                            endforeach;
-                            ?>
-                        </div>
-                    </div>
-                <?php endif; ?>
+            <?php if (!empty($displayGroups)): ?>
 
                 <?php foreach ($displayGroups as $group): ?>
                     <?php
-                    if ($isGroupedActivities) {
-                        $activity_filter = $group['filter'];
-                        // Print Section Label Header
-                        echo '<h4 style="margin: 20px 0 10px 0; color: var(--text-primary); font-weight:600; padding: 10px 14px; background: var(--bg-card); border-radius: 8px; border: 1px solid var(--border-color);">' . htmlspecialchars($group['label']) . ' <span style="font-size:0.8em; color:var(--text-secondary); margin-left:10px;">(' . count($group['rows']) . ' Logs)</span></h4>';
-                    }
                     ?>
-                    <div class="report-table-wrapper"
-                        style="<?php echo ($report_type === 'stock_movement' || $report_type === 'stock_performance') ? '' : 'overflow-x: auto;'; ?><?php echo $isGroupedActivities ? 'margin-bottom:30px;' : ''; ?>">
-                        <table <?php echo $isGroupedActivities ? '' : 'id="reportTable"'; ?>
-                            class="report-table<?php echo $report_type === 'stock_performance' ? ' health-report-table' : ''; ?>"
-                            style="<?php echo ($report_type === 'stock_movement' || $report_type === 'stock_performance') ? 'table-layout:fixed; width:100%;' : ''; ?>">
+                    <div class="report-table-wrapper<?php echo $report_type === 'stock_performance' ? ' health-report-table-wrapper' : ''; ?>"
+                        style="overflow-x: auto; -webkit-overflow-scrolling: touch; width: 100%; max-width: 100%;">
+                        <table id="reportTable"
+                            class="report-table<?php echo $report_type === 'stock_performance' ? ' health-report-table' : ''; ?><?php echo $report_type === 'stock_movement' ? ' movement-table' : ''; ?>"
+                            style="<?php echo ($report_type === 'stock_movement' && ($sm_view ?? 'movement') !== 'catalog') ? 'table-layout:fixed; width:100%;' : 'width:100%; min-width:850px;'; ?>">
                             <thead>
                                 <tr>
                                     <?php
@@ -6314,34 +8241,17 @@ WHERE ($date_cond)
                                             break;
 
                                         case 'audit_logs':
-                                            echo '<th>Date</th><th>Total Items</th><th>Total Variance</th><th>Initiated By</th><th>Status</th><th class="no-print">Actions</th>';
+                                            echo '<th>Date/Time</th><th>User</th><th>User Type</th><th>Activity</th><th>Details</th><th class="no-print">Actions</th>';
                                             break;
-                                        // COLUMNS FOR ACTIVITY LOGS BASED ON FILTER
-                                        case 'activity_logs':
-                                            // Choose table columns based on the active activity filter
-                                            $af = ($activity_filter ?? 'all');
-                                            if ($af === 'void_items') {
-                                                echo '<th>Date</th><th>Type</th><th>Brand</th><th>Product</th><th>Processed By</th><th>Source</th>';
-                                            } elseif ($af === 'returned') {
-                                                echo '<th>Date</th><th>Type</th><th>Activity #</th><th>Trans #</th><th>Brand</th><th>Product</th><th>SKU</th><th>Variant</th><th>Returned Value</th><th>Prev. Stock</th><th>New Stock</th><th>Processed By</th><th>Status</th>';
-                                            } elseif ($af === 'return to vendor') {
-                                                echo '<th>Date</th><th>Type</th><th>Activity #</th><th>Brand</th><th>Product</th><th>SKU</th><th>Variant</th><th>Cost Price</th><th>Quantity</th><th>Total Amount</th><th>Processed By</th><th>Status</th><th>Source</th>';
-                                            } elseif ($af === 'exchange') {
-                                                echo '<th>Date</th><th>Type</th><th>Activity #</th><th>Trans #</th><th>Brand</th><th>Product</th><th>SKU</th><th>Variant</th><th>Exchange Diff</th><th>Prev. Stock</th><th>New Stock</th><th>Processed By</th><th>Status</th>';
-                                            } elseif ($af === 'sales') {
-                                                echo '<th>Date</th><th>Trans #</th><th>Brand</th><th>Product</th><th>SKU</th><th>Variant</th><th>Qty</th><th>Selling Price</th><th>Discount</th><th>Total Amount</th><th>Processed By</th><th>Payment</th><th>Status</th>';
-                                            } elseif ($af === 'purchase_orders') {
-                                                echo '<th>Date</th><th>Type</th><th>Activity #</th><th>Brand</th><th>Product</th><th>SKU</th><th>Variant</th><th>Qty Ordered</th><th>Qty Received</th><th>Selling Price</th><th>Cost Price</th><th>Prev. Stock</th><th>New Stock</th><th>Processed By</th><th>Status</th><th>Source</th>';
-                                            } elseif ($af === 'stock_adjustment') {
-                                                echo '<th>Date</th><th>Type</th><th>Activity #</th><th>Brand</th><th>Product</th><th>SKU</th><th>Variant</th><th>Qty Change</th><th>Prev. Stock</th><th>New Stock</th><th>Processed By</th><th>Status</th><th>Source</th>';
-                                            } else {
-                                                echo '<th>Date</th><th>Type</th><th>Activity #</th><th>Status</th><th>Brand</th><th>Product</th><th>SKU</th><th>Variant</th><th>Qty Ordered</th><th>Prev. Stock</th><th>New Stock</th><th>Processed By</th><th>Source</th>';
-                                            }
+                                        case 'daily_audit':
+                                            echo '<th>Audit Date</th><th>Initiator / User</th><th style="text-align:center;">Total Items</th><th style="text-align:center;">Total Variance</th><th class="no-print" style="text-align:center;">Actions</th>';
                                             break;
-
-
                                         case 'stock_movement':
-                                            echo '<th class="no-print" style="width:36px; text-align:center;"></th><th>PRODUCT / PRODUCT VARIANT</th><th style="width:13%;">SKU</th><th style="width:13%;">SIZE &amp; COLOR</th><th style="text-align:center; width:9%;">STOCK</th><th style="text-align:center; width:7%;">IN (+)</th><th style="text-align:center; width:7%;">OUT (−)</th>';
+                                            if (($sm_view ?? 'movement') === 'catalog') {
+                                                echo '<th>Brand</th><th>Product Name</th><th>Category</th><th>Variants</th><th>Stock</th><th class="no-print" style="text-align:center;">Actions</th>';
+                                                break;
+                                            }
+                                            echo '<th class="no-print" style="width:36px; text-align:center;"></th><th>PRODUCT / PRODUCT VARIANT</th><th style="width:13%;">SKU</th><th style="width:13%;">SIZE &amp; COLOR</th><th style="text-align:center; width:8%;">STOCK</th><th style="text-align:center; width:7%;">IN (+)</th><th style="text-align:center; width:7%;">OUT (-)</th>';
                                             break;
 
 
@@ -6403,11 +8313,30 @@ WHERE ($date_cond)
                                         if ($previous_day !== $current_day) {
                                             $previous_day = $current_day;
                                             $day_label = date('F j, Y', strtotime($row['Sale_Date']));
-                                            echo '<tr class="day-group-row" style="background:#161d27;">
-                                                <td colspan="8" style="font-weight:700; letter-spacing:0.04em; color:#dfe6f3; padding:10px 12px;">
+                                            echo '<tr class="day-group-row">
+                                                <td colspan="8" style="font-weight:700; letter-spacing:0.04em; color:var(--text-primary); padding:10px 12px;">
                                                     <i class="fas fa-calendar-day" style="margin-right:8px;"></i>' . htmlspecialchars($day_label) . '
                                                 </td>
                                               </tr>';
+                                        }
+                                    }
+
+                                    if ($report_type === 'audit_logs') {
+                                        $logDayRaw = trim((string) ($row['Event_Date'] ?? ''));
+                                        $logDayTs = ($logDayRaw !== '') ? strtotime($logDayRaw) : false;
+                                        $auditDayKey = ($logDayTs === false || $logDayTs <= 0 || (int) date('Y', $logDayTs) < 1000)
+                                            ? null
+                                            : date('Y-m-d', $logDayTs);
+                                        if ($previous_day !== $auditDayKey) {
+                                            $previous_day = $auditDayKey;
+                                            if ($auditDayKey !== null) {
+                                                $auditDayLabel = date('F j, Y', $logDayTs);
+                                                echo '<tr class="day-group-row">
+                                                    <td colspan="6" style="font-weight:700; letter-spacing:0.04em; color:var(--text-primary); padding:10px 12px;">
+                                                        <i class="fas fa-calendar-day" style="margin-right:8px;"></i>' . htmlspecialchars($auditDayLabel) . '
+                                                    </td>
+                                                  </tr>';
+                                            }
                                         }
                                     }
 
@@ -6479,10 +8408,7 @@ WHERE ($date_cond)
                                                 </td>
                                                 <td class="no-print">
                                                     <div class="action-buttons">
-                                                        <button class="btn btn-sm btn-info"
-                                                            onclick="viewSaleDetails(<?php echo $row['Sale_ID']; ?>)" title="View Details">
-                                                            <i class="fas fa-eye"></i> View Details
-                                                        </button>
+                                                        <button class="btn btn-sm btn-info" onclick="viewSaleDetails(<?php echo $row['Sale_ID']; ?>)" title="View Details"><svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M607.5-372.5Q660-425 660-500t-52.5-127.5Q555-680 480-680t-127.5 52.5Q300-575 300-500t52.5 127.5Q405-320 480-320t127.5-52.5Zm-204-51Q372-455 372-500t31.5-76.5Q435-608 480-608t76.5 31.5Q588-545 588-500t-31.5 76.5Q525-392 480-392t-76.5-31.5ZM214-281.5Q94-363 40-500q54-137 174-218.5T480-800q146 0 266 81.5T920-500q-54 137-174 218.5T480-200q-146 0-266-81.5ZM480-500Zm207.5 160.5Q782-399 832-500q-50-101-144.5-160.5T480-720q-113 0-207.5 59.5T128-500q50 101 144.5 160.5T480-280q113 0 207.5-59.5Z"/></svg></button>
                                                     </div>
                                                 </td>
                                             </tr>
@@ -6561,15 +8487,11 @@ WHERE ($date_cond)
                                                         <button type="button" class="btn btn-sm btn-secondary view-order-history-btn"
                                                             data-customer-id="<?php echo (int) $row['Customer_ID']; ?>"
                                                             data-customer-name="<?php echo htmlspecialchars($custFullName, ENT_QUOTES, 'UTF-8'); ?>"
-                                                            title="Order History">
-                                                            <i class="fas fa-history"></i>
-                                                        </button>
+                                                            title="Order History"><i class="fas fa-history"></i></button>
                                                         <button type="button" class="btn btn-sm btn-warning view-customer-reviews-btn"
                                                             data-customer-id="<?php echo (int) $row['Customer_ID']; ?>"
                                                             data-customer-name="<?php echo htmlspecialchars($custFullName, ENT_QUOTES, 'UTF-8'); ?>"
-                                                            title="Customer Reviews">
-                                                            <i class="fas fa-star"></i>
-                                                        </button>
+                                                            title="Customer Reviews"><i class="fas fa-star"></i></button>
                                                     </div>
                                                 </td>
                                             </tr>
@@ -6668,10 +8590,11 @@ WHERE ($date_cond)
                                             <tr>
                                                 <td>
                                                     <strong>
-                                                        <?php echo htmlspecialchars('PO-' . $row['PO_Number']); ?>
+                                                        <?php echo htmlspecialchars($row['PO_Number']); ?>
                                                     </strong>
                                                 </td>
-                                                <?php echo htmlspecialchars($row['Supplier_Name']); ?>
+                                                <td>
+                                                    <?php echo htmlspecialchars($row['Supplier_Name']); ?>
                                                 </td>
                                                 <td>
                                                     <?php echo date('M d, Y', strtotime($row['Order_Date'])); ?>
@@ -6806,39 +8729,495 @@ WHERE ($date_cond)
                                             break;
 
                                         case 'audit_logs':
-                                            $auditDateFormatted = date('M d, Y', strtotime($row['Audit_Date']));
-                                            $statusStr = $row['Status'] ?? 'PENDING';
-                                            $statusClass = strtolower($statusStr);
-                                            $varianceVal = (int) ($row['Total_Variance'] ?? 0);
-                                            $varianceBadgeClass = $varianceVal > 0 ? 'variance-pos' : ($varianceVal < 0 ? 'variance-neg' : 'variance-zero');
+                                            $eventDateTime = trim((string) ($row['Event_Date'] ?? ''));
+                                            $eventDateRawTs = ($eventDateTime !== '') ? strtotime($eventDateTime) : false;
+                                            if ($eventDateRawTs === false || $eventDateRawTs <= 0 || (int) date('Y', $eventDateRawTs) < 1000) {
+                                                $eventDateFormatted = '';
+                                            } else {
+                                                $eventDateFormatted = date('M d, Y h:i A', $eventDateRawTs);
+                                            }
+                                            $eventDateDisplay = $eventDateFormatted !== '' ? $eventDateFormatted : 'Date not recorded';
+                                            $activityType = strtoupper(trim($row['Activity_Type'] ?? 'UNKNOWN'));
+                                            $userName = htmlspecialchars($row['User_Name'] ?? 'Unknown');
+                                            $userRole = $row['User_Role'] ?? '';
+                                            $statusValue = trim((string) ($row['Status'] ?? ''));
+$transactionNumber = trim((string) ($row['Transaction_Number'] ?? ''));
+$activityNum = trim((string) ($row['Activity_Number'] ?? ''));
+$rawDetails = trim((string) ($row['Details'] ?? ''));
+$sourceTable = $row['Source_Table'] ?? '';
+$sourceId = (int) ($row['Source_ID'] ?? 0);
+$detailData = $row['details_data'] ?? [];
+                                            if ($activityType === 'EXCHANGE' && $rawDetails !== '' && $rawDetails[0] === '{') {
+                                                $rawDetails = formatExchangeNote($rawDetails);
+                                            }
+
+                                            /*
+                                             * Sales rows (online orders and walk-in sales alike) always
+                                             * report the fixed category "Sales" as the Activity. The
+                                             * specific order state is never the Activity; it belongs in
+                                             * Details, next to the transaction number:
+                                             *   Online Order #TRANS-20260918-0045 — Payment Verified
+                                             *   Walk-in Sale — Completed
+                                             * A sale whose event ended Voided/Cancelled is re-typed to
+                                             * VOIDED/CANCELLED further up, but it is still a sale, so it
+                                             * keeps the "Sales" activity and carries the state in Details.
+                                             * The two channel markers below are emitted only by SOURCE 3,
+                                             * so they reliably identify those sale rows; order-lifecycle
+                                             * actions from system_audit_logs are matched by action name.
+                                             */
+                                            $salesChannelMarkers = ['Online Order', 'Walk-in Sale'];
+                                            $isChannelMarkerRow = in_array($rawDetails, $salesChannelMarkers, true);
+
+                                            // Order-lifecycle actions from system_audit_logs are
+                                            // sales events too, so they share the 'Sales' activity.
+                                            $isOrderEventRow = array_key_exists($activityType, salesOrderEventActions());
+
+                                            $isSalesRow = $isChannelMarkerRow || $isOrderEventRow;
+
+                                            $salesStatusLabel = static function (string $status): string {
+                                                return salesStatusLabel($status);
+                                            };
+
+                                            if ($isSalesRow) {
+                                                /*
+                                                 * Everything below describes THE EVENT, not the sale.
+                                                 *
+                                                 * An audit row is a historical fact: it was written at a
+                                                 * moment, with the transaction number, channel and status
+                                                 * that applied then. The sale's current state must never
+                                                 * be used to fill in a gap, because doing so silently
+                                                 * rewrites history: a Sep 26 "Preparing Order" event
+                                                 * would re-render as whatever the order happens to be
+                                                 * today, under today's channel, and a status that was
+                                                 * never recorded would appear.
+                                                 *
+                                                 * For order-lifecycle rows (system_audit_logs) the only
+                                                 * trusted source is the row's own fields — the
+                                                 * description text and the action. The Sale_* columns
+                                                 * (Sale_Is_Online, Sale_Status) are live lookups against
+                                                 * `sales` and are therefore excluded from this path
+                                                 * entirely. For activity rows the row IS the event, and
+                                                 * its own Status/is_Online fields are used.
+                                                 */
+                                                $isOnlineChannel = null;
+                                                $saleRef = '';
+                                                $rawEventStatus = '';
+
+                                                if ($isOrderEventRow) {
+                                                    // system_audit_logs: everything from this row alone.
+                                                    // The transaction number is the one embedded in the
+                                                    // description by update_order_status.php.
+                                                    if (preg_match('/#\s*(TRANS-[0-9A-Za-z\-]+)/i', $rawDetails, $txnMatch)) {
+                                                        $saleRef = $txnMatch[1];
+                                                    }
+                                                    // Channel comes from the action, never from the sale.
+                                                    // update_order_status.php writes ONLINE_ORDER_UPDATE for
+                                                    // online orders and ORDER_STATUS_UPDATE for in-store
+                                                    // ones, and the payment/rider actions are online-only,
+                                                    // so those name the channel outright.
+                                                    if (in_array(
+                                                        $activityType,
+                                                        ['ONLINE_ORDER_UPDATE', 'PAYMENT_VERIFIED', 'PAYMENT_REJECTED', 'RIDER_ASSIGNED', 'DELIVERY_RETRY'],
+                                                        true
+                                                    )) {
+                                                        $isOnlineChannel = true;
+                                                    } elseif ($activityType === 'ORDER_STATUS_UPDATE') {
+                                                        $isOnlineChannel = false;
+                                                    } else {
+                                                        // ORDER_CANCELLED is written for both channels
+                                                        // under one action and its text ("Cancelled
+                                                        // order #...") names neither. Leave it
+                                                        // unknown rather than labelling it wrongly; the
+                                                        // description check below may still resolve it.
+                                                        $isOnlineChannel = null;
+                                                    }
+                                                    // Status comes from the description
+                                                    // ("status to 'X'"), or, for PAYMENT_VERIFIED, from
+                                                    // the action. An unrecognised event yields '' and is
+                                                    // simply shown without a status rather than guessing.
+                                                    $rawEventStatus = salesOrderEventStatus($activityType, $rawDetails);
+                                                } else {
+                                                    // activity rows: the row itself is the event.
+                                                    $isOnlineChannel = ($rawDetails === 'Online Order');
+                                                    $saleRef = $transactionNumber;
+                                                    $rawEventStatus = $salesStatusLabel($statusValue);
+                                                }
+
+                                                if ($isOnlineChannel === null && stripos($rawDetails, 'online order') !== false) {
+                                                    $isOnlineChannel = true;
+                                                }
+
+                                                // null after the description check means the stored
+                                                // record genuinely does not say which channel this
+                                                // event belonged to, so no channel is shown.
+                                                $orderTypeLabel = $isOnlineChannel === null
+                                                    ? 'Order'
+                                                    : ($isOnlineChannel ? 'Online Order' : 'Walk-in Sale');
+
+                                                $detailsParts = [$orderTypeLabel];
+                                                if ($saleRef !== '') {
+                                                    $detailsParts[0] = $orderTypeLabel . ' #' . $saleRef;
+                                                }
+
+                                                // Walk-in rows still get the channel correction (an
+                                                // online-only status must never be shown on an in-store
+                                                // sale), but the status passed in is the event's own —
+                                                // never a live sale lookup.
+                                                $eventStatusText = salesChannelStatusLabel(
+                                                    $rawEventStatus,
+                                                    $isOnlineChannel,
+                                                    ''
+                                                );
+
+                                                // The View modal's Status column shows the transaction's
+                                                // real status, not the per-event state.
+                                                $saleStatusText = $salesStatusLabel($row['Sale_Status'] ?? '');
+
+                                                // Money breakdown for the same details table. Discount is
+                                                // the real deduction (Subtotal - Total) because the stored
+                                                // sales.Discount only records a manual discount and stays
+                                                // 0.00 when a promo or points reduced the total.
+                                                $saleSubtotal = ($row['Sale_Subtotal'] ?? null);
+                                                $saleTotal = ($row['Sale_Total'] ?? null);
+                                                if ($saleSubtotal !== null && $saleTotal !== null) {
+                                                    $saleSubtotal = (float) $saleSubtotal;
+                                                    $saleTotal = (float) $saleTotal;
+                                                    $saleDiscount = round($saleSubtotal - $saleTotal, 2);
+                                                } else {
+                                                    $saleSubtotal = $saleTotal = $saleDiscount = null;
+                                                }
+
+                                                // Promo lines for the same details table. Resolving the
+                                                // products costs two lookups, so the result is cached
+                                                // per sale: one event row and its later status
+                                                // changes all resolve once.
+                                                $salePromoLines = [];
+                                                $promoJson = (string) ($row['Sale_Promo_Breakdown'] ?? '');
+                                                if (trim($promoJson) !== '') {
+                                                    static $promoCache = [];
+                                                    $promoKey = ((int) ($row['Sale_ID'] ?? 0)) . '|' . $promoJson;
+                                                    if (!array_key_exists($promoKey, $promoCache)) {
+                                                        $promoCache[$promoKey] = salesPromoLines($conn, (int) ($row['Sale_ID'] ?? 0), $promoJson);
+                                                    }
+                                                    $salePromoLines = $promoCache[$promoKey];
+                                                }
+
+                                                if ($eventStatusText !== '') {
+                                                    $detailsParts[] = $eventStatusText;
+                                                }
+                                                $details = htmlspecialchars(implode(' — ', $detailsParts));
+                                            } else {
+                                                $orderTypeLabel = '';
+                                                $saleStatusText = '';
+                                                $saleSubtotal = $saleTotal = $saleDiscount = null;
+                                                $salePromoLines = [];
+                                                if (in_array($activityType, ['PURCHASE ORDER', 'PURCHASE'], true)) {
+                                                    $poNumber = $transactionNumber !== '' ? $transactionNumber : $activityNum;
+                                                    $itemCount = count($detailData);
+                                                    $details = htmlspecialchars('PO ' . $poNumber . ($itemCount ? ' · ' . $itemCount . ' product(s)' : ''));
+                                                } elseif ($activityType === 'RTV' && !empty($detailData)) {
+                                                    $rtvItem = $detailData[0];
+                                                    foreach ($detailData as $candidate) {
+                                                        if ((int) ($candidate['RTV_ID'] ?? 0) === $sourceId) {
+                                                            $rtvItem = $candidate;
+                                                            break;
+                                                        }
+                                                    }
+                                                    $rtvParts = [$transactionNumber !== '' ? $transactionNumber : 'RTV'];
+                                                    if (!empty($rtvItem['PO_Number'])) {
+                                                        $rtvParts[] = 'PO ' . $rtvItem['PO_Number'];
+                                                    }
+                                                    $productLabel = trim(($rtvItem['Brand'] ?? '') . ' ' . ($rtvItem['Product_Name'] ?? ''));
+                                                    $variantLabel = trim(implode(' / ', array_filter([
+                                                        trim(($rtvItem['Size'] ?? '') . ' ' . ($rtvItem['Size_Unit'] ?? '')),
+                                                        trim((string) ($rtvItem['Color_Name'] ?? '')),
+                                                    ])));
+                                                    if ($productLabel !== '') {
+                                                        $rtvParts[] = $productLabel . ($variantLabel !== '' ? ' (' . $variantLabel . ')' : '');
+                                                    }
+                                                    if (isset($rtvItem['Quantity'])) {
+                                                        $rtvParts[] = 'Qty ' . $rtvItem['Quantity'];
+                                                    }
+                                                    if (!empty($rtvItem['Return_Reason'])) {
+                                                        $rtvParts[] = 'Reason: ' . $rtvItem['Return_Reason'];
+                                                    }
+                                                    $details = htmlspecialchars(implode(' · ', $rtvParts));
+                                                } else {
+                                                    $details = htmlspecialchars($rawDetails);
+                                                }
+                                            }
+
+                                            // The View modal number: Sales keep their Transaction Number, Purchase
+                                            // orders show the PO number, RTV rows show the RTV number, the other
+                                            // activity types show their Activity Number, and categories that have
+                                            // none (auth/audit events) omit the field entirely.
+                                            if ($activityType === 'SALE') {
+                                                $modalNumLabel = 'Transaction Number';
+                                                $modalNumValue = $transactionNumber !== '' ? $transactionNumber : $activityNum;
+                                            } elseif (in_array($activityType, ['PURCHASE ORDER', 'PURCHASE'], true)) {
+                                                $modalNumLabel = 'Activity Number';
+                                                $modalNumValue = $transactionNumber !== '' ? $transactionNumber : $activityNum;
+                                            } elseif (in_array($activityType, ['RTV', 'RETURN_SUPPLIER'], true)) {
+                                                $rtvNumber = $transactionNumber;
+                                                if ($rtvNumber === '' && preg_match('/RTV[-\s]*#?\s*(\d+)/i', ' ' . $rawDetails . ' ', $rtvNumMatch)) {
+                                                    $rtvNumber = 'RTV-' . str_pad((string) $rtvNumMatch[1], 4, '0', STR_PAD_LEFT);
+                                                }
+                                                $modalNumLabel = 'Activity Number';
+                                                $modalNumValue = $rtvNumber !== '' ? $rtvNumber : $activityNum;
+                                            } elseif ($activityNum !== '') {
+                                                $modalNumLabel = 'Activity Number';
+                                                $modalNumValue = $activityNum;
+                                            } else {
+                                                $modalNumLabel = '';
+                                                $modalNumValue = '';
+                                            }
+
+                                            // Data stored as a damage ADJUSTMENT when stock is deducted; an info
+                                            // edit (no stock movement) is logged as '[INFO UPDATE]', so show that
+                                            // as 'EDIT PRODUCT' instead of 'DAMAGED'.
+                                            if ($isSalesRow) {
+                                                // Fixed category for every sale, whatever state it reached.
+                                                $activityLabel = 'Sales';
+                                            } elseif ($activityType === 'ADJUSTMENT' && stripos((string) ($row['Details'] ?? ''), '[CANCELLED ORDER RESTORE]') !== false) {
+                                                $activityLabel = 'Cancelled Restore';
+                                            } elseif ($activityType === 'ADJUSTMENT' && stripos((string) ($row['Details'] ?? ''), '[INFO UPDATE]') !== false) {
+                                                $activityLabel = 'SUPPLIER UPDATE';
+                                            } else {
+                                                $activityLabel = match ($activityType) {
+                                                'LOGIN' => 'Logged In',
+                                                'LOGIN_FAILED' => 'Failed Login',
+                                                'ACCOUNT_LOCKED' => 'Account Locked',
+                                                'LOGIN_BLOCKED' => 'Login Blocked',
+                                                'LOGIN_ATTEMPTS_RESET' => 'Attempts Reset',
+                                                'LOGOUT' => 'Logged Out',
+                                                'PASSWORD_CHANGE' => 'Change Password',
+                                                'FORGOT_PASSWORD' => 'Forgot Password',
+                                                'SOD' => 'Start of Day Audit',
+                                                'EOD' => 'End of Day Audit',
+                                                'SALE' => 'Sales',
+                                                'EXCHANGE' => 'Exchange Processed',
+                                                'RETURN', 'RETURNED' => 'Return Processed',
+                                                'PURCHASE ORDER' => 'Purchase Order Created',
+                                                'ADJUSTMENT' => 'DAMAGED',
+                                                'STOCK ADDITION' => 'Stock Addition',
+                                                'ADD PRODUCT' => 'Add Product',
+                                                'STOCK DISCREPANCY' => 'Stock Discrepancy',
+                                                'RETURN_SUPPLIER' => 'Return to Vendor',
+                                                'VOID', 'VOIDED' => 'Transaction Voided',
+                                                'CANCELLED' => 'Order Cancelled',
+                                                'RTV' => 'Return to Vendor',
+                                                'CART CLEAR' => 'Cart Cleared',
+                                                'CART REMOVE' => 'Item Removed',
+                                                'CART REDUCE' => 'Quantity Reduced',
+                                                'CART LOG' => 'Cart Action',
+                                                default => ucwords(strtolower(str_replace('_', ' ', $activityType))),
+                                            };
+                                            }
+
+                                            // RTV records carry their own status (PENDING / APPROVED / REJECTED /
+                                            // RETURNED), while the supplier-return ledger row may still read as
+                                            // COMPLETED — surface the actual RTV status instead.
+                                            $rtvStatusMap = [
+                                                'PENDING' => 'Pending',
+                                                'RIDER_ASSIGNED' => 'Rider Assigned',
+                                                'APPROVED' => 'Approved',
+                                                'REJECTED' => 'Rejected',
+                                                'RETURNED' => 'Returned',
+                                                'COMPLETED' => 'Completed',
+                                            ];
+                                            if (in_array($activityType, ['RETURN_SUPPLIER', 'RTV'], true) &&
+                                                preg_match('/RTV[-\s]*#?\s*(\d+)/i', $rawDetails . ' ' . $transactionNumber, $rtvIdMatch)) {
+                                                try {
+                                                    $rtvStmt = $conn->prepare("SELECT Status FROM rtv_records WHERE rtv_id = ? LIMIT 1");
+                                                    $rtvStmt->execute([(int) $rtvIdMatch[1]]);
+                                                    $rtvActual = $rtvStmt->fetchColumn();
+                                                    if ($rtvActual !== false && trim((string) $rtvActual) !== '') {
+                                                        $statusValue = trim((string) $rtvActual);
+                                                    }
+                                                } catch (Exception $e) {
+                                                }
+                                            }
+                                            $statusLabel = $statusValue !== ''
+                                                ? htmlspecialchars($rtvStatusMap[$statusValue] ?? ucwords(strtolower(str_replace('_', ' ', $statusValue))))
+                                                : '';
+
+                                            // Badge color (dark backgrounds for contrast)
+                                            $actBadgeBg = match ($activityType) {
+                                                'LOGIN' => '#14532d',
+                                                'LOGIN_FAILED' => '#991b1b',
+                                                'ACCOUNT_LOCKED' => '#7f1d1d',
+                                                'LOGIN_BLOCKED' => '#7f1d1d',
+                                                'LOGIN_ATTEMPTS_RESET' => '#1f2937',
+                                                'LOGOUT' => '#374151',
+                                                'PASSWORD_CHANGE' => '#92400e',
+                                                'FORGOT_PASSWORD' => '#991b1b',
+                                                'SOD' => '#1e40af',
+                                                'EOD' => '#4c1d95',
+                                                'SALE' => '#065f46',
+                                                'EXCHANGE' => '#6b21a8',
+                                                'RETURN', 'RETURNED' => '#b45309',
+                                                'PURCHASE ORDER' => '#1e40af',
+                                                'ADJUSTMENT' => '#b45309',
+                                                'STOCK ADDITION' => '#b45309',
+                                                'ADD PRODUCT' => '#b45309',
+                                                'STOCK DISCREPANCY' => '#1d4ed8',
+                                                'RETURN_SUPPLIER' => '#7f1d1d',
+                                                'VOID', 'VOIDED' => '#991b1b',
+                                                'CANCELLED' => '#be123c',
+                                                'RTV' => '#7f1d1d',
+                                                'CART CLEAR' => '#9f1239',
+                                                'CART REMOVE' => '#b45309',
+                                                'CART REDUCE' => '#a16207',
+                                                'CART LOG' => '#374151',
+                                                default => '#374151',
+                                            };
+                                            $actIcon = match ($activityType) {
+                                                'LOGIN' => 'fa-right-to-bracket',
+                                                'LOGIN_FAILED' => 'fa-user-lock',
+                                                'ACCOUNT_LOCKED' => 'fa-lock',
+                                                'LOGIN_BLOCKED' => 'fa-ban',
+                                                'LOGIN_ATTEMPTS_RESET' => 'fa-key',
+                                                'LOGOUT' => 'fa-right-from-bracket',
+                                                'PASSWORD_CHANGE' => 'fa-key',
+                                                'FORGOT_PASSWORD' => 'fa-unlock',
+                                                'SOD' => 'fa-sun',
+                                                'EOD' => 'fa-moon',
+                                                'SALE' => 'fa-receipt',
+                                                'EXCHANGE' => 'fa-right-left',
+                                                'RETURN', 'RETURNED' => 'fa-rotate-left',
+                                                'PURCHASE ORDER' => 'fa-truck',
+                                                'ADJUSTMENT' => 'fa-boxes-stacked',
+                                                'STOCK ADDITION' => 'fa-boxes-stacked',
+                                                'ADD PRODUCT' => 'fa-boxes-stacked',
+                                                'STOCK DISCREPANCY' => 'fa-clipboard-check',
+                                                'RETURN_SUPPLIER' => 'fa-truck-arrow-right',
+                                                'VOID', 'VOIDED' => 'fa-ban',
+                                                'CANCELLED' => 'fa-circle-xmark',
+                                                'RTV' => 'fa-truck-arrow-right',
+                                                'CART CLEAR' => 'fa-cart-xmark',
+                                                'CART REMOVE' => 'fa-cart-minus',
+                                                'CART REDUCE' => 'fa-minus',
+                                                'CART LOG' => 'fa-cart-shopping',
+                                                default => 'fa-circle-info',
+                                            };
+
+                                            $actClass = match ($activityType) {
+                                                'LOGIN', 'SOD' => 'act-auth',
+                                                'SALE', 'CART LOG' => 'act-sales',
+                                                'EXCHANGE', 'EOD' => 'act-purple',
+                                                'LOGIN_FAILED', 'ACCOUNT_LOCKED', 'LOGIN_BLOCKED', 'FORGOT_PASSWORD', 'RETURN_SUPPLIER', 'VOID', 'VOIDED', 'CANCELLED', 'RTV', 'CART CLEAR' => 'act-danger',
+                                                'PASSWORD_CHANGE', 'RETURN', 'RETURNED', 'ADJUSTMENT', 'STOCK ADDITION', 'ADD PRODUCT', 'CART REMOVE', 'CART REDUCE' => 'act-warning',
+                                                'PURCHASE ORDER', 'STOCK DISCREPANCY' => 'act-info',
+                                                default => 'act-neutral',
+                                            };
+
+                                            // A sale re-typed to VOIDED/CANCELLED now reports the
+                                            // "Sales" activity, so keep the sales badge/icon rather
+                                            // than the void/cancel one.
+                                            if ($isSalesRow) {
+                                                $actClass = 'act-sales';
+                                                $actBadgeBg = '#065f46';
+                                                $actIcon = 'fa-receipt';
+                                            }
+
+                                            // Role badge
+                                            $roleLabel = match (strtoupper($userRole)) {
+                                                'ADMIN' => 'Admin',
+                                                'CASHIER' => 'Cashier',
+                                                'INVENTORY_STAFF' => 'Staff',
+                                                default => htmlspecialchars($userRole),
+                                            };
+                                            $roleBadgeClass = match (strtoupper($userRole)) {
+                                                'ADMIN' => 'status-admin',
+                                                'CASHIER' => 'status-cashier',
+                                                'INVENTORY_STAFF' => 'status-staff',
+                                                default => 'status-pending',
+                                            };
                                             ?>
                                             <tr>
-                                                <td><strong>
-                                                        <?php echo $auditDateFormatted; ?>
-                                                    </strong></td>
+                                                <td style="white-space:nowrap;"><strong><?php echo $eventDateDisplay; ?></strong></td>
+                                                <td><?php echo $userName; ?></td>
+                                                <td><span class="status-badge <?php echo $roleBadgeClass; ?>"><?php echo $roleLabel; ?></span></td>
                                                 <td>
-                                                    <?php echo number_format($row['Total_Items'] ?? 0); ?> items
-                                                </td>
-                                                <td>
-                                                    <span class="variance-badge <?php echo $varianceBadgeClass; ?>">
-                                                        <?php echo ($varianceVal > 0 ? '+' : '') . $varianceVal; ?>
+                                                    <span class="audit-activity-badge <?php echo $actClass; ?>">
+                                                        <i class="fas <?php echo $actIcon; ?>"></i>
+                                                        <?php echo $activityLabel; ?>
                                                     </span>
                                                 </td>
-                                                <td>
-                                                    <?php echo htmlspecialchars($row['Initiator'] ?? 'Unknown'); ?>
-                                                </td>
-                                                <td>
-                                                    <span class="status-badge status-<?php echo $statusClass; ?>">
-                                                        <?php echo htmlspecialchars($statusStr === 'APPROVED' ? 'COMPLETED' : $statusStr); ?>
-                                                    </span>
-                                                </td>
+                                                <td style="max-width:360px; word-wrap:break-word; font-size:0.82rem; color:var(--text-secondary);"><?php echo $details; ?></td>
                                                 <td class="no-print">
                                                     <div class="action-buttons" style="display:flex; gap:6px; align-items:center;">
                                                         <button type="button" class="btn btn-sm btn-info"
-                                                            onclick="viewAuditDetails(<?php echo (int) $row['Audit_ID']; ?>, '<?php echo htmlspecialchars($auditDateFormatted, ENT_QUOTES); ?>')"
-                                                            title="View Details">
-                                                            <i class="fas fa-eye"></i>
-                                                        </button>
+                                                            onclick='viewAuditLogEvent(<?php echo htmlspecialchars(json_encode([
+                                                                'date' => $eventDateFormatted !== '' ? $eventDateFormatted : 'Date not recorded',
+                                                                'user' => $userName,
+                                                                'role' => $roleLabel,
+                                                                'activity' => $activityLabel,
+                                                                'details' => $details,
+                                                                'status' => $statusLabel,
+                                                                // Sales rows only: the channel and the transaction's real
+                                                                // status, so the modal's single table can show them
+                                                                // without a second details section.
+                                                                'order_type' => $orderTypeLabel,
+                                                                'sale_status' => $saleStatusText,
+                                                                // Sales rows only: the transaction's money breakdown.
+                                                                // Discount is the real deduction (Subtotal - Total).
+                                                                'sale_subtotal' => $saleSubtotal,
+                                                                'sale_discount' => $saleDiscount,
+                                                                'sale_total' => $saleTotal,
+                                                                // Sales rows only: promo lines, or NONE when
+                                                                // the sale had no promo applied.
+                                                                'sale_promo' => $salePromoLines,
+                                                                'transaction_number' => $modalNumValue !== '' ? htmlspecialchars($modalNumValue) : '',
+                                                                'number_label' => $modalNumLabel,
+                                                                'source_table' => $sourceTable,
+                                                                'source_id' => $sourceId,
+                                                                'items' => $detailData,
+                                                                'inventory_item_type' => $sourceTable === 'rtv_records'
+                                                                    ? 'rtv'
+                                                                    : (in_array($activityType, ['PURCHASE ORDER', 'PURCHASE'], true) ? 'purchase_order' : ''),
+                                                                // Sales rows carry the sale key so the View modal can
+                                                                // load the full transaction plus its order/status history.
+                                                                'sale_id' => ($isSalesRow && in_array($sourceTable, ['activity', 'system_audit_logs'], true))
+                                                                    ? (int) ($row['Sale_ID'] ?? 0) : 0,
+                                                            ]), ENT_QUOTES); ?>)'
+                                                            title="View Details"><svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M607.5-372.5Q660-425 660-500t-52.5-127.5Q555-680 480-680t-127.5 52.5Q300-575 300-500t52.5 127.5Q405-320 480-320t127.5-52.5Zm-204-51Q372-455 372-500t31.5-76.5Q435-608 480-608t76.5 31.5Q588-545 588-500t-31.5 76.5Q525-392 480-392t-76.5-31.5ZM214-281.5Q94-363 40-500q54-137 174-218.5T480-800q146 0 266 81.5T920-500q-54 137-174 218.5T480-200q-146 0-266-81.5ZM480-500Zm207.5 160.5Q782-399 832-500q-50-101-144.5-160.5T480-720q-113 0-207.5 59.5T128-500q50 101 144.5 160.5T480-280q113 0 207.5-59.5Z"/></svg></button>
+                                                    </div>
+                                                </td>
+                                            </tr>
+                                            <?php
+                                            break;
+
+                                        case 'daily_audit':
+                                            $auditDateStr = $row['Audit_Date'] ?? '';
+                                            $auditDateDisplay = $auditDateStr !== '' ? date('M d, Y', strtotime($auditDateStr)) : 'N/A';
+                                            $initiatorName = trim($row['Initiator'] ?? '');
+                                            if ($initiatorName === '')
+                                                $initiatorName = 'Unknown User';
+                                            $totalItems = (int) ($row['Total_Items'] ?? 0);
+                                            $totalVariance = (float) ($row['Total_Variance'] ?? 0);
+                                            $sodStatus = $row['SOD_Status'] ?? null;
+                                            $eodStatus = $row['EOD_Status'] ?? null;
+                                            $sodAuditId = (int) ($row['SOD_Audit_ID'] ?? 0);
+                                            $eodAuditId = (int) ($row['EOD_Audit_ID'] ?? 0);
+                                            $viewAuditId = $eodAuditId > 0 ? $eodAuditId : $sodAuditId;
+
+                                            $totalVarianceClass = $totalVariance == 0 ? 'variance-zero' : ($totalVariance > 0 ? 'variance-pos' : 'variance-neg');
+                                            ?>
+                                            <tr>
+                                                <td><strong><?php echo htmlspecialchars($auditDateDisplay); ?></strong></td>
+                                                <td><?php echo htmlspecialchars($initiatorName); ?></td>
+                                                <td style="text-align:center;"><span class="status-badge status-staff"><?php echo $totalItems; ?></span></td>
+                                                <td style="text-align:center;">
+                                                    <span class="variance-badge <?php echo $totalVarianceClass; ?>" style="font-weight:700;">
+                                                        <?php echo number_format($totalVariance); ?>
+                                                    </span>
+                                                </td>
+                                                <td class="no-print" style="text-align:center;">
+                                                    <div class="action-buttons" style="display:flex; gap:6px; align-items:center; justify-content:center;">
+                                                        <button type="button" class="btn btn-sm btn-info"
+                                                            onclick='viewDailyAuditDetails(<?php echo $viewAuditId; ?>, <?php echo htmlspecialchars(json_encode($auditDateDisplay), ENT_QUOTES); ?>)'
+                                                            title="View Details"><i class="fas fa-eye"></i></button>
                                                     </div>
                                                 </td>
                                             </tr>
@@ -6862,16 +9241,16 @@ WHERE ($date_cond)
                                             $sku = $row['SKU'] ?? 'N/A';
                                             $healthStatus = $row['Health_Status'] ?? 'Healthy';
 
-                                            $healthBadgeStyle = 'background:#2980b9; color:#fff;';
+                                            $healthBadgeStyle = 'background:transparent; color:#3498db; font-weight:700;';
                                             $healthIcon = 'fa-check';
                                             if ($healthStatus === 'Fast Moving') {
-                                                $healthBadgeStyle = 'background:#27ae60; color:#fff;';
+                                                $healthBadgeStyle = 'background:transparent; color:#27ae60; font-weight:700;';
                                                 $healthIcon = 'fa-bolt';
                                             } elseif ($healthStatus === 'Slow Moving') {
-                                                $healthBadgeStyle = 'background:#e67e22; color:#fff;';
+                                                $healthBadgeStyle = 'background:transparent; color:#e67e22; font-weight:700;';
                                                 $healthIcon = 'fa-arrow-trend-down';
                                             } elseif ($healthStatus === 'Out of Stock') {
-                                                $healthBadgeStyle = 'background:#c0392b; color:#fff;';
+                                                $healthBadgeStyle = 'background:transparent; color:#e74c3c; font-weight:700;';
                                                 $healthIcon = 'fa-triangle-exclamation';
                                             }
 
@@ -6903,16 +9282,14 @@ WHERE ($date_cond)
                                                 </td>
                                                 <td>
                                                     <code
-                                                        style="font-weight:700; font-size:0.8rem; color:var(--accent-primary);"><?php echo htmlspecialchars($sku); ?></code>
+                                                        style="font-weight:600; font-size:0.8rem; color:var(--text-secondary);"><?php echo htmlspecialchars($sku); ?></code>
                                                 </td>
                                                 <td style="font-size:0.82rem;">
                                                     <?php echo htmlspecialchars($sizeStr); ?> / <?php echo htmlspecialchars($colorStr); ?>
                                                 </td>
-                                                <td style="text-align:center;">
-                                                    <span
-                                                        style="display:inline-block; padding:2px 8px; border-radius:6px; font-weight:700; font-size:0.82rem; background:rgba(52, 152, 219, 0.15); color:#3498db; border:1px solid rgba(52, 152, 219, 0.3);">
-                                                        <?php echo number_format($currentStock); ?>
-                                                    </span>
+                                                <td
+                                                    style="text-align:center; font-size:0.85rem; font-weight:600; color:var(--text-primary);">
+                                                    <?php echo number_format($currentStock); ?>
                                                 </td>
                                                 <td style="text-align:center; font-size:0.82rem; font-weight:600;">
                                                     <?php echo number_format($unitsSold); ?>
@@ -6922,9 +9299,7 @@ WHERE ($date_cond)
                                                     <?php echo number_format((float) ($row['Sell_Through_Rate'] ?? 0), 1); ?>%
                                                 </td>
                                                 <td style="text-align:center;">
-                                                    <span class="badge"
-                                                        style="<?php echo $healthBadgeStyle; ?> padding:3px 8px; border-radius:10px; font-size:0.72rem; font-weight:700; display:inline-flex; align-items:center; gap:4px;">
-                                                        <i class="fas <?php echo $healthIcon; ?>" style="font-size:10px;"></i>
+                                                    <span style="<?php echo $healthBadgeStyle; ?> font-size:0.78rem;">
                                                         <?php echo htmlspecialchars($healthStatus); ?>
                                                     </span>
                                                 </td>
@@ -6932,7 +9307,7 @@ WHERE ($date_cond)
                                                     <button type="button" class="btn btn-sm btn-info inventory-health-view-btn"
                                                         data-inventory-movement="<?php echo htmlspecialchars(json_encode($itemJsonData, JSON_UNESCAPED_UNICODE), ENT_QUOTES, 'UTF-8'); ?>"
                                                         style="height:28px; padding:0 10px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-radius:6px; border:none; cursor:pointer;">
-                                                        <i class="fas fa-eye"></i> View
+                                                        <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M607.5-372.5Q660-425 660-500t-52.5-127.5Q555-680 480-680t-127.5 52.5Q300-575 300-500t52.5 127.5Q405-320 480-320t127.5-52.5Zm-204-51Q372-455 372-500t31.5-76.5Q435-608 480-608t76.5 31.5Q588-545 588-500t-31.5 76.5Q525-392 480-392t-76.5-31.5ZM214-281.5Q94-363 40-500q54-137 174-218.5T480-800q146 0 266 81.5T920-500q-54 137-174 218.5T480-200q-146 0-266-81.5ZM480-500Zm207.5 160.5Q782-399 832-500q-50-101-144.5-160.5T480-720q-113 0-207.5 59.5T128-500q50 101 144.5 160.5T480-280q113 0 207.5-59.5Z"/></svg> View
                                                     </button>
                                                 </td>
                                             </tr>
@@ -6973,468 +9348,41 @@ WHERE ($date_cond)
                                             <?php
                                             break;
 
-                                        case 'activity_logs':
-                                            ?>
-                                            <?php
-                                            $isDamaged = stripos($row['Notes'] ?? '', '[DAMAGED PRODUCT]') !== false || (isset($row['Is_Damaged']) && $row['Is_Damaged'] === 'YES');
-                                            $qtyChanged = $row['Qty_Changed'] ?? '';
-                                            $qtyDisplay = $isDamaged ? abs($qtyChanged) : $qtyChanged;
-                                            $qtyColor = ($isDamaged || ($qtyChanged !== '' && $qtyChanged < 0)) ? '#e74c3c' : '#2ecc71';
-                                            $entryDate = $row['Entry_Date'] ?? $row['Transaction_Date'] ?? '';
-                                            $rawNotes = $row['Notes'] ?? '';
-                                            $cartRefNumber = '';
-                                            if (strtoupper($row['Source'] ?? '') === 'CART') {
-                                                if (preg_match('/Sale\s*#\s*([^\|\s]+)/i', $rawNotes, $match)) {
-                                                    $cartRefNumber = $match[1];
-                                                } elseif (preg_match('/Transaction\s*#\s*([^\|\s]+)/i', $rawNotes, $match)) {
-                                                    $cartRefNumber = $match[1];
-                                                }
-                                            }
-                                            $referenceNumber = $row['Reference_Number'] ?? ($row['Transaction_Number'] ?? ($cartRefNumber ?: '—'));
-                                            $extractedNotes = preg_replace('/\[DAMAGED PRODUCT\]\s*/i', '', $rawNotes);
-                                            $extractedNotes = preg_replace('/^\s*\[ADJUSTMENT[^\]]*\][^\.]*\.\s*/i', '', $extractedNotes);
-                                            if (preg_match('/Note:\s*(.+)$/i', $extractedNotes, $noteMatch)) {
-                                                $extractedNotes = trim($noteMatch[1]);
-                                            }
-                                            $extractedNotes = trim($extractedNotes, ". \t\n\r");
-                                            $notes = htmlspecialchars($extractedNotes);
-                                            $activityType = strtoupper(trim($row['Activity_Type'] ?? ''));
-                                            $isVoided = stripos($rawNotes, 'Voided Transaction') !== false || str_contains($activityType, 'VOID');
-                                            $originalSaleNumber = $row['Related_Sale_Number'] ?? '';
-                                            $badgeLabel = $activityType ?: $activitySource;
-                                            $badgeColor = '#95a5a6';
-                                            $rowBorder = '';
-                                            if ($isDamaged || (($activity_filter ?? '') === 'damaged' && $activityType === 'ADJUSTMENT')) {
-                                                $badgeLabel = 'DAMAGED';
-                                                $badgeColor = '#e67e22';
-                                                $rowBorder = '';
-                                            } elseif ($isVoided || $activityType === 'VOID' || $activityType === 'REFUND') {
-                                                $badgeLabel = 'VOID';
-                                                $badgeColor = '#e74c3c';
-                                                $rowBorder = '';
-                                            } elseif ($activityType === 'SALE') {
-                                                $badgeLabel = 'SALE';
-                                                $badgeColor = '#2ecc71';
-                                                $rowBorder = '';
-                                            } elseif ($activityType === 'PURCHASE ORDER' || $activityType === 'PURCHASE') {
-                                                $badgeLabel = 'PURCHASE ORDER';
-                                                $badgeColor = '#3498db';
-                                                $rowBorder = '';
-                                            } elseif ($activitySource === 'CART') {
-                                                $badgeLabel = str_contains(strtoupper($activityType), 'VOID') ? 'VOID ITEM' : ($activityType ?: 'CART ACTION');
-                                                $badgeColor = '#9b59b6';
-                                                $rowBorder = '';
-                                            } elseif ($activityType === 'ADJUSTMENT') {
-                                                $badgeLabel = 'ADJUSTMENT';
-                                                $badgeColor = '#f1c40f';
-                                                $rowBorder = '';
-                                            } elseif ($activityType === 'STOCK ADDITION') {
-                                                $badgeLabel = 'STOCK ADDITION';
-                                                $badgeColor = '#1abc9c';
-                                                $rowBorder = '';
-                                            }
-                                            // badge class mapping for consistent styling
-                                            $badgeClass = 'activity-badge';
-                                            if ($isDamaged || (($activity_filter ?? '') === 'damaged' && $activityType === 'ADJUSTMENT')) {
-                                                $badgeClass .= ' activity-badge-damaged';
-                                            } elseif ($isVoided || $activityType === 'REFUND') {
-                                                $badgeClass .= ' activity-badge-refund';
-                                            } elseif ($activityType === 'SALE') {
-                                                $badgeClass .= ' activity-badge-sale';
-                                            } elseif ($activityType === 'PURCHASE ORDER' || $activityType === 'PURCHASE') {
-                                                $badgeClass .= ' activity-badge-po';
-                                            } elseif ($activitySource === 'CART') {
-                                                $badgeClass .= ' activity-badge-cart';
-                                            } elseif ($activityType === 'ADJUSTMENT') {
-                                                $badgeClass .= ' activity-badge-adjust';
-                                            } elseif ($activityType === 'STOCK ADDITION') {
-                                                $badgeClass .= ' activity-badge-stockadd';
-                                            }
-                                            $variantLabel = trim(($row['Size'] ?? '') . ' / ' . ($row['Color_Name'] ?? '')) ?: '—';
-                                            $sourceLabel = '';
-                                            if ($isDamaged) {
-                                                $sourceLabel = $notes ? 'Note: ' . $notes : 'Damaged Product';
-                                            } elseif ($isVoided) {
-                                                if ($originalSaleNumber) {
-                                                    $sourceLabel = 'Void of Sale: ' . $originalSaleNumber;
-                                                } elseif ($cartRefNumber) {
-                                                    $sourceLabel = 'Refund of Sale #' . $cartRefNumber;
-                                                } else {
-                                                    $sourceLabel = $notes ? 'Refund note: ' . $notes : 'Refund Transaction';
-                                                }
-                                            } elseif ($activityType === 'PURCHASE ORDER') {
-                                                if (preg_match('/Received\s*([0-9]+),\s*Returned\s*([0-9]+)\.\s*Rider:\s*([^\.]+)\.?/i', $row['Notes'] ?? '', $poMatch)) {
-                                                    $sourceLabel = 'Received ' . $poMatch[1] . ', Returned ' . $poMatch[2] . '. Rider: ' . trim($poMatch[3]);
-                                                } else {
-                                                    $sourceLabel = 'Note: ' . ($notes ?: 'Purchase order activity');
-                                                }
-                                            } elseif ($activityType === 'SALE') {
-                                                $sourceLabel = (strtoupper(trim($row['is_Online'] ?? 'No')) === 'YES') ? 'Online Customer' : 'Walk-in Customer';
-                                            } elseif ($activityType === 'STOCK ADDITION' || $activityType === 'ADD PRODUCT') {
-                                                $sourceLabel = $notes ? 'Note: ' . $notes : ($activityType === 'ADD PRODUCT' ? 'Add Product' : 'Stock Addition');
-                                            } elseif ($activityType === 'RETURN' || $activityType === 'RETURNED') {
-
-                                                $sourceLabel = $notes ? $notes : 'Customer Return';
-
-                                            } else {
-                                                $sourceLabel = $activitySource;
-                                            }
-                                            $actionData = json_encode([
-                                                'Entry_Date' => $entryDate,
-                                                'Activity_Type' => $activityType,
-                                                'Activity_ID' => $row['Activity_ID'] ?? null,
-                                                'Sale_ID' => $row['Sale_ID'] ?? null,
-                                                'Reference_Number' => $referenceNumber,
-                                                'Related_Sale_Number' => $originalSaleNumber,
-                                                'Brand' => $row['Brand'] ?? '',
-                                                'Product_Name' => $row['Product_Name'] ?? '',
-                                                'SKU' => $row['SKU'] ?? '',
-                                                'Variant' => $variantLabel,
-                                                'Qty_Changed' => $qtyDisplay,
-                                                'Previous_Stock' => $row['Previous_Stock'] ?? '',
-                                                'New_Stock' => $row['New_Stock'] ?? '',
-                                                'Processed_By' => $row['Processed_By'] ?? '',
-                                                'Source' => $sourceLabel,
-                                                'Notes' => $notes,
-                                                'Selling_Price' => $row['Selling_Price'] ?? null,
-                                                'Cost_Price' => $row['Cost_Price'] ?? null,
-                                                'Profit' => $row['Profit'] ?? null,
-                                            ], JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_TAG | JSON_HEX_AMP);
-                                            ?>
-                                            <?php if (($activity_filter ?? '') === 'sales'): ?>
-                                                <?php
-                                                $lastSaleGroupKey = $lastSaleGroupKey ?? null;
-                                                $discountAppliedSaleKeys = $discountAppliedSaleKeys ?? [];
-                                                $saleGroupKey = (string) (($row['Sale_ID'] ?? '') !== '' ? ($row['Sale_ID'] ?? '') : ($referenceNumber ?? $row['Entry_ID'] ?? ''));
-                                                $isFreebieRow = strtoupper(trim((string) ($row['Category_Name'] ?? ''))) === 'SOCK-FREEBIES';
-                                                $renderAsChild = $isFreebieRow && $lastSaleGroupKey !== null && $lastSaleGroupKey === $saleGroupKey;
-                                                if (!$isFreebieRow) {
-                                                    $lastSaleGroupKey = $saleGroupKey;
-                                                }
+                                        case 'stock_movement':
+                                            if (($sm_view ?? 'movement') === 'catalog') {
                                                 ?>
-                                                <tr
-                                                    style="<?php echo $renderAsChild ? ' background: rgba(34, 197, 94, 0.06);' : ''; ?>"> echo $renderAsChild ? ' background: rgba(34, 197, 94, 0.06);' : ''; ?><?php echo $renderAsChild ? ' border-left: 3px solid #22c55e;' : ''; ?>">
+                                                <tr>
                                                     <td>
-                                                        <?php echo $entryDate ? date('M d, Y h:i A', strtotime($entryDate)) : '—'; ?>
+                                                        <?php echo htmlspecialchars($row['Brand']); ?>
                                                     </td>
                                                     <td><strong>
-                                                            <?php echo htmlspecialchars($referenceNumber); ?>
+                                                            <?php echo htmlspecialchars($row['Product_Name']); ?>
                                                         </strong></td>
                                                     <td>
-                                                        <?php echo htmlspecialchars($row['Brand'] ?? '—'); ?>
+                                                        <?php echo htmlspecialchars($row['Category_Name']); ?>
                                                     </td>
+                                                    <td><span class="badge">
+                                                            <?php echo $row['Variant_Count']; ?> Variants
+                                                        </span></td>
                                                     <td>
-                                                        <?php echo htmlspecialchars($row['Product_Name'] ?? '—'); ?>
-                                                    </td>
-                                                    <td><code><?php echo htmlspecialchars($row['SKU'] ?? '—'); ?></code></td>
-                                                    <td>
-                                                        <?php echo htmlspecialchars($variantLabel); ?>
-                                                    </td>
-                                                    <td>
-                                                        <?php echo htmlspecialchars($row['Qty_Changed'] ?? '—'); ?>
-                                                    </td>
-                                                    <td>₱
-                                                        <?php echo number_format((float) ($row['Selling_Price'] ?? 0), 2); ?>
-                                                    </td>
-                                                    <?php
-                                                    $isFirstRowOfSale = !isset($discountAppliedSaleKeys[$saleGroupKey]);
-                                                    if ($isFirstRowOfSale) {
-                                                        $discountAppliedSaleKeys[$saleGroupKey] = true;
-                                                    }
-                                                    $discountValue = $isFirstRowOfSale ? abs((float) ($row['Discount_Amount'] ?? 0)) : 0;
-                                                    ?>
-                                                    <td style="color:#22c55e; font-weight:700;">
-                                                        ₱<?php echo number_format($discountValue, 2); ?>
-                                                    </td>
-                                                    <td>
-                                                        <?php
-                                                        $qtySold = abs((float) ($row['Qty_Changed'] ?? 0));
-                                                        $unitSellingPrice = (float) ($row['Selling_Price'] ?? 0);
-                                                        $totalAmountValue = ($qtySold * $unitSellingPrice) - $discountValue;
-                                                        ?>
-                                                        ₱<?php echo number_format($totalAmountValue, 2); ?>
-                                                    </td>
-                                                    <td>
-                                                        <?php echo htmlspecialchars($row['Processed_By'] ?? '—'); ?>
-                                                    </td>
-                                                    <td>
-                                                        <div style="font-weight: 600;">
-                                                            <?php
-                                                            $payMethod = htmlspecialchars($row['Payment_Method'] ?? '—');
-                                                            $saleStat = strtoupper(trim((string) ($row['Status'] ?? '')));
-                                                            if (in_array($saleStat, ['PAYMENT VERIFICATION', 'RE-UPLOAD PROOF OF PAYMENT']) && !in_array(strtoupper($payMethod), ['GCASH', 'BANK TRANSFER'])) {
-                                                                echo '—';
-                                                            } else {
-                                                                echo $payMethod ?: '—';
-                                                            }
-                                                            ?>
-                                                        </div>
-                                                        <?php
-                                                        $refVal = trim($row['Payment_Reference'] ?? '');
-                                                        if (strtoupper($payMethod) !== 'CASH' && $refVal !== '' && $payMethod !== '—'):
-                                                            $isImg = (stripos($refVal, 'uploads/') !== false || stripos($refVal, '.jpg') !== false || stripos($refVal, '.png') !== false || stripos($refVal, '.jpeg') !== false);
-                                                            if ($isImg):
-                                                                $cleanRef = ltrim(str_replace('\\', '/', $refVal), '/');
-                                                                if (stripos($cleanRef, 'INVENTORY_SYSTEM') === 0) {
-                                                                    $cleanRef = ltrim(substr($cleanRef, strlen('INVENTORY_SYSTEM')), '/');
-                                                                }
-                                                                $imgUrl = "/INVENTORY_SYSTEM/" . $cleanRef;
-                                                                ?>
-                                                                <div style="margin-top: 4px;">
-                                                                    <button type="button" class="view-receipt-btn"
-                                                                        data-receipt-url="<?php echo htmlspecialchars($imgUrl, ENT_QUOTES, 'UTF-8'); ?>"
-                                                                        style="
-        font-size:11px;
-        padding:3px 6px;
-        border:none;
-        border-radius:4px;
-        background:rgba(52,152,219,0.1);
-        color:#3498db;
-        display:inline-flex;
-        align-items:center;
-        gap:4px;
-        font-weight:600;
-        cursor:pointer;
-        position:relative;
-        z-index:9999;
-        pointer-events:auto;
-    ">
-                                                                        <i class="fas fa-image"></i> View Receipt
-                                                                    </button>
-                                                                </div>
-                                                            <?php else: ?>
-                                                                <div style="font-size: 0.8em; color: var(--text-secondary);">
-                                                                    Ref: <?php echo htmlspecialchars($refVal); ?>
-                                                                </div>
-                                                            <?php endif; ?>
-                                                        <?php endif; ?>
-                                                    </td>
-                                                    <td>
-                                                        <?php
-                                                        $saleStatus = strtoupper(trim((string) ($row['Status'] ?? 'UNKNOWN')));
-                                                        $saleStatusClass = strtolower(str_replace([' ', '/'], ['-', '-'], $saleStatus));
-                                                        ?>
                                                         <span
-                                                            class="status-badge status-<?php echo htmlspecialchars($saleStatusClass === '' ? 'unknown' : $saleStatusClass); ?>">
-                                                            <?php echo htmlspecialchars($row['Status'] ?? '—'); ?>
+                                                            class="badge <?php echo $row['Total_Stock'] <= 2 ? 'variance-neg' : 'variance-pos'; ?>"
+                                                            style="color:white; padding: 4px 8px; border-radius: 4px;">
+                                                            <?php echo $row['Total_Stock']; ?> in stock
                                                         </span>
                                                     </td>
+                                                    <td class="no-print" style="text-align:center;">
+                                                        <div class="action-buttons" style="display:flex; justify-content:center;">
+                                                            <button class="btn btn-sm btn-secondary view-variants-btn"
+                                                                onclick="viewVariants(<?php echo $row['Product_ID']; ?>)" title="View Variants">
+                                                                <i class="fas fa-eye"></i>
+                                                            </button>
+                                                        </div>
+                                                    </td>
                                                 </tr>
-                                            <?php else: ?>
-                                                <?php if (($activity_filter ?? '') === 'void_items'): ?>
-                                                    <?php
-                                                    // Extract product name from item details (Notes)
-                                                    $details = $row['Notes'] ?? '';
-                                                    $detailsClean = preg_replace('/\[.*?\]/', '', $details);
-                                                    $productName = '';
-                                                    if (preg_match('/["\']([^"\']+)["\']/', $detailsClean, $m)) {
-                                                        $productName = trim($m[1]);
-                                                    } else {
-                                                        $productName = preg_replace('/\b(Removed|Cleared|from cart|from the cart)\b/i', '', $detailsClean);
-                                                        $productName = trim($productName, " \t\n\r\"'-.()");
-                                                    }
-                                                    // Derive brand as first word of product name if available
-                                                    $brandPart = '';
-                                                    if ($productName !== '') {
-                                                        $parts = preg_split('/\s+/', $productName);
-                                                        $brandPart = $parts[0] ?? '';
-                                                    }
-                                                    $displayDate = $entryDate ? date('M d, Y h:i A', strtotime($entryDate)) : '—';
-                                                    ?>
-                                                    <tr style="<?php echo $rowBorder; ?>">
-                                                        <td>
-                                                            <?php echo htmlspecialchars($displayDate); ?>
-                                                        </td>
-                                                        <td>
-                                                            <span class="<?php echo $badgeClass; ?>" title="
-                                <?php echo htmlspecialchars($badgeLabel); ?>">
-                                                                <?php echo htmlspecialchars($badgeLabel); ?>
-                                                            </span>
-                                                        </td>
-                                                        <td>
-                                                            <?php echo htmlspecialchars($brandPart ?: ($row['Brand'] ?? '—')); ?>
-                                                        </td>
-                                                        <td>
-                                                            <?php echo htmlspecialchars($productName ?: ($row['Product_Name'] ?? '—')); ?>
-                                                        </td>
-                                                        <td>
-
-                                                            <?php echo htmlspecialchars($row['Processed_By'] ?? '—'); ?>
-                                                        </td>
-                                                        <?php if (!in_array(($activity_filter ?? 'all'), ['returned', 'exchange'])): ?>
-                                                            <td style="font-size: 0.82rem; color: var(--text-secondary); max-width: 200px;">
-                                                                <?php echo $sourceLabel; ?>
-                                                            </td>
-                                                        <?php endif; ?>
-                                                    </tr>
-                                                <?php else: ?>
-                                                    <tr style="<?php echo $rowBorder; ?>">
-                                                        <td>
-                                                            <?php echo $entryDate ? date('M d, Y h:i A', strtotime($entryDate)) : '—'; ?>
-                                                        </td>
-                                                        <td>
-                                                            <span class="<?php echo $badgeClass; ?>"
-                                                                title="<?php echo htmlspecialchars($badgeLabel); ?>">
-                                                                <?php echo htmlspecialchars($badgeLabel); ?>
-                                                            </span>
-                                                        </td>
-                                                        <td><strong>
-                                                                <?php echo ($af === 'purchase_orders' && !empty($row['PO_Number']))
-                                                                    ? '' . htmlspecialchars($row['PO_Number'])
-                                                                    : htmlspecialchars($row['Activity_Number'] ?? $referenceNumber); ?>
-                                                            </strong></td>
-                                                        <?php if (in_array($af, ['returned', 'exchange'])): ?>
-                                                            <td style="font-size: 0.85em; color: var(--text-secondary);">
-                                                                <?php echo htmlspecialchars($row['Related_Sale_Number'] ?? '—'); ?>
-                                                            </td>
-                                                        <?php endif; ?>
-                                                        <?php $af = ($activity_filter ?? 'all'); ?>
-                                                        <?php if ($af !== 'void_transactions' && $af !== 'void_items' && $af !== 'return to vendor' && $af !== 'purchase_orders' && $af !== 'stock_adjustment' && $af !== 'returned' && $af !== 'exchange'): ?>
-                                                            <td>
-                                                                <span
-                                                                    class="status-badge status-<?php echo strtolower(str_replace(' ', '-', $row['Status'] ?? 'unknown')); ?>">
-                                                                    <?php echo htmlspecialchars($row['Status'] ?? '—'); ?>
-                                                                </span>
-                                                            </td>
-                                                        <?php endif; ?>
-                                                        <?php if ($af !== 'void_transactions'): ?>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['Brand'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['Product_Name'] ?? '—'); ?>
-                                                            </td>
-                                                            <td><code><?php echo htmlspecialchars($row['SKU'] ?? '—'); ?></code></td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($variantLabel); ?>
-                                                            </td>
-                                                        <?php endif; ?>
-                                                        <?php if ($af === 'purchase_orders'): ?>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['PO_Qty_Ordered'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['PO_Qty_Received'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>₱<?php echo number_format(floatval($row['Selling_Price'] ?? 0), 2); ?></td>
-                                                            <td>₱<?php echo number_format(floatval($row['Cost_Price'] ?? 0), 2); ?></td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['Previous_Stock'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['New_Stock'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['Processed_By'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <span
-                                                                    class="status-badge status-<?php echo strtolower(str_replace(' ', '-', $row['Status'] ?? 'unknown')); ?>">
-                                                                    <?php echo htmlspecialchars($row['Status'] ?? '—'); ?>
-                                                                </span>
-                                                            </td>
-                                                        <?php elseif ($af === 'stock_adjustment'): ?>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['Qty_Changed'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['Previous_Stock'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['New_Stock'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['Processed_By'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <span
-                                                                    class="status-badge status-<?php echo strtolower(str_replace(' ', '-', $row['Status'] ?? 'unknown')); ?>">
-                                                                    <?php echo htmlspecialchars($row['Status'] ?? '—'); ?>
-                                                                </span>
-                                                            </td>
-                                                        <?php elseif ($af === 'returned'): ?>
-                                                            <?php $returnedValue = floatval($row['Revenue'] ?? 0); ?>
-                                                            <td style="color: #c0392b; font-weight: 700;">
-                                                                <?php echo '₱' . number_format($returnedValue, 2); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['Previous_Stock'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['New_Stock'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['Processed_By'] ?? '—'); ?>
-                                                            </td>
-                                                        <?php elseif ($af === 'return to vendor'): ?>
-                                                            <td>₱<?php echo number_format(floatval($row['Cost_Price'] ?? 0), 2); ?></td>
-                                                            <td><?php echo htmlspecialchars($row['Qty_Changed'] ?? '—'); ?></td>
-                                                            <td>₱<?php echo number_format(floatval($row['Revenue'] ?? 0), 2); ?></td>
-                                                            <td><?php echo htmlspecialchars($row['Processed_By'] ?? '—'); ?></td>
-                                                            <td>
-                                                                <?php
-                                                                $rtvStatusRaw = strtoupper(trim($row['Status'] ?? 'COMPLETED'));
-                                                                $rtvStatusLabel = ($rtvStatusRaw === 'RETURNED') ? 'APPROVED' : ($row['Status'] ?? 'COMPLETED');
-                                                                $rtvStatusClass = strtolower(str_replace(' ', '-', $rtvStatusRaw === 'RETURNED' ? 'approved' : $rtvStatusRaw));
-                                                                ?>
-                                                                <span class="status-badge status-<?php echo $rtvStatusClass; ?>">
-                                                                    <?php echo htmlspecialchars($rtvStatusLabel); ?>
-                                                                </span>
-                                                            </td>
-                                                        <?php elseif ($af === 'exchange'): ?>
-                                                            <td
-                                                                style="color: <?php echo ($row['Exchange_Difference'] ?? 0) < 0 ? '#c0392b' : '#27ae60'; ?>; font-weight: 700;">
-                                                                <?php $val = $row['Exchange_Difference'] ?? 0;
-                                                                echo ($val < 0 ? '-₱' : '₱') . number_format(abs($val), 2); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['Previous_Stock'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['New_Stock'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['Processed_By'] ?? '—'); ?>
-                                                            </td>
-
-                                                        <?php else: ?>
-                                                            <td style="color: <?php echo $qtyColor; ?>; font-weight: 700;">
-                                                                <?php echo $qtyDisplay !== '' ? $qtyDisplay : '—'; ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['Previous_Stock'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['New_Stock'] ?? '—'); ?>
-                                                            </td>
-                                                            <td>
-                                                                <?php echo htmlspecialchars($row['Processed_By'] ?? '—'); ?>
-                                                            </td>
-                                                        <?php endif; ?>
-                                                        <?php if ($af === 'return to vendor'): ?>
-                                                            <td style="font-size: 0.82rem; color: var(--text-secondary); max-width: 200px;">
-                                                                <?php echo htmlspecialchars($row['Notes'] ?? '—'); ?>
-                                                            </td>
-                                                        <?php elseif (!in_array($af, ['returned', 'exchange'])): ?>
-                                                            <td style="font-size: 0.82rem; color: var(--text-secondary); max-width: 200px;">
-                                                                <?php echo $sourceLabel; ?>
-                                                            </td>
-                                                        <?php endif; ?>
-                                                        <?php if (in_array($af, ['returned', 'exchange'])): ?>
-                                                            <td>
-                                                                <span
-                                                                    class="status-badge status-<?php echo strtolower(str_replace(' ', '-', $row['Status'] ?? 'unknown')); ?>">
-                                                                    <?php echo htmlspecialchars($row['Status'] ?? '—'); ?>
-                                                                </span>
-                                                            </td>
-                                                        <?php endif; ?>
-                                                    </tr>
-                                                <?php endif; ?>
-                                            <?php endif; ?>
-                                            <?php
-                                            break;
-
-                                        case 'stock_movement':
+                                                <?php
+                                                break;
+                                            }
                                             $vId = (int) ($row['Variant_ID'] ?? 0);
                                             $movements = $row['Movements'] ?? [];
                                             $movementCount = count($movements);
@@ -7453,11 +9401,9 @@ WHERE ($date_cond)
                                             <tr class="parent-entry-row" id="parent-row-<?php echo $vId; ?>">
                                                 <!-- Col 1: Toggle expand button -->
                                                 <td class="no-print" style="text-align:center; padding:6px 4px !important; width:36px;">
-                                                    <button type="button" class="parent-toggle-btn"
-                                                        onclick="toggleParentChildRows(<?php echo $vId; ?>, this)"
-                                                        style="padding:3px 7px; font-size:0.72rem; min-width:30px;">
-                                                        <i class="fas fa-chevron-down"></i>
-                                                    </button>
+                                                        <button type="button" class="parent-toggle-btn collapsed"
+                                                            onclick="toggleParentChildRows(<?php echo $vId; ?>, this)"
+                                                            style="padding:3px 7px; font-size:0.72rem; min-width:30px;"><i class="fas fa-chevron-right"></i></button>
                                                 </td>
                                                 <!-- Col 2: Product / Brand + Movements count -->
                                                 <td>
@@ -7466,8 +9412,8 @@ WHERE ($date_cond)
                                                         <span
                                                             style="font-weight:700; font-size:0.88rem; color:var(--text-primary);"><?php echo htmlspecialchars($productName); ?></span>
                                                         <span
-                                                            style="display:inline-block; padding:1px 7px; border-radius:10px; font-size:0.72rem; font-weight:700; background:rgba(255,255,255,0.08); color:var(--text-secondary); margin-left:2px;">
-                                                            <?php echo $movementCount; ?>
+                                                            style="font-size:0.75rem; color:var(--text-muted);">
+                                                            · <?php echo $movementCount; ?>
                                                             Movement<?php echo $movementCount === 1 ? '' : 's'; ?>
                                                         </span>
                                                     </div>
@@ -7475,29 +9421,47 @@ WHERE ($date_cond)
                                                 <!-- Col 3: SKU -->
                                                 <td>
                                                     <code
-                                                        style="font-weight:700; font-size:0.8rem; color:var(--accent-primary);"><?php echo htmlspecialchars($sku); ?></code>
+                                                        style="font-weight:600; font-size:0.8rem; color:var(--text-secondary);"><?php echo htmlspecialchars($sku); ?></code>
                                                 </td>
                                                 <!-- Col 4: Size & Color -->
                                                 <td style="font-size:0.82rem;"><?php echo htmlspecialchars($sizeStr); ?> /
                                                     <?php echo htmlspecialchars($colorStr); ?>
                                                 </td>
                                                 <!-- Col 5: Current Stock -->
-                                                <td style="text-align:center;">
-                                                    <span
-                                                        style="display:inline-block; padding:2px 8px; border-radius:6px; font-weight:700; font-size:0.85rem; background:rgba(52,152,219,0.15); color:#3498db; border:1px solid rgba(52,152,219,0.3);">
-                                                        <?php echo number_format($currentStock); ?>
-                                                    </span>
+                                                <td
+                                                    style="text-align:center; font-size:0.85rem; font-weight:600; color:var(--text-primary);">
+                                                    <?php echo number_format($currentStock); ?>
                                                 </td>
                                                 <!-- Col 6: Inflow -->
                                                 <td style="text-align:center; color:#27ae60; font-weight:700; font-size:0.88rem;">
                                                     +<?php echo number_format($totalInflow); ?></td>
                                                 <!-- Col 7: Outflow -->
                                                 <td style="text-align:center; color:#e74c3c; font-weight:700; font-size:0.88rem;">
-                                                    −<?php echo number_format($totalOutflow); ?></td>
+                                                    -<?php echo number_format($totalOutflow); ?></td>
                                             </tr>
 
-                                            <!-- CHILD ENTRIES: STOCK MOVEMENTS -->
+                                            <!-- STOCK MOVEMENT ENTRIES -->
                                             <?php if ($movementCount > 0): ?>
+                                                <!-- Section header (replaces the repeating "CHILD" tag) -->
+                                                <tr class="child-movement-row child-movement-header child-of-<?php echo $vId; ?>">
+                                                    <td class="no-print" style="border-right:2px solid rgba(214,60,47,0.3);"></td>
+                                                    <td colspan="6" style="padding:9px 10px 3px 16px !important;">
+                                                        <div style="display:inline-flex; align-items:center; gap:8px;">
+                                                            <span style="font-size:0.74rem; font-weight:800; letter-spacing:0.07em; text-transform:uppercase; color:var(--text-primary);">Stock Movements</span>
+                                                            <span class="no-print" style="font-size:0.68rem; color:var(--text-muted);">
+                                                                <?php echo $movementCount; ?> record<?php echo $movementCount === 1 ? '' : 's'; ?> — SKU <?php echo htmlspecialchars($sku); ?>
+                                                            </span>
+                                                        </div>
+                                                    </td>
+                                                </tr>
+                                                <tr class="child-movement-row child-movement-header child-of-<?php echo $vId; ?>">
+                                                    <td class="no-print" style="border-right:2px solid rgba(214,60,47,0.3);"></td>
+                                                    <td style="padding:2px 10px 4px 16px !important; font-size:0.66rem; font-weight:700; text-transform:uppercase; letter-spacing:0.04em; color:var(--text-muted);">Date / Activity / Reference</td>
+                                                    <td style="padding:2px 10px 4px !important; font-size:0.66rem; font-weight:700; text-transform:uppercase; letter-spacing:0.04em; color:var(--text-muted);">Processed By</td>
+                                                    <td style="padding:2px 10px 4px !important; font-size:0.66rem; font-weight:700; text-transform:uppercase; letter-spacing:0.04em; color:var(--text-muted);">Notes / Reason</td>
+                                                    <td style="padding:2px 10px 4px !important; font-size:0.66rem; font-weight:700; text-transform:uppercase; letter-spacing:0.04em; color:var(--text-muted); text-align:center;">Stock (Prev &rarr; New)</td>
+                                                    <td colspan="2" style="padding:2px 10px 4px !important; font-size:0.66rem; font-weight:700; text-transform:uppercase; letter-spacing:0.04em; color:var(--text-muted); text-align:center;">Qty Change</td>
+                                                </tr>
                                                 <?php foreach ($movements as $mvIndex => $mv): ?>
                                                     <?php
                                                     $mvType = strtoupper(trim($mv['Activity_Type'] ?? ''));
@@ -7507,26 +9471,49 @@ WHERE ($date_cond)
                                                     $mvPrev = $mv['Previous_Stock'];
                                                     $mvNew = $mv['New_Stock'];
                                                     $mvBy = $mv['Processed_By'] ?? 'System';
-                                                    $mvNotes = trim($mv['Notes'] ?? '');
-                                                    if ($mvNotes === '')
-                                                        $mvNotes = '—';
-                                                    if (strlen($mvNotes) > 55) {
-                                                        $mvNotes = htmlspecialchars(substr($mvNotes, 0, 52)) . '…';
-                                                    } else {
-                                                        $mvNotes = htmlspecialchars($mvNotes);
-                                                    }
+$mvNotes = trim($mv['Notes'] ?? '');
+                    if ($mvNotes === '')
+                        $mvNotes = '—';
+                    $mvDisplayType = $mvType;
+                    if ($mvType === 'ADJUSTMENT') {
+                        if (stripos((string) ($mv['Notes'] ?? ''), '[CANCELLED ORDER RESTORE]') !== false) {
+                            $mvDisplayType = 'CANCELLED RESTORE';
+                        } elseif (stripos((string) ($mv['Notes'] ?? ''), '[INFO UPDATE]') !== false) {
+                            $mvDisplayType = 'SUPPLIER UPDATE';
+                        } else {
+                            $mvDisplayType = 'DAMAGED';
+                        }
+                    }
+                    // Display-only: tag non-finalized RTVs so the -4 style rows
+                    // are not mistaken for counted outflows (they are excluded
+                    // from IN/OUT totals below until APPROVED/RETURNED/COMPLETED).
+                    $mvExcludedRtv = ($mvType === 'RTV' && !in_array(strtoupper(trim($mv['Status'] ?? '')), ['APPROVED', 'RETURNED', 'COMPLETED'], true));
+                    // Highlight awaiting-payment sales with their live status
+                    // (e.g. SALE (PAYMENT VERIFICATION)) so the deducted-but-
+                    // uncounted row is visible instead of missing.
+                    $mvExcludedSale = ($mvType === 'SALE' && in_array(strtoupper(trim($mv['Status'] ?? '')), ['PAYMENT VERIFICATION', 'RE-UPLOAD PROOF OF PAYMENT'], true));
+                    if ($mvExcludedSale) {
+                        $mvDisplayType .= ' (' . strtoupper(trim($mv['Status'])) . ')';
+                    }
+                    if ($mvType === 'RTV' && !empty($mv['Status'])) {
+                        $mvDisplayType .= ' (' . strtoupper(trim($mv['Status'])) . ')';
+                    }
+                    $mvNotes = htmlspecialchars($mvNotes);
 
                                                     $badgeColor = '#95a5a6';
                                                     $isNegative = false;
+                                                    if ($mvType === 'ADJUSTMENT') {
+                                                        $badgeColor = ($mvDisplayType === 'EDIT PRODUCT') ? '#8e44ad' : (($mvDisplayType === 'CANCELLED RESTORE') ? '#27ae60' : '#f39c12');
+                                                    }
                                                     if ($mvPrev !== null && $mvNew !== null) {
                                                         $diff = $mvNew - $mvPrev;
                                                         if ($diff < 0)
                                                             $isNegative = true;
-                                                        $displayQty = ($diff >= 0 ? '+' : '−') . abs($diff);
+                                                        $displayQty = ($diff >= 0 ? '+' : '-') . abs($diff);
                                                     } else {
                                                         if (in_array($mvType, ['SALE', 'RTV', 'RETURN_SUPPLIER'])) {
                                                             $isNegative = true;
-                                                            $displayQty = '−' . abs($mvQty);
+                                                            $displayQty = '-' . abs($mvQty);
                                                         } else {
                                                             $displayQty = '+' . abs($mvQty);
                                                         }
@@ -7534,7 +9521,7 @@ WHERE ($date_cond)
 
                                                     switch ($mvType) {
                                                         case 'SALE':
-                                                            $badgeColor = '#e74c3c';
+                                                            $badgeColor = !empty($mvExcludedSale) ? '#95a5a6' : '#e74c3c';
                                                             break;
                                                         case 'PURCHASE ORDER':
                                                         case 'ADD PRODUCT':
@@ -7548,29 +9535,26 @@ WHERE ($date_cond)
                                                             $badgeColor = '#9b59b6';
                                                             break;
                                                         case 'ADJUSTMENT':
-                                                            $badgeColor = '#f39c12';
                                                             break;
                                                         case 'VOID':
                                                         case 'RTV':
                                                             $badgeColor = '#e67e22';
+                                                            break;
+                                                        case 'OPENING':
+                                                            $badgeColor = '#3498db';
                                                             break;
                                                     }
                                                     ?>
                                                     <tr class="child-movement-row child-of-<?php echo $vId; ?>">
                                                         <!-- Col 1: empty (no toggle needed for children) -->
                                                         <td class="no-print" style="border-right:2px solid rgba(214,60,47,0.3);"></td>
-                                                        <!-- Col 2: CHILD label + date + type badge + reference -->
+                                                        <!-- Col 2: date + type badge + reference -->
                                                         <td style="padding-left:16px !important;">
-                                                            <div class="child-indicator-label" style="padding-left:0; margin-bottom:2px;">
-                                                                <i class="fas fa-level-up-alt fa-rotate-90" style="font-size:0.65rem;"></i>
-                                                                <span style="font-size:0.72rem; color:var(--text-muted);">CHILD — Stock Movement
-                                                                    #<?php echo ($mvIndex + 1); ?></span>
-                                                            </div>
-                                                            <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap; margin-top:2px;">
+                                                            <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
                                                                 <span
                                                                     style="font-size:0.72rem; color:var(--text-secondary);"><?php echo $mvDate; ?></span>
                                                                 <span
-                                                                    style="display:inline-block; padding:1px 6px; border-radius:8px; font-size:0.68rem; font-weight:700; color:#fff; background:<?php echo $badgeColor; ?>;"><?php echo htmlspecialchars($mvType); ?></span>
+                                                                    style="display:inline-block; font-size:0.75rem; font-weight:700; color:<?php echo $badgeColor; ?>; background:transparent;"><?php echo htmlspecialchars($mvDisplayType); ?></span>
                                                                 <code
                                                                     style="font-size:0.68rem; color:var(--text-secondary);"><?php echo htmlspecialchars($mvRef); ?></code>
                                                             </div>
@@ -7580,26 +9564,27 @@ WHERE ($date_cond)
                                                             <?php echo htmlspecialchars($mvBy); ?>
                                                         </td>
                                                         <!-- Col 4: Notes -->
-                                                        <td style="font-size:0.75rem; color:var(--text-muted); overflow:hidden; text-overflow:ellipsis; max-width:0;"
+                                                        <td style="font-size:0.75rem; color:var(--text-muted); white-space:pre-line; word-break:break-word;"
                                                             title="<?php echo htmlspecialchars($mv['Notes'] ?? ''); ?>"><?php echo $mvNotes; ?></td>
-                                                        <!-- Col 5: Stock flow prev→new -->
+                                                        <!-- Col 5: Stock flow prev&rarr;new -->
                                                         <td style="text-align:center; font-size:0.78rem; color:var(--text-secondary);">
                                                             <?php if ($mvPrev !== null && $mvNew !== null): ?>
-                                                                <?php echo (int) $mvPrev; ?> → <strong
+                                                                <?php echo (int) $mvPrev; ?> &rarr; <strong
                                                                     style="color:var(--text-primary);"><?php echo (int) $mvNew; ?></strong>
                                                             <?php else: ?>&mdash;<?php endif; ?>
                                                         </td>
                                                         <!-- Col 6+7: Qty change spanning 2 cols -->
                                                         <td colspan="2"
-                                                            style="text-align:center; font-weight:700; font-size:0.88rem; color:<?php echo $isNegative ? '#e74c3c' : '#27ae60'; ?>;">
-                                                            <?php echo $displayQty; ?>
+                                                            style="text-align:center; font-weight:700; font-size:0.88rem; color:<?php echo (!empty($mvExcludedRtv) || !empty($mvExcludedSale)) ? 'var(--text-muted)' : ($isNegative ? '#e74c3c' : '#27ae60'); ?>;"
+                                                            <?php if (!empty($mvExcludedRtv)): ?>title="Not counted in OUT — RTV not yet finalized (no stock deducted). Counts only when APPROVED / RETURNED / COMPLETED."<?php elseif (!empty($mvExcludedSale)): ?>title="Not counted in OUT — awaiting payment verification (stock already reserved). Counts when payment is verified."<?php endif; ?>>
+                                                            <?php echo $displayQty; ?><?php if (!empty($mvExcludedRtv) || !empty($mvExcludedSale)): ?> <span style="font-size:0.65rem; font-weight:600;">(pending)</span><?php endif; ?>
                                                         </td>
                                                     </tr>
                                                 <?php endforeach; ?>
                                             <?php else: ?>
                                                 <tr class="child-movement-row child-of-<?php echo $vId; ?>">
                                                     <td class="no-print"></td>
-                                                    <td colspan="6"
+                                                        <td colspan="6"
                                                         style="padding-left:30px !important; font-size:0.8rem; color:var(--text-muted); font-style:italic;">
                                                         <i class="fas fa-level-up-alt fa-rotate-90"
                                                             style="font-size:0.65rem; color:#e74c3c;"></i>&nbsp; No stock movement records found
@@ -7648,6 +9633,33 @@ WHERE ($date_cond)
                     </div>
                 <?php endif; ?>
 
+                <?php if ($report_type === 'stock_movement' && !empty($summary)): ?>
+                    <!-- Movement summary sits below filters + table on this report -->
+                    <div class="summary-grid" style="margin-top:20px;">
+                        <?php if (($sm_view ?? 'movement') === 'catalog'): ?>
+                            <?php
+                            $smCatFull = $smCatalogFull ?? [];
+                            $smCatActive = count(array_filter($smCatFull, fn($p) => ($p['Status'] ?? '') == 'ACTIVE'));
+                            $smCatOos = count(array_filter($smCatFull, fn($p) => (int) ($p['Total_Stock'] ?? 0) <= 0));
+                            ?>
+                            <div class="summary-box">
+                                <h4>Total Products</h4>
+                                <div class="value"><?php echo number_format(count($smCatFull)); ?></div>
+                            </div>
+                            <div class="summary-box profit">
+                                <h4>Active</h4>
+                                <div class="value"><?php echo number_format($smCatActive); ?></div>
+                            </div>
+                            <div class="summary-box cost">
+                                <h4>Out of Stock</h4>
+                                <div class="value"><?php echo number_format($smCatOos); ?></div>
+                            </div>
+                        <?php else: ?>
+                            
+                        <?php endif; ?>
+                    </div>
+                <?php endif; ?>
+
                 <?php
             else: ?>
                 <div class="empty-state">
@@ -7663,72 +9675,32 @@ WHERE ($date_cond)
     <!-- External JavaScript -->
     <!-- Receipt Viewer Modal -->
     <div id="receiptModal" class="modal"
-        style="display:none; position:fixed; z-index:3000; left:0; top:0; width:100%; height:100%; overflow:auto; background:rgba(0,0,0,0.75);">
+        style="display:none; position:fixed; z-index:99999; left:0; top:0; width:100vw; height:100vh; background:rgba(0,0,0,0.85); backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px); align-items:center; justify-content:center; padding:16px; box-sizing:border-box;">
 
-        <div style="
-        position:relative;
-        width:90%;
-        max-width:900px;
-        margin:40px auto;
-        background:#fff;
-        border-radius:10px;
-        overflow:hidden;
-        box-shadow:0 10px 40px rgba(0,0,0,0.5);
-    ">
+        <div
+            style="position:relative; width:100%; max-width:540px; background:#18181b; border:1.5px solid #27272a; border-radius:14px; overflow:hidden; box-shadow:0 25px 50px -12px rgba(0,0,0,0.8); display:flex; flex-direction:column; max-height:90vh;">
 
             <!-- Header -->
-            <div style="
-            display:flex;
-            justify-content:space-between;
-            align-items:center;
-            padding:12px 18px;
-            background:#111;
-            color:#fff;
-        ">
-                <strong style="font-size:16px;">
-                    Receipt
-                </strong>
+            <div
+                style="display:flex; justify-content:space-between; align-items:center; padding:14px 18px; background:#18181b; border-bottom:1px solid #27272a; color:#fff;">
+                <div
+                    style="display:flex; align-items:center; gap:8px; font-weight:700; font-size:0.95rem; color:#ffffff;">
+                
+                    <i class="fas fa-receipt" style="color:var(--accent-primary, #c11b17);"></i> Payment Proof & Receipt
+                </div>
 
-                <button type="button" onclick="closeReceipt()" style="
-                    width:32px;
-                    height:32px;
-                    border:none;
-                    border-radius:50%;
-                    background:#c00;
-                    color:#fff;
-                    font-size:22px;
-                    line-height:28px;
-                    cursor:pointer;
-                ">
+                <button type="button" onclick="closeReceipt()"
+                    style="width:30px; height:30px; border:none; border-radius:50%; background:#dc2626; color:#ffffff; font-size:18px; line-height:1; cursor:pointer; display:flex; align-items:center; justify-content:center; transition:background 0.2s ease;"
+                    title="Close">
                     &times;
                 </button>
             </div>
 
-            <!-- Receipt Image -->
-            <div style="
-            padding:20px;
-            text-align:center;
-            background:#222;
-            max-height:75vh;
-            overflow:auto;
-        ">
-                <img id="receiptImage" src="" alt="Receipt" style="
-                    max-width:100%;
-                    max-height:70vh;
-                    object-fit:contain;
-                    border-radius:5px;
-                ">
-            </div>
-
-            <!-- Footer -->
-            <div style="
-            padding:12px 18px;
-            text-align:right;
-            background:#fff;
-            border-top:1px solid #ddd;
-        ">
-
-
+            <!-- Receipt Image Container -->
+            <div
+                style="padding:16px; text-align:center; background:#09090b; overflow-y:auto; flex:1; display:flex; align-items:center; justify-content:center; min-height:220px;">
+                <img id="receiptImage" src="" alt="Receipt"
+                    style="max-width:100%; max-height:75vh; object-fit:contain; border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,0.6);">
             </div>
         </div>
     </div>
@@ -7843,11 +9815,11 @@ WHERE ($date_cond)
             });
         });
 
-        // Hierarchical movemen        t row toggles for Inventory Health
+        // Hierarchical movement row toggles for Inventory Health
         function toggleParentChildRows(variantId, btn) {
             const childRows = document.querySelectorAll('.child-of-' + variantId);
             if (!childRows.length) return;
-            const isHidden = childRows[0].style.display === 'none';
+            const isHidden = window.getComputedStyle(childRows[0]).display === 'none';
             childRows.forEach(row => {
                 row.style.display = isHidden ? 'table-row' : 'none';
             });
@@ -7893,7 +9865,7 @@ WHERE ($date_cond)
             if (!modal || !image) return;
 
             image.src = imageUrl;
-            modal.style.display = 'block';
+            modal.style.display = 'flex';
         }
         document.addEventListener('click', function (event) {
             const button = event.target.closest('.view-receipt-btn');
@@ -7936,73 +9908,316 @@ WHERE ($date_cond)
             }
         });
 
-        function viewAuditDetails(auditId, date, type) {
-            const container = document.getElementById('auditDetailsContent');
-            container.innerHTML = '<tr><td colspan="9" style="text-align:center; padding: 20px;">Loading...</td></tr>';
-            document.getElementById('auditDetailTitle').textContent = 'Audit Details - ' + date;
-            document.getElementById('auditModal').style.display = 'block';
+        function viewAuditLogEvent(data) {
+            document.getElementById('auditEventTitle').textContent = data.activity + ' — ' + data.date;
 
-            fetch('reports.php?get_audit_details=' + auditId)
+            /*
+             * One unified details table. Sales rows additionally report their
+             * channel (Order Type), the transaction's real status, and its
+             * money breakdown (Subtotal / Discount / Total Amount); a Walk-in
+             * Sale shows its sales status (normally Completed) and never an
+             * online-order status such as 'Preparing to Ship'.
+             */
+            const auditPeso = v => (v === null || v === undefined || v === '')
+                ? '-'
+                : '₱' + Number(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+            let infoHtml = '<table class="report-table" style="width:100%; border-collapse:collapse;">';
+            infoHtml += auditInfoRow('Date/Time', data.date);
+            if (data.transaction_number) {
+                infoHtml += auditInfoRow(data.number_label || 'Transaction Number', data.transaction_number);
+            }
+            if (data.order_type) {
+                infoHtml += auditInfoRow('Order Type', data.order_type);
+            }
+            infoHtml += auditInfoRow('Status', data.sale_status || data.status || '-');
+            // The transaction's own figures, for Sales rows only. Discount is the
+            // real deduction (Subtotal - Total), so the three always agree.
+            if (data.order_type) {
+                infoHtml += auditInfoRow('Subtotal', auditPeso(data.sale_subtotal));
+                infoHtml += auditInfoRow('Discount', auditPeso(data.sale_discount));
+                infoHtml += auditInfoRow('Total Amount', auditPeso(data.sale_total));
+                infoHtml += auditInfoRow('Promo', renderAuditPromo(data.sale_promo));
+            }
+            infoHtml += auditInfoRow('User', data.user);
+            infoHtml += auditInfoRow('User Type', data.role);
+            infoHtml += '<tr><td style="padding:10px; font-weight:700; color:var(--text-secondary); border-bottom:1px solid var(--border-color);">Activity</td><td style="padding:10px; border-bottom:1px solid var(--border-color);"><strong>' + data.activity + '</strong></td></tr>';
+            infoHtml += '<tr><td style="padding:10px; font-weight:700; color:var(--text-secondary);">Details</td><td style="padding:10px;">' + data.details + '</td></tr>';
+            infoHtml += '</table>';
+            document.getElementById('auditEventInfo').innerHTML = infoHtml;
+
+            const itemsContainer = document.getElementById('auditEventItems');
+            if (data.source_table === 'daily_audits' && Array.isArray(data.items) && data.items.length > 0) {
+                let tableHtml = '<h4 style="margin:16px 0 10px; font-size:0.9rem; font-weight:700; color:var(--text-primary);">Audit Item Details</h4>';
+                tableHtml += '<table class="report-table" style="width:100%; border-collapse:collapse;"><thead><tr>';
+                tableHtml += '<th style="padding:8px; text-align:left; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">Product</th>';
+                tableHtml += '<th style="padding:8px; text-align:left; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">SKU</th>';
+                tableHtml += '<th style="padding:8px; text-align:left; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">Size</th>';
+                tableHtml += '<th style="padding:8px; text-align:left; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">Color</th>';
+                tableHtml += '<th style="padding:8px; text-align:center; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">Expected</th>';
+                tableHtml += '<th style="padding:8px; text-align:center; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">Counted</th>';
+                tableHtml += '<th style="padding:8px; text-align:center; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">Variance</th>';
+                tableHtml += '<th style="padding:8px; text-align:left; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">Reason</th>';
+                tableHtml += '</tr></thead><tbody>';
+                data.items.forEach(function(item) {
+                    const variance = item.Variance || 0;
+                    const varClass = variance == 0 ? 'variance-zero' : (variance > 0 ? 'variance-pos' : 'variance-neg');
+                    tableHtml += '<tr>';
+                    tableHtml += '<td style="padding:8px; border-bottom:1px solid var(--border-color);"><strong>' + (item.Brand || 'N/A') + ' ' + (item.Product_Name || 'N/A') + '</strong></td>';
+                    tableHtml += '<td style="padding:8px; border-bottom:1px solid var(--border-color);">' + (item.SKU || '-') + '</td>';
+                    tableHtml += '<td style="padding:8px; border-bottom:1px solid var(--border-color);">' + (item.Size || '-') + '</td>';
+                    tableHtml += '<td style="padding:8px; border-bottom:1px solid var(--border-color);">' + (item.Color_Name || '-') + '</td>';
+                    tableHtml += '<td style="padding:8px; border-bottom:1px solid var(--border-color); text-align:center;">' + (item.Expected_Qty ?? '-') + '</td>';
+                    tableHtml += '<td style="padding:8px; border-bottom:1px solid var(--border-color); text-align:center; font-weight:600;">' + (item.Counted_Qty ?? '-') + '</td>';
+                    tableHtml += '<td style="padding:8px; border-bottom:1px solid var(--border-color); text-align:center;"><span class="variance-badge ' + varClass + '">' + (variance > 0 ? '+' : '') + variance + '</span></td>';
+                    tableHtml += '<td style="padding:8px; border-bottom:1px solid var(--border-color);">' + (item.Reason || '-') + '</td>';
+                    tableHtml += '</tr>';
+                });
+                tableHtml += '</tbody></table>';
+                itemsContainer.innerHTML = tableHtml;
+            } else if (Array.isArray(data.items) && data.items.length > 0 && data.inventory_item_type) {
+                itemsContainer.innerHTML = renderAuditInventoryItems(data.items, data.inventory_item_type);
+            } else {
+                itemsContainer.innerHTML = '';
+            }
+
+            // Sales rows open the whole transaction, not just the single logged event.
+            // The unified details table above already shows Order Type, Status and
+            // Details, so only the order/status history and the line items are added here.
+            const salesContainer = document.getElementById('auditEventSales');
+            if (data.sale_id) {
+                salesContainer.innerHTML = '<p style="color:var(--text-secondary); font-size:0.82rem; margin:14px 0 0;">Loading transaction details<span class="invMove-dots">...</span></p>';
+                fetch('reports.php?get_sale_details=' + encodeURIComponent(data.sale_id))
+                    .then(r => r.json())
+                    .then(sale => {
+                        if (!sale || sale.error) {
+                            salesContainer.innerHTML = '<p style="color:#e74c3c; font-size:0.82rem; margin:14px 0 0;">' +
+                                ((sale && sale.error) ? sale.error : 'Transaction details unavailable.') + '</p>';
+                            return;
+                        }
+                        salesContainer.innerHTML = renderAuditSaleDetails(sale);
+                    })
+                    .catch(() => {
+                        salesContainer.innerHTML = '<p style="color:#e74c3c; font-size:0.82rem; margin:14px 0 0;">Failed to load transaction details.</p>';
+                    });
+            } else {
+                salesContainer.innerHTML = '';
+            }
+
+            document.getElementById('auditEventModal').style.display = 'block';
+        }
+
+        function renderAuditInventoryItems(items, type) {
+            const isPurchaseOrder = type === 'purchase_order';
+            const title = isPurchaseOrder ? 'Purchase Order Products' : 'Returned Products';
+            const headers = isPurchaseOrder
+                ? ['Product', 'SKU', 'Variant', 'Ordered', 'Received', 'Returned', 'Status']
+                : ['Product', 'SKU', 'Variant', 'PO Number', 'Return Qty', 'Status', 'Reason'];
+            let html = '<h4 style="margin:16px 0 10px; font-size:0.9rem; font-weight:700; color:var(--text-primary);">' + title + ' (' + items.length + ')</h4>';
+            html += '<table class="report-table" style="width:100%; border-collapse:collapse;"><thead><tr>';
+            headers.forEach(label => {
+                html += '<th style="padding:8px; text-align:left; font-size:0.72rem; text-transform:uppercase;">' + label + '</th>';
+            });
+            html += '</tr></thead><tbody>';
+            items.forEach(item => {
+                const product = [item.Brand, item.Product_Name].filter(Boolean).join(' ') || '-';
+                const variant = [
+                    [item.Size, item.Size_Unit].filter(Boolean).join(' '),
+                    item.Color_Name
+                ].filter(Boolean).join(' / ') || '-';
+                const values = isPurchaseOrder
+                    ? [product, item.SKU || '-', variant, item.Quantity_Ordered ?? '-', item.Quantity_Received ?? 0, item.Quantity_Returned ?? 0, item.Status || '-']
+                    : [product, item.SKU || '-', variant, item.PO_Number || '-', item.Quantity ?? '-', item.RTV_Status || '-', item.Return_Reason || '-'];
+                html += '<tr>' + values.map(value =>
+                    '<td style="padding:8px; border-bottom:1px solid var(--border-color);">' + auditEsc(value) + '</td>'
+                ).join('') + '</tr>';
+            });
+            html += '</tbody></table>';
+            return html;
+        }
+
+        function auditInfoRow(label, value) {
+            return '<tr><td style="padding:10px; width:36%; font-weight:700; color:var(--text-secondary); border-bottom:1px solid var(--border-color);">' +
+                label + '</td><td style="padding:10px; border-bottom:1px solid var(--border-color);">' +
+                (value === null || value === undefined || value === '' ? '-' : value) + '</td></tr>';
+        }
+
+        /*
+         * The Promo cell: NONE when the sale had no promo, otherwise one line per
+         * promo reading "<name> — <product(s)> [+N FREE] — <amount>", e.g.
+         * "B1T1 — Samba OG (Adidas) (+1 FREE) — ₱1,500.00".
+         */
+        function renderAuditPromo(lines) {
+            if (!Array.isArray(lines) || lines.length === 0) return 'NONE';
+            const peso = v => (v === null || v === undefined || v === '')
+                ? '-'
+                : '₱' + Number(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+            return lines.map(function (l) {
+                l = l || {};
+                let s = l.name || 'Promo';
+                if (Array.isArray(l.products) && l.products.length) s += ' — ' + l.products.join(', ');
+                if (l.free_qty) s += ' (+' + l.free_qty + ' FREE)';
+                if (l.discount !== null && l.discount !== undefined && l.discount !== '') s += ' — ' + peso(l.discount);
+                return auditEsc(s);
+            }).join('<br>');
+        }
+
+        function auditEsc(v) {
+            if (v === null || v === undefined) return '';
+            return String(v)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+
+        /*
+         * Only the order/status history and the line items are rendered here.
+         * The transaction's own fields (Date/Time, Transaction Number, Order Type,
+         * Status, User, User Type, Activity, Details) live in the single unified
+         * table above, so there is no second details table and no separate
+         * "Online Order Details" / "Walk-in Sale Details" section.
+         */
+        function renderAuditSaleDetails(sale) {
+            const peso = v => (v === null || v === undefined || v === '') ? '-' : '₱' + Number(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+            const when = v => {
+                if (!v) return '-';
+                const d = new Date(String(v).replace(' ', 'T'));
+                return isNaN(d.getTime()) ? auditEsc(v) : d.toLocaleString();
+            };
+
+            let html = '';
+            const history = Array.isArray(sale.status_history) ? sale.status_history : [];
+            html += '<h4 style="margin:18px 0 8px; font-size:0.9rem; font-weight:700; color:var(--text-primary);">Order / Status History</h4>';
+            if (!history.length) {
+                html += '<p style="color:var(--text-secondary); font-size:0.82rem;">No status history recorded for this transaction.</p>';
+            } else {
+                html += '<table class="report-table" style="width:100%; border-collapse:collapse;"><thead><tr>';
+                html += '<th style="padding:7px 10px; text-align:left; font-size:0.72rem; text-transform:uppercase;">#</th>';
+                html += '<th style="padding:7px 10px; text-align:left; font-size:0.72rem; text-transform:uppercase;">Date/Time</th>';
+                html += '<th style="padding:7px 10px; text-align:left; font-size:0.72rem; text-transform:uppercase;">Status</th>';
+                html += '<th style="padding:7px 10px; text-align:left; font-size:0.72rem; text-transform:uppercase;">Processed By</th>';
+                html += '<th style="padding:7px 10px; text-align:left; font-size:0.72rem; text-transform:uppercase;">Notes</th>';
+                html += '</tr></thead><tbody>';
+                history.forEach((h, i) => {
+                    html += '<tr>';
+                    html += '<td style="padding:7px 10px; border-bottom:1px solid var(--border-color);">' + (i + 1) + '</td>';
+                    html += '<td style="padding:7px 10px; border-bottom:1px solid var(--border-color); white-space:nowrap;">' + when(h.Transaction_Date) + '</td>';
+                    html += '<td style="padding:7px 10px; border-bottom:1px solid var(--border-color);"><strong>' + auditEsc(h.Status_Label || '-') + '</strong></td>';
+                    html += '<td style="padding:7px 10px; border-bottom:1px solid var(--border-color);">' + auditEsc(h.Processed_By_Name || '-') + '</td>';
+                    html += '<td style="padding:7px 10px; border-bottom:1px solid var(--border-color);">' + auditEsc(h.Notes || '-') + '</td>';
+                    html += '</tr>';
+                });
+                html += '</tbody></table>';
+            }
+
+            if (Array.isArray(sale.items) && sale.items.length) {
+                html += '<h4 style="margin:18px 0 8px; font-size:0.9rem; font-weight:700; color:var(--text-primary);">Items (' + sale.items.length + ')</h4>';
+                html += '<table class="report-table" style="width:100%; border-collapse:collapse;"><thead><tr>';
+                html += '<th style="padding:7px 10px; text-align:left; font-size:0.72rem; text-transform:uppercase;">Product</th>';
+                html += '<th style="padding:7px 10px; text-align:left; font-size:0.72rem; text-transform:uppercase;">SKU</th>';
+                html += '<th style="padding:7px 10px; text-align:left; font-size:0.72rem; text-transform:uppercase;">Variant</th>';
+                html += '<th style="padding:7px 10px; text-align:center; font-size:0.72rem; text-transform:uppercase;">Qty</th>';
+                html += '<th style="padding:7px 10px; text-align:right; font-size:0.72rem; text-transform:uppercase;">Subtotal</th>';
+                html += '</tr></thead><tbody>';
+                sale.items.forEach(it => {
+                    const variant = [it.Size, it.Color_Name].filter(Boolean).join(' / ');
+                    html += '<tr>';
+                    html += '<td style="padding:7px 10px; border-bottom:1px solid var(--border-color);"><strong>' + auditEsc((it.Brand ? it.Brand + ' ' : '') + (it.Product_Name || '-')) + '</strong></td>';
+                    html += '<td style="padding:7px 10px; border-bottom:1px solid var(--border-color);">' + auditEsc(it.SKU || '-') + '</td>';
+                    html += '<td style="padding:7px 10px; border-bottom:1px solid var(--border-color);">' + auditEsc(variant || '-') + '</td>';
+                    html += '<td style="padding:7px 10px; border-bottom:1px solid var(--border-color); text-align:center;">' + auditEsc(it.Quantity ?? '-') + '</td>';
+                    html += '<td style="padding:7px 10px; border-bottom:1px solid var(--border-color); text-align:right;">' + peso(it.Subtotal) + '</td>';
+                    html += '</tr>';
+                });
+                html += '</tbody></table>';
+            }
+
+            return html;
+        }
+
+        function closeAuditEventModal() {
+            document.getElementById('auditEventModal').style.display = 'none';
+        }
+
+        function varianceBadgeHtml(v) {
+            if (v === null || v === undefined) return '<span style="color:var(--text-secondary);">-</span>';
+            const num = Number(v);
+            const cls = num == 0 ? 'variance-zero' : (num > 0 ? 'variance-pos' : 'variance-neg');
+            return '<span class="variance-badge ' + cls + '" style="font-weight:700; font-size:0.78rem;">' + (num > 0 ? '+' : '') + num + '</span>';
+        }
+
+        function viewDailyAuditDetails(auditId, dateStr) {
+            const container = document.getElementById('dailyAuditDetailsContent');
+            container.innerHTML = '<p style="text-align:center; padding:24px; color:var(--text-secondary);">Loading details...</p>';
+            document.getElementById('dailyAuditSummaryInfo').innerHTML = '';
+            document.getElementById('dailyAuditDetailTitle').textContent = 'Daily Inventory Audit Details - ' + dateStr;
+            document.getElementById('dailyAuditModal').style.display = 'block';
+
+            fetch('reports.php?get_audit_details=' + encodeURIComponent(auditId))
                 .then(response => response.json())
-                .then(res => {
-                    const items = res.items || (Array.isArray(res) ? res : []);
-                    if (!Array.isArray(items) || items.length === 0) {
-                        container.innerHTML = '<tr><td colspan="9" style="text-align:center; padding: 20px;">No audit details found.</td></tr>';
+                .then(data => {
+                    if (data.error) {
+                        container.innerHTML = '<p style="color:#e74c3c; text-align:center; padding:24px;">' + data.error + '</p>';
                         return;
                     }
 
-                    if (res.audit_date) {
-                        document.getElementById('auditDetailTitle').textContent = 'Audit Details - ' + res.audit_date;
+                    let summaryHtml = '<div style="display:flex; flex-wrap:wrap; gap:8px 24px; margin-bottom:14px;">';
+                    summaryHtml += '<span style="font-size:0.8rem; color:var(--text-secondary);"><strong style="color:var(--text-primary);">Audit Date:</strong> ' + (data.audit_date || dateStr) + '</span>';
+                    summaryHtml += (data.has_sod ? '<span class="status-badge status-staff" style="background:var(--accent-primary, #c11b17); color:var(--text-on-accent, #fff);">Start of Day: Completed</span>' : '<span class="status-badge status-pending" style="background:var(--bg-surface-strong, rgba(0,0,0,0.08)); color:var(--text-secondary); border:1px solid var(--border-color);">Start of Day: Not recorded</span>');
+                    summaryHtml += (data.has_eod ? '<span class="status-badge status-staff" style="background:#7f1d1d; color:var(--text-on-accent, #fff);">End of Day: Completed</span>' : '<span class="status-badge status-pending" style="background:var(--bg-surface-strong, rgba(0,0,0,0.08)); color:var(--text-secondary); border:1px solid var(--border-color);">End of Day: Not recorded</span>');
+                    summaryHtml += '</div>';
+                    document.getElementById('dailyAuditSummaryInfo').innerHTML = summaryHtml;
+
+                    let html = '<table class="report-table" style="width:100%; border-collapse:collapse;"><thead><tr>';
+                    html += '<th style="padding:8px; text-align:left; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">Product / Variant</th>';
+                    html += '<th style="padding:8px; text-align:left; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">SKU</th>';
+                    html += '<th style="padding:8px; text-align:left; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">Size</th>';
+                    html += '<th style="padding:8px; text-align:left; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">Color</th>';
+                    html += '<th style="padding:8px; text-align:center; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">Expected</th>';
+                    html += '<th style="padding:8px; text-align:center; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">SOD Count</th>';
+                    html += '<th style="padding:8px; text-align:center; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">SOD Var</th>';
+                    html += '<th style="padding:8px; text-align:center; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">EOD Count</th>';
+                    html += '<th style="padding:8px; text-align:center; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">EOD Var</th>';
+                    html += '<th style="padding:8px; text-align:left; font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em;">Reason</th>';
+                    html += '</tr></thead><tbody>';
+
+                    if (!Array.isArray(data.items) || data.items.length === 0) {
+                        html += '<tr><td colspan="10" style="padding:24px; text-align:center; color:var(--text-secondary);">No audit details recorded for this date.</td></tr>';
+                    } else {
+                        data.items.forEach(function(item) {
+                            const itemHasSod = item.SOD_Counted_Qty !== null && item.SOD_Counted_Qty !== undefined;
+                            const itemHasEod = item.EOD_Counted_Qty !== null && item.EOD_Counted_Qty !== undefined;
+                            const sodVar = itemHasSod ? Number(item.SOD_Variance) : null;
+                            const eodVar = itemHasEod ? Number(item.EOD_Variance) : null;
+                            const sodReason = itemHasSod ? (item.SOD_Reason || '-') : '-';
+                            const eodReason = itemHasEod ? (item.EOD_Reason || '-') : '-';
+                            const reasons = [];
+                            if (sodReason !== '-') reasons.push('SOD: ' + sodReason);
+                            if (eodReason !== '-') reasons.push('EOD: ' + eodReason);
+                            const reasonText = reasons.length > 0 ? reasons.join('<br>') : '-';
+
+                            html += '<tr>';
+                            html += '<td style="padding:8px; border-bottom:1px solid var(--border-color);"><strong>' + (item.Brand || 'N/A') + ' ' + (item.Product_Name || 'N/A') + '</strong></td>';
+                            html += '<td style="padding:8px; border-bottom:1px solid var(--border-color);">' + (item.SKU || '-') + '</td>';
+                            html += '<td style="padding:8px; border-bottom:1px solid var(--border-color);">' + (item.Size || '-') + '</td>';
+                            html += '<td style="padding:8px; border-bottom:1px solid var(--border-color);">' + (item.Color_Name || '-') + '</td>';
+                            html += '<td style="padding:8px; border-bottom:1px solid var(--border-color); text-align:center;">' + (item.Expected_Qty === null || item.Expected_Qty === undefined ? '-' : item.Expected_Qty) + '</td>';
+                            html += '<td style="padding:8px; border-bottom:1px solid var(--border-color); text-align:center; font-weight:600;">' + (itemHasSod ? item.SOD_Counted_Qty : '-') + '</td>';
+                            html += '<td style="padding:8px; border-bottom:1px solid var(--border-color); text-align:center;">' + varianceBadgeHtml(sodVar) + '</td>';
+                            html += '<td style="padding:8px; border-bottom:1px solid var(--border-color); text-align:center; font-weight:600;">' + (itemHasEod ? item.EOD_Counted_Qty : '-') + '</td>';
+                            html += '<td style="padding:8px; border-bottom:1px solid var(--border-color); text-align:center;">' + varianceBadgeHtml(eodVar) + '</td>';
+                            html += '<td style="padding:8px; border-bottom:1px solid var(--border-color); max-width:180px; word-wrap:break-word;">' + reasonText + '</td>';
+                            html += '</tr>';
+                        });
                     }
-
-                    let html = '';
-                    items.forEach(item => {
-                        const sodVal = (item.SOD_Counted_Qty !== null && item.SOD_Counted_Qty !== undefined) ? item.SOD_Counted_Qty : (item.Counted_Qty ?? '—');
-                        const eodVal = (item.EOD_Counted_Qty !== null && item.EOD_Counted_Qty !== undefined) ? item.EOD_Counted_Qty : '—';
-
-                        let variance = 0;
-                        if (item.EOD_Variance !== null && item.EOD_Variance !== undefined) {
-                            variance = item.EOD_Variance;
-                        } else if (item.SOD_Variance !== null && item.SOD_Variance !== undefined) {
-                            variance = item.SOD_Variance;
-                        } else if (item.Variance !== undefined) {
-                            variance = item.Variance;
-                        }
-
-                        let reason = item.EOD_Reason || item.SOD_Reason || item.Reason || '-';
-                        if (item.SOD_Reason && item.EOD_Reason && item.SOD_Reason !== item.EOD_Reason) {
-                            reason = `SOD: ${item.SOD_Reason} | EOD: ${item.EOD_Reason}`;
-                        }
-
-                        const varClass = variance == 0 ? 'variance-zero' : (variance > 0 ? 'variance-pos' : 'variance-neg');
-
-                        html += `
-                        <tr>
-                            <td style="padding:10px; border-bottom:1px solid #333;">
-                                <strong>${item.Brand || 'N/A'} ${item.Product_Name || 'N/A'}</strong>
-                            </td>
-                            <td style="padding:10px; border-bottom:1px solid #333;">${item.SKU || '-'}</td>
-                            <td style="padding:10px; border-bottom:1px solid #333;">${item.Size || '-'}</td>
-                            <td style="padding:10px; border-bottom:1px solid #333;">${item.Color_Name || '-'}</td>
-                            <td style="padding:10px; border-bottom:1px solid #333; text-align:center;">${item.Expected_Qty ?? '-'}</td>
-                            <td style="padding:10px; border-bottom:1px solid #333; text-align:center; font-weight:600; background: rgba(59, 130, 246, 0.08);">${sodVal}</td>
-                            <td style="padding:10px; border-bottom:1px solid #333; text-align:center; font-weight:600; background: rgba(16, 185, 129, 0.08);">${eodVal}</td>
-                            <td style="padding:10px; border-bottom:1px solid #333; text-align:center;">
-                                <span class="variance-badge ${varClass}">${variance > 0 ? '+' : ''}${variance}</span>
-                            </td>
-                            <td style="padding:10px; border-bottom:1px solid #333;">${reason}</td>
-                        </tr>
-                    `;
-                    });
+                    html += '</tbody></table>';
                     container.innerHTML = html;
                 })
-                .catch(err => {
-                    container.innerHTML = '<tr><td colspan="9" style="text-align:center; color:red; padding: 20px;">Error loading details.</td></tr>';
+                .catch(function() {
+                    container.innerHTML = '<p style="color:#e74c3c; text-align:center; padding:24px;">Failed to load audit details.</p>';
                 });
         }
 
-        function closeAuditModal() {
-            document.getElementById('auditModal').style.display = 'none';
+        function closeDailyAuditModal() {
+            document.getElementById('dailyAuditModal').style.display = 'none';
         }
 
         function toggleAuditDetails(btn) {
@@ -8074,61 +10289,6 @@ WHERE ($date_cond)
             document.getElementById('saleDetailsModal').style.display = 'none';
         }
 
-        function viewActivityLogRow(data) {
-            const container = document.getElementById('activityLogContent');
-            if (!container) return;
-
-            const type = (data.Activity_Type || '').toUpperCase();
-            const isSale = type === 'SALE';
-
-            const dateLabel = isSale ? 'Sale Date' : 'Refund Date';
-            const notesLabel = isSale ? 'Notes' : 'Returned Reason';
-
-            const details = [
-                [dateLabel, data.Entry_Date ? new Date(data.Entry_Date).toLocaleString() : '—'],
-                ['Activity Type', data.Activity_Type || '—'],
-                ['Reference Number', data.Reference_Number || '—'],
-            ];
-
-            // "Related Order" is only meaningful for returns/exchanges tied to another sale
-            if (!isSale) {
-                details.push(['Related Order', data.Related_Sale_Number || '—']);
-            }
-
-            details.push(
-                ['Brand', data.Brand || '—'],
-                ['Product', data.Product_Name || '—'],
-                ['SKU', data.SKU || '—'],
-                ['Variant', data.Variant || '—'],
-                ['Qty Changed', data.Qty_Changed || '—']
-            );
-
-            if (isSale) {
-                details.push(['Selling Price', data.Selling_Price != null ? '₱' + parseFloat(data.Selling_Price).toLocaleString(undefined, { minimumFractionDigits: 2 }) : '—']);
-                details.push(['Cost Price', data.Cost_Price != null ? '₱' + parseFloat(data.Cost_Price).toLocaleString(undefined, { minimumFractionDigits: 2 }) : '—']);
-                details.push(['Profit', data.Profit != null ? '₱' + parseFloat(data.Profit).toLocaleString(undefined, { minimumFractionDigits: 2 }) : '—']);
-            } else {
-                details.push(['Previous Stock', data.Previous_Stock || '—']);
-                details.push(['New Stock', data.New_Stock || '—']);
-            }
-
-            details.push(['Processed By', data.Processed_By || '—']);
-            details.push(['Source', data.Source || '—']);
-            details.push([notesLabel, data.Notes || '—']);
-
-            let html = '<table class="report-table" style="width:100%; margin-bottom: 16px;"><tbody>';
-            details.forEach(([label, value]) => {
-                html += `<tr><td style="padding:10px; width: 36%; font-weight:700; color:var(--text-secondary);">${label}</td><td style="padding:10px;">${value}</td></tr>`;
-            });
-            html += '</tbody></table>';
-            container.innerHTML = html;
-            document.getElementById('activityLogModal').style.display = 'block';
-        }
-
-        function closeActivityLogModal() {
-            document.getElementById('activityLogModal').style.display = 'none';
-        }
-
 
 
         // Variants Logic
@@ -8139,16 +10299,56 @@ WHERE ($date_cond)
             fetch('reports.php?get_variants=' + productId)
                 .then(r => r.json())
                 .then(data => {
-                    let html = '<table class="report-table"><thead><tr><th>Barcode</th><th>SKU</th><th>Variant</th><th>Stock</th></tr></thead><tbody>';
-                    data.forEach(v => {
+                    const rows = Array.isArray(data) ? data : [];
+                    const showCost = rows.length > 0 && ('Cost_Price' in rows[0]);
+                    const peso = v => (v === null || v === undefined || v === '') ? '-' : '₱' + Number(v).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                    const num = v => (v === null || v === undefined || v === '') ? 0 : Number(v);
+                    const totalStocks = rows.reduce((a, v) => a + (parseInt(v.Stock) || 0), 0);
+                    let html = `<style>
+                        .var-modal-total { display:flex; gap:10px; align-items:stretch; margin-bottom:12px; }
+                        .var-modal-total .var-total-box { flex:1; background:var(--bg-primary); border:1px solid var(--border-color); border-left:4px solid var(--accent-primary); border-radius:10px; padding:8px 14px; }
+                        .var-modal-total .var-total-box .lbl { font-size:0.68rem; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; color:var(--text-secondary); }
+                        .var-modal-total .var-total-box .val { font-size:1.25rem; font-weight:800; color:var(--text-primary); line-height:1.2; }
+                        .var-table-wrap { overflow-x:auto; }
+                        .var-table-wrap .report-table th, .var-table-wrap .report-table td { padding:6px 8px; font-size:0.82rem; white-space:nowrap; }
+                        .var-batch-toggle { background:none; border:1px solid var(--border-color); border-radius:6px; color:var(--text-primary); font-size:0.72rem; font-weight:700; padding:2px 8px; cursor:pointer; white-space:nowrap; }
+                        .var-batch-toggle:hover { border-color:var(--accent-primary); color:var(--accent-primary); }
+                        .var-batch-row { display:none; }
+                        .var-batch-row.open { display:table-row; }
+                        .var-batch-sub { background:var(--bg-primary); border:1px dashed var(--border-color); border-radius:8px; padding:6px 10px; margin:2px 0 6px 0; font-size:0.78rem; }
+                        .var-batch-sub table { width:100%; border-collapse:collapse; }
+                        .var-batch-sub th { text-align:left; font-size:0.66rem; text-transform:uppercase; letter-spacing:0.04em; color:var(--text-secondary); padding:3px 6px; border-bottom:1px solid var(--border-color); }
+                        .var-batch-sub td { padding:3px 6px; border-bottom:1px solid var(--border-color); color:var(--text-primary); }
+                        .var-batch-sub tr:last-child td { border-bottom:none; }
+                    </style>`;
+                    html += `<div class="var-modal-total">
+                        <div class="var-total-box"><div class="lbl">Total Stocks (All Variants)</div><div class="val">${totalStocks.toLocaleString()}</div></div>
+                        <div class="var-total-box"><div class="lbl">Variants</div><div class="val">${rows.length}</div></div>
+                    </div>`;
+                    html += `<div class="var-table-wrap"><table class="report-table"><thead><tr><th>Variant</th><th>SKU</th><th>Qty</th>`
+                        + (showCost ? '<th>Cost Price</th><th>Selling Price</th><th>Per-Batch Cost</th>' : '') + '</tr></thead><tbody>';
+                    rows.forEach((v, idx) => {
+                        const batches = Array.isArray(v.batches) ? v.batches : [];
+                        const hasBatches = showCost && batches.length > 0;
                         html += `<tr>
-                            <td style="font-family: monospace; font-weight: bold;">${v.Barcode || '-'}</td>
+                            <td><strong>${v.Size}${v.Size_Unit} / ${v.Color_Name}</strong><br><span style="font-family:monospace; font-size:0.72rem; color:var(--text-secondary);">${v.Barcode || ''}</span></td>
                             <td>${v.SKU}</td>
-                            <td>${v.Size}${v.Size_Unit} / ${v.Color_Name}</td>
-                            <td>${v.Stock}</td>
-                        </tr>`;
+                            <td><strong>${v.Stock}</strong></td>`
+                            + (showCost ? `<td>${peso(v.Cost_Price)}</td><td>${peso(v.Selling_Price)}</td>
+                            <td>${hasBatches
+                                ? `<button type="button" class="var-batch-toggle" onclick="document.getElementById('var-batch-${idx}').classList.toggle('open'); this.textContent = document.getElementById('var-batch-${idx}').classList.contains('open') ? 'Hide batches' : 'View ' + ${batches.length} + ' batch(es)';">View ${batches.length} batch(es)</button>`
+                                : '<span style="color:var(--text-secondary);">—</span>'}</td>` : '')
+                            + `</tr>`;
+                        if (hasBatches) {
+                            html += `<tr class="var-batch-row" id="var-batch-${idx}"><td colspan="${showCost ? 6 : 3}"><div class="var-batch-sub"><table>
+                                <thead><tr><th>Received</th><th>Reference</th><th>Batch Cost</th><th>Qty Received</th></tr></thead><tbody>`;
+                            batches.forEach(b => {
+                                html += `<tr><td>${b.Received_Date || '-'}</td><td>${b.Reference || '-'}</td><td><strong>${peso(b.Cost_Price)}</strong></td><td>${b.Quantity_Received ?? '-'}</td></tr>`;
+                            });
+                            html += `</tbody></table></div></td></tr>`;
+                        }
                     });
-                    html += '</tbody></table>';
+                    html += '</tbody></table></div>';
                     container.innerHTML = html;
                 });
         }
@@ -8157,36 +10357,19 @@ WHERE ($date_cond)
             document.getElementById('variantModal').style.display = 'none';
         }
 
-        // Close modals on outside click
+        // Modals do not close on outside click to prevent accidental dismissal
         window.addEventListener('click', function (event) {
-            const receiptModal = document.getElementById('receiptModal');
-
-            if (event.target === receiptModal) {
-                closeReceipt();
-            }
+            // Intentionally no-op: outside clicks do not close modals
         });
 
         document.addEventListener('keydown', function (event) {
             if (event.key === 'Escape') {
                 closeReceipt();
+                closeDailyAuditModal();
             }
         });
         window.onclick = function (event) {
-            const auditModal = document.getElementById('auditModal');
-            const saleModal = document.getElementById('saleDetailsModal');
-            const variantModal = document.getElementById('variantModal');
-            const histCustModal = document.getElementById('customerHistoryModal');
-            const reviewsModal = document.getElementById('customerReviewsModal');
-            const activityModal = document.getElementById('activityLogModal');
-            const invMoveModal = document.getElementById('inventoryMovementModal');
-
-            if (event.target == auditModal) auditModal.style.display = 'none';
-            if (event.target == saleModal) saleModal.style.display = 'none';
-            if (event.target == variantModal) variantModal.style.display = 'none';
-            if (event.target == histCustModal) histCustModal.style.display = 'none';
-            if (event.target == reviewsModal) reviewsModal.style.display = 'none';
-            if (event.target == activityModal) activityModal.style.display = 'none';
-            if (event.target == invMoveModal) invMoveModal.style.display = 'none';
+            // Intentionally no-op: outside clicks do not close modals
         };
 
         function closeCustomerHistoryModal() { document.getElementById('customerHistoryModal').style.display = 'none'; }
@@ -8217,7 +10400,15 @@ WHERE ($date_cond)
                     const mvNew = mv.New_Stock;
                     const mvQty = parseInt(mv.Quantity || 0);
                     const mvBy = mv.Processed_By || 'System';
-                    const mvNotes = mv.Notes ? mv.Notes : '—';
+                    let mvTypeLabel = mvType;
+                    let mvNotes = mv.Notes ? mv.Notes : '—';
+                    if (mvType === 'ADJUSTMENT') {
+                        const notesUp = String(mv.Notes || '').toUpperCase();
+                        mvTypeLabel = notesUp.indexOf('[CANCELLED ORDER RESTORE]') !== -1 ? 'CANCELLED RESTORE' : (notesUp.indexOf('[INFO UPDATE]') !== -1 ? 'SUPPLIER UPDATE' : 'DAMAGED');
+                    }
+                    if (mvType === 'SALE' && ['PAYMENT VERIFICATION', 'RE-UPLOAD PROOF OF PAYMENT'].includes(String(mv.Status || '').toUpperCase().trim())) {
+                        mvTypeLabel += ' (' + String(mv.Status).toUpperCase().trim() + ')';
+                    }
 
                     let badgeColor = '#95a5a6';
                     let isNegative = false;
@@ -8226,14 +10417,17 @@ WHERE ($date_cond)
                     if (mvPrev !== null && mvNew !== null && mvPrev !== undefined && mvNew !== undefined) {
                         const diff = parseInt(mvNew) - parseInt(mvPrev);
                         if (diff < 0) isNegative = true;
-                        displayQty = (diff >= 0 ? '+' : '−') + Math.abs(diff);
+                        displayQty = (diff >= 0 ? '+' : '-') + Math.abs(diff);
                     } else {
                         if (['SALE', 'RTV', 'RETURN_SUPPLIER'].includes(mvType)) {
                             isNegative = true;
-                            displayQty = '−' + Math.abs(mvQty);
+                            displayQty = '-' + Math.abs(mvQty);
                         }
                     }
 
+                    if (mvType === 'ADJUSTMENT') {
+                        badgeColor = mvTypeLabel === 'EDIT PRODUCT' ? '#8e44ad' : (mvTypeLabel === 'CANCELLED RESTORE' ? '#27ae60' : '#f39c12');
+                    }
                     switch (mvType) {
                         case 'SALE': badgeColor = '#e74c3c'; break;
                         case 'PURCHASE ORDER':
@@ -8241,7 +10435,7 @@ WHERE ($date_cond)
                         case 'STOCK ADDITION': badgeColor = '#27ae60'; break;
                         case 'RETURN': badgeColor = '#3498db'; break;
                         case 'EXCHANGE': badgeColor = '#9b59b6'; break;
-                        case 'ADJUSTMENT': badgeColor = '#f39c12'; break;
+                        case 'ADJUSTMENT': break;
                         case 'VOID':
                         case 'RTV': badgeColor = '#e67e22'; break;
                     }
@@ -8255,7 +10449,7 @@ WHERE ($date_cond)
                         <tr>
                             <td style="font-size:0.8rem; white-space:nowrap; padding:8px 10px;">${mvDate}</td>
                             <td style="padding:8px 10px;">
-                                <span style="display:inline-block; padding:2px 8px; border-radius:10px; font-size:0.72rem; font-weight:700; color:#fff; background:${badgeColor};">${mvType || '—'}</span>
+                                <span style="display:inline-block; font-size:0.75rem; font-weight:700; color:${badgeColor}; background:transparent;">${mvTypeLabel || '—'}</span>
                             </td>
                             <td style="padding:8px 10px;"><code style="font-size:0.78rem;">${mvRef}</code></td>
                             <td style="text-align:center; font-weight:700; color:${qtyColor}; font-size:0.9rem; padding:8px 10px;">${displayQty}</td>
@@ -8284,8 +10478,8 @@ WHERE ($date_cond)
                         <div style="font-size:1.15rem; font-weight:800; color:#27ae60; margin-top:2px;">+${(data.total_inflow || 0).toLocaleString()}</div>
                     </div>
                     <div style="background:var(--bg-primary); padding:10px 12px; border-radius:8px; border:1px solid var(--border-color); text-align:center;">
-                        <div style="font-size:0.72rem; color:var(--text-secondary); font-weight:700; text-transform:uppercase;">Total Out (−)</div>
-                        <div style="font-size:1.15rem; font-weight:800; color:#e74c3c; margin-top:2px;">−${(data.total_outflow || 0).toLocaleString()}</div>
+                        <div style="font-size:0.72rem; color:var(--text-secondary); font-weight:700; text-transform:uppercase;">Total Out (-)</div>
+                        <div style="font-size:1.15rem; font-weight:800; color:#e74c3c; margin-top:2px;">-${(data.total_outflow || 0).toLocaleString()}</div>
                     </div>
                     <div style="background:var(--bg-primary); padding:10px 12px; border-radius:8px; border:1px solid var(--border-color); text-align:center;">
                         <div style="font-size:0.72rem; color:var(--text-secondary); font-weight:700; text-transform:uppercase;">Health Status</div>
@@ -8293,6 +10487,7 @@ WHERE ($date_cond)
                     </div>
                 </div>
 
+                <div class="invMove-scroll-area">
                 <h4 style="margin:0 0 10px 0; font-size:0.9rem; font-weight:700; color:var(--text-primary); display:flex; align-items:center; gap:6px;">
                     <i class="fas fa-history" style="color:var(--accent-primary);"></i> Stock Movement History (${movements.length})
                 </h4>
@@ -8314,6 +10509,7 @@ WHERE ($date_cond)
                             ${movementsHtml}
                         </tbody>
                     </table>
+                </div>
                 </div>
             `;
 
@@ -8363,11 +10559,12 @@ WHERE ($date_cond)
                         container.innerHTML = '<p style="text-align:center; padding: 20px;">No orders found for this customer.</p>';
                         return;
                     }
-                    let html = '<table class="report-table"><thead><tr><th>Date</th><th>TXN #</th><th>Payment</th><th>Status</th><th>Total</th></tr></thead><tbody>';
+                    let html = '<table class="report-table"><thead><tr><th>Date</th><th>TXN #</th><th>Order Type</th><th>Payment</th><th>Status</th><th>Total</th></tr></thead><tbody>';
                     data.forEach(o => {
                         html += `<tr>
                             <td>${o.Sale_Date || 'N/A'}</td>
                             <td><strong>${o.Transaction_Number || o.Activity_Number || 'N/A'}</strong></td>
+                            <td>${o.Order_Type || 'N/A'}</td>
                             <td>${o.Payment_Method || 'N/A'}</td>
                             <td><span class="status-badge status-${(o.Status || 'unknown').toLowerCase()}">${o.Status || 'Unknown'}</span></td>
                             <td>₱${o.Total !== undefined ? parseFloat(o.Total).toLocaleString() : '0.00'}</td>
@@ -8441,42 +10638,39 @@ WHERE ($date_cond)
         window.viewCustomerReviews = viewCustomerReviews;
     </script>
 
-    <!-- Audit Details Modal -->
-    <div id="auditModal" class="modal"
+    <!-- Audit Event Details Modal -->
+    <div id="auditEventModal" class="modal"
         style="display:none; position: fixed; z-index: 2000; left: 0; top: 0; width: 100%; height: 100%; overflow: auto; background-color: rgba(0,0,0,0.4);">
         <div class="rpt-modal-content w-60" style="max-width: 950px; width: 92%;">
             <div class="rpt-modal-header">
-                <h2 id="auditDetailTitle">Audit Details</h2>
-                <span onclick="closeAuditModal()" class="rpt-modal-close">&times;</span>
+                <h2 id="auditEventTitle">Audit Event Details</h2>
+                <span onclick="closeAuditEventModal()" class="rpt-modal-close">&times;</span>
             </div>
             <div class="rpt-modal-body" style="padding: 20px;">
-                <table class="report-table" style="width:100%; border-collapse: collapse;">
-                    <thead>
-                        <tr>
-                            <th style="padding:10px; text-align:left;">PRODUCT</th>
-                            <th style="padding:10px; text-align:left;">SKU</th>
-                            <th style="padding:10px; text-align:left;">SIZE</th>
-                            <th style="padding:10px; text-align:left;">COLOR</th>
-                            <th style="padding:10px; text-align:center;">EXPECTED</th>
-                            <th style="padding:10px; text-align:center; background: rgba(59, 130, 246, 0.15);">SOD
-                                COUNT
-                            </th>
-                            <th style="padding:10px; text-align:center; background: rgba(16, 185, 129, 0.15);">EOD
-                                COUNT
-                            </th>
-                            <th style="padding:10px; text-align:center;">VARIANCE</th>
-                            <th style="padding:10px; text-align:left;">REASON</th>
-                        </tr>
-                    </thead>
-                    <tbody id="auditDetailsContent">
-                        <tr>
-                            <td colspan="9" style="text-align:center; padding: 20px;">Loading...</td>
-                        </tr>
-                    </tbody>
-                </table>
+                <div id="auditEventInfo" style="margin-bottom: 16px;"></div>
+                <div id="auditEventItems"></div>
+                <div id="auditEventSales"></div>
             </div>
             <div class="rpt-modal-footer">
-                <button onclick="closeAuditModal()" class="btn btn-secondary">Close</button>
+                <button onclick="closeAuditEventModal()" class="btn btn-secondary">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Daily Inventory Audit Details Modal -->
+    <div id="dailyAuditModal" class="modal"
+        style="display:none; position: fixed; z-index: 2000; left: 0; top: 0; width: 100%; height: 100%; overflow: auto; background-color: rgba(0,0,0,0.4);">
+        <div class="rpt-modal-content w-80">
+            <div class="rpt-modal-header">
+                <h2 id="dailyAuditDetailTitle">Daily Inventory Audit Details</h2>
+                <span onclick="closeDailyAuditModal()" class="rpt-modal-close">&times;</span>
+            </div>
+            <div class="rpt-modal-body" style="padding: 20px;">
+                <div id="dailyAuditSummaryInfo" style="margin-bottom: 10px;"></div>
+                <div id="dailyAuditDetailsContent"><p style="text-align:center; padding:24px; color:var(--text-secondary);">Loading details...</p></div>
+            </div>
+            <div class="rpt-modal-footer">
+                <button onclick="closeDailyAuditModal()" class="btn btn-secondary">Close</button>
             </div>
         </div>
     </div>
@@ -8498,27 +10692,10 @@ WHERE ($date_cond)
         </div>
     </div>
 
-    <!-- Activity Log Row Details Modal -->
-    <div id="activityLogModal" class="modal"
-        style="display:none; position: fixed; z-index: 2000; left: 0; top: 0; width: 100%; height: 100%; overflow: auto; background-color: rgba(0,0,0,0.4);">
-        <div class="rpt-modal-content w-50">
-            <div class="rpt-modal-header">
-                <h2>Activity Details</h2>
-                <span onclick="closeActivityLogModal()" class="rpt-modal-close">&times;</span>
-            </div>
-            <div id="activityLogContent">
-                <!-- Loaded by JS -->
-            </div>
-            <div class="rpt-modal-footer">
-                <button onclick="closeActivityLogModal()" class="btn btn-secondary">Close</button>
-            </div>
-        </div>
-    </div>
-
     <!-- Product Variants Modal -->
     <div id="variantModal" class="modal"
         style="display:none; position: fixed; z-index: 2000; left: 0; top: 0; width: 100%; height: 100%; overflow: auto; background-color: rgba(0,0,0,0.4);">
-        <div class="rpt-modal-content w-50">
+        <div class="rpt-modal-content w-80" style="max-width:900px; width:92%;">
             <div class="rpt-modal-header">
                 <h2 id="variantTitle">Product Variants</h2>
                 <span onclick="closeVariantModal()" class="rpt-modal-close">&times;</span>
@@ -8639,25 +10816,35 @@ WHERE ($date_cond)
 
             function handleExport(event) {
                 if (event) event.preventDefault();
-                const table = document.getElementById('reportTable');
-                if (!table) { alert('No data to export for the selected filters.'); return; }
+                const tables = document.querySelectorAll('.report-table');
+                if (!tables || tables.length === 0) { alert('No data to export for the selected filters.'); return; }
                 const filenameParts = [<?php echo json_encode($reportTitle); ?>,
                     (document.querySelector('input[name="date_from"]')?.value || ''),
                     (document.querySelector('input[name="date_to"]')?.value || ''),
                     'by', <?php echo json_encode($Full_Name); ?>];
                 const filename = filenameParts.filter(Boolean).join('_').replace(/\s+/g, '_') + '.csv';
 
-                // Build CSV skipping the 'Actions' column
                 const rows = [];
-                const headerCells = Array.from(table.querySelectorAll('thead th')).filter(th => !th.classList.contains('no-print'));
-                rows.push(headerCells.map(h => '"' + h.innerText.trim().replace(/"/g, '""') + '"').join(','));
-                const trs = table.querySelectorAll('tbody tr');
-                trs.forEach(tr => {
-                    const cells = Array.from(tr.querySelectorAll('td')).filter((td, idx) => {
-                        const th = table.querySelectorAll('thead th')[idx];
-                        return th && !th.classList.contains('no-print');
+                tables.forEach((table) => {
+                    const prevH4 = table.closest('.report-table-wrapper')?.previousElementSibling;
+                    if (prevH4 && prevH4.tagName === 'H4') {
+                        if (rows.length > 0) rows.push(['']);
+                        rows.push(['"' + prevH4.innerText.trim().replace(/"/g, '""') + '"']);
+                    }
+                    const headerCells = Array.from(table.querySelectorAll('thead th')).filter(th => !th.classList.contains('no-print'));
+                    if (headerCells.length) {
+                        rows.push(headerCells.map(h => '"' + h.innerText.trim().replace(/"/g, '""') + '"').join(','));
+                    }
+                    const trs = table.querySelectorAll('tbody tr');
+                    trs.forEach(tr => {
+                        const cells = Array.from(tr.querySelectorAll('td')).filter((td, idx) => {
+                            const th = table.querySelectorAll('thead th')[idx];
+                            return th && !th.classList.contains('no-print');
+                        });
+                        if (cells.length) {
+                            rows.push(cells.map(c => '"' + c.innerText.trim().replace(/"/g, '""') + '"').join(','));
+                        }
                     });
-                    rows.push(cells.map(c => '"' + c.innerText.trim().replace(/"/g, '""') + '"').join(','));
                 });
 
                 const csv = rows.join('\r\n');

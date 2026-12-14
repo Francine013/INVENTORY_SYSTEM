@@ -60,6 +60,15 @@ try {
     $expected_date = !empty($first['Expected_Date']) && $first['Expected_Date'] !== '0000-00-00' ? date('F j, Y', strtotime($first['Expected_Date'])) : 'N/A';
     $requested_by = $first['First_Name'] . ' ' . $first['Last_Name'];
     $reason = $first['Reason'];
+
+    // Fetch store address from settings
+    $store_address = 'phase3 block16 lot34, southville 3, Poblacion, Muntinlupa, 1776 Metro Manila';
+    try {
+        $settingsStmt = $conn->query("SELECT store_address FROM settings WHERE id = 1 LIMIT 1");
+        if ($settingsStmt && ($settingsRow = $settingsStmt->fetch(PDO::FETCH_ASSOC)) && !empty($settingsRow['store_address'])) {
+            $store_address = trim($settingsRow['store_address']);
+        }
+    } catch (Throwable $t) {}
 } catch (PDOException $e) {
     die("Database error: " . $e->getMessage());
 }
@@ -70,9 +79,14 @@ try {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Purchase Order</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="jakarta-sans.css">
     <style>
+        body, table, th, td, button, input {
+            font-family: 'Jakarta Sans', sans-serif;
+        }
         body {
-            font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
             color: #333;
             margin: 0;
             padding: 30px;
@@ -240,6 +254,7 @@ try {
                 <p><strong>Order Date:</strong> <?php echo $order_date; ?></p>
                 <p><strong>Expected Delivery:</strong> <?php echo $expected_date; ?></p>
                 <p><strong>Requested By:</strong> <?php echo htmlspecialchars($requested_by); ?></p>
+                <p><strong>Store Address:</strong> <?php echo htmlspecialchars($store_address); ?></p>
             </div>
         </div>
 

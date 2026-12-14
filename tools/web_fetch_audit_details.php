@@ -1,8 +1,10 @@
 <?php
 require_once __DIR__ . '/../config.php';
+no_cache_json_headers();
 header('Content-Type: application/json');
-$db = new Database();
-$conn = $db->getConnection();
+
+$conn = require_json_auth(['ADMIN', 'INVENTORY_STAFF']);
+
 $audit_id = isset($_GET['audit_id']) ? intval($_GET['audit_id']) : null;
 $limit = isset($_GET['limit']) ? intval($_GET['limit']) : 100;
 try {
@@ -30,5 +32,6 @@ try {
     echo json_encode($rows, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
 } catch (PDOException $e) {
     http_response_code(500);
-    echo json_encode(['error' => $e->getMessage()]);
+    error_log('web_fetch_audit_details error: ' . $e->getMessage());
+    echo json_encode(['error' => 'Could not load the audit details.']);
 }

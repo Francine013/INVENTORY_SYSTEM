@@ -1,6 +1,7 @@
 <?php
 session_start();
 require_once __DIR__ . '/config.php';
+store_no_cache_headers();
 
 header('Content-Type: application/json');
 
@@ -13,6 +14,8 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     echo json_encode(['success' => false, 'error' => 'Invalid request method.']);
     exit;
 }
+
+store_require_csrf_json();
 
 $orderId = (int) ($_POST['order_id'] ?? 0);
 $response = trim(strtolower($_POST['response'] ?? '')); // 'yes' or 'no'
@@ -76,7 +79,7 @@ try {
             ->execute([$cust, '%id=' . $orderId . '%']);
 
         $conn->commit();
-        echo json_encode(['success' => true, 'redirect' => '/INVENTORY_SYSTEM/store/order_summary.php?id=' . $orderId]);
+        echo json_encode(['success' => true, 'redirect' => 'order_summary.php?id=' . $orderId]);
 
     } else {
         // Mark as a pending delivery confirmation state for admin dashboard clarity.
@@ -112,5 +115,6 @@ try {
 } catch (Exception $e) {
     if (isset($conn) && $conn->inTransaction())
         $conn->rollBack();
-    echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+    error_log('confirm_delivery_response error: ' . $e->getMessage());
+    echo json_encode(['success' => false, 'error' => 'We could not record your response. Please try again.']);
 }

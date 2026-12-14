@@ -1,6 +1,7 @@
 <?php
 session_start();
 require_once __DIR__ . '/config.php';
+store_no_cache_headers();
 
 header('Content-Type: application/json');
 
@@ -8,6 +9,8 @@ if (!store_is_logged_in()) {
     echo json_encode(['success' => false, 'error' => 'Not logged in.']);
     exit;
 }
+
+store_require_csrf_json();
 
 $cust_id = $_SESSION['customer_id'];
 $order_id = intval($_POST['order_id'] ?? 0);
@@ -37,9 +40,23 @@ if (empty($_FILES['proof_image']) || $_FILES['proof_image']['error'] !== UPLOAD_
     exit;
 }
 
-$allowedTypes = ['image/jpeg', 'image/png', 'image/jpg'];
-$fileType = $_FILES['proof_image']['type'];
-if (!in_array($fileType, $allowedTypes)) {
+$tmpPath = $_FILES['proof_image']['tmp_name'];
+
+// Validate by inspecting actual file content, never the client-sent MIME type.
+if (!is_file($tmpPath) || !@getimagesize($tmpPath)) {
+    echo json_encode(['success' => false, 'error' => 'The uploaded file is not a valid image.']);
+    exit;
+}
+
+$finfo = new finfo(FILEINFO_MIME_TYPE);
+$detected = $finfo->file($tmpPath);
+$extMap = [
+    'image/jpeg' => 'jpg',
+    'image/jpg'  => 'jpg',
+    'image/png'  => 'png',
+    'image/webp' => 'webp'
+];
+if (!isset($extMap[$detected])) {
     echo json_encode(['success' => false, 'error' => 'Only JPG and PNG images are allowed.']);
     exit;
 }
@@ -57,9 +74,7 @@ if (!is_dir($uploadDir)) {
     mkdir($uploadDir, 0755, true);
 }
 
-$origName = basename($_FILES['proof_image']['name']);
-$safeName = preg_replace('/[^A-Za-z0-9_.\-]/', '_', $origName);
-$uniqueName = bin2hex(random_bytes(8)) . '_' . $safeName;
+$uniqueName = bin2hex(random_bytes(16)) . '.' . $extMap[$detected];
 $destPath = $uploadDir . $uniqueName;
 $relativePath = 'uploads/payments/' . $uniqueName;
 
@@ -83,18 +98,21 @@ try {
     $conn->prepare("UPDATE activity SET Status = 'Payment Verification' WHERE Activity_Number = ?")
         ->execute([$order['Transaction_Number']]);
 
-    // Notify admins that a new proof of payment was submitted
-    $adminNotif = $conn->prepare("
-        INSERT INTO notifications (User_ID, Target_Role, Type, Message, Link)
-        VALUES (NULL, 'ADMIN', 'ORDER_UPDATE', ?, ?)
-    ");
+    // Notify admins and cashiers that a new proof of payment was submitted
     $msg = "Customer re-uploaded proof of payment for order #" . $order['Transaction_Number'] . ".";
     $saleId = 0;
     $sStmt = $conn->prepare("SELECT Sale_ID FROM sales WHERE Transaction_Number = ?");
     $sStmt->execute([$order['Transaction_Number']]);
     $saleId = (int) $sStmt->fetchColumn();
     $link = $saleId > 0 ? "sale_id=$saleId" : "";
-    $adminNotif->execute([$msg, $link]);
+
+    $staffNotif = $conn->prepare("
+        INSERT INTO notifications (User_ID, Target_Role, Type, Message, Link)
+        VALUES (NULL, ?, 'ORDER_UPDATE', ?, ?)
+    ");
+    foreach (['ADMIN', 'CASHIER'] as $role) {
+        $staffNotif->execute([$role, $msg, $link]);
+    }
 
     $conn->commit();
     echo json_encode(['success' => true]);

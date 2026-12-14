@@ -5,6 +5,20 @@ require_once __DIR__ . '/includes/header.php';
 $search = trim($_GET['search'] ?? '');
 $promo = trim($_GET['promo'] ?? '');
 $category = trim($_GET['category'] ?? '');
+$minPrice = is_numeric($_GET['min_price'] ?? null) ? (float) $_GET['min_price'] : null;
+$maxPrice = is_numeric($_GET['max_price'] ?? null) ? (float) $_GET['max_price'] : null;
+if ($minPrice !== null && $minPrice < 0) {
+  $minPrice = 0.0;
+}
+if ($maxPrice !== null && $maxPrice < 0) {
+  $maxPrice = 0.0;
+}
+if ($minPrice !== null && $maxPrice !== null && $minPrice > $maxPrice) {
+  $tmp = $minPrice;
+  $minPrice = $maxPrice;
+  $maxPrice = $tmp;
+}
+$priceFiltered = ($minPrice !== null || $maxPrice !== null);
 
 $tabs = ['All', 'Jersey', 'Shoes', 'Slides', 'Socks', 'Bags'];
 
@@ -21,7 +35,8 @@ $sql = "SELECT p.*, COALESCE(inv.total_stock, 0) as total_stock,
           GROUP BY pv.Product_ID
         ) inv ON p.Product_ID = inv.Product_ID
         LEFT JOIN (
-          SELECT pv.Product_ID, pv.Image AS variant_image
+          SELECT pv.Product_ID, pv.Image AS variant_image,
+                 first_variant.Variant_ID AS first_variant_id
           FROM product_variants pv
           JOIN (
             SELECT Product_ID, MIN(Variant_ID) AS Variant_ID
@@ -30,32 +45,44 @@ $sql = "SELECT p.*, COALESCE(inv.total_stock, 0) as total_stock,
           ) first_variant ON first_variant.Variant_ID = pv.Variant_ID
         ) vimg ON vimg.Product_ID = p.Product_ID
         LEFT JOIN category c ON p.Category_ID = c.Category_ID
-        WHERE p.Selling_Price > 0
-          AND COALESCE(inv.total_stock, 0) > 0";
+        WHERE p.Selling_Price > 0";
 $params = [];
 
 if ($search) {
-    $sql .= " AND (p.Product_Name LIKE ? OR p.Brand LIKE ?)";
-    $params[] = "%$search%";
-    $params[] = "%$search%";
+  $sql .= " AND (p.Product_Name LIKE ? OR p.Brand LIKE ?)";
+  $params[] = "%$search%";
+  $params[] = "%$search%";
 } elseif ($promo) {
-    $sql .= " AND EXISTS (
+  $sql .= " AND EXISTS (
         SELECT 1 FROM promotion_products pp
         JOIN promotions pr ON pp.Promo_ID = pr.Promo_ID
-        WHERE pp.Product_ID = p.Product_ID
+        JOIN product_variants pv ON pv.Variant_ID = pp.Variant_ID
+        WHERE pv.Product_ID = p.Product_ID
           AND pr.Is_Active = 1
           AND CURDATE() BETWEEN pr.Start_Date AND pr.End_Date
+          AND (pp.Qty_Limit IS NULL OR pp.Qty_Used < pp.Qty_Limit)
     )";
 } elseif ($category && $category !== 'All') {
-    $cleanCat = trim($category);
-    if (strcasecmp($cleanCat, 'Bags') === 0 || strcasecmp($cleanCat, 'Bag') === 0) {
-        $sql .= " AND (c.Category_Name LIKE ? OR c.Category_Name LIKE ?)";
-        $params[] = "%Bag%";
-        $params[] = "%Bags%";
-    } else {
-        $sql .= " AND c.Category_Name LIKE ?";
-        $params[] = "%$cleanCat%";
-    }
+  $cleanCat = trim($category);
+  if (strcasecmp($cleanCat, 'Bags') === 0 || strcasecmp($cleanCat, 'Bag') === 0) {
+    $sql .= " AND (c.Category_Name LIKE ? OR c.Category_Name LIKE ?)";
+    $params[] = "%Bag%";
+    $params[] = "%Bags%";
+  } else {
+    $sql .= " AND c.Category_Name LIKE ?";
+    $params[] = "%$cleanCat%";
+  }
+}
+
+if ($priceFiltered) {
+  if ($minPrice !== null) {
+    $sql .= " AND p.Selling_Price >= ?";
+    $params[] = $minPrice;
+  }
+  if ($maxPrice !== null) {
+    $sql .= " AND p.Selling_Price <= ?";
+    $params[] = $maxPrice;
+  }
 }
 $sql .= " ORDER BY p.Product_ID DESC";
 
@@ -74,10 +101,9 @@ $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
     .catalog-header {
       display: flex;
+      align-items: center;
       justify-content: space-between;
-      align-items: flex-end;
-      flex-wrap: wrap;
-      gap: 12px;
+      gap: 16px;
       margin-bottom: 24px;
       padding-bottom: 14px;
       border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
@@ -85,23 +111,122 @@ $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
     .catalog-title-wrap {
       display: flex;
-      align-items: baseline;
-      gap: 10px;
+      align-items: center;
+      gap: 12px;
     }
 
     .catalog-title {
-      font-size: 1.5rem;
+      font-size: 1.45rem;
       font-weight: 800;
       letter-spacing: -0.02em;
       color: var(--text-primary, #fff);
       margin: 0;
       text-transform: uppercase;
+      line-height: 1.2;
     }
 
     .catalog-count {
-      font-size: 0.8rem;
+      font-size: 0.82rem;
       font-weight: 600;
       color: var(--text-muted, #888);
+    }
+
+    .catalog-header-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 12px;
+      margin-left: auto;
+    }
+
+    .catalog-category-dropdown-wrap {
+      margin: 0;
+      position: relative;
+      background: #262626;
+      border: 1px solid #383838;
+      padding: 0;
+      border-radius: 20px;
+      color: #ffffff;
+      font-size: 13px;
+      font-weight: 800;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      cursor: pointer;
+      box-sizing: border-box;
+      transition: all 0.2s ease;
+      min-width: 200px;
+    }
+
+    .catalog-category-dropdown-wrap:hover,
+    .catalog-category-dropdown-wrap:focus-within {
+      box-shadow: 0 0 0 2px rgba(176, 0, 32, 0.3);
+      border-color: var(--accent-primary, #B00020);
+    }
+
+    .catalog-category-select {
+      appearance: none;
+      -webkit-appearance: none;
+      -moz-appearance: none;
+      background: transparent !important;
+      border: none !important;
+      outline: none !important;
+      font-size: 13px;
+      font-weight: 800;
+      color: #ffffff !important;
+      font-family: inherit;
+      cursor: pointer;
+      padding: 8px 36px 8px 16px !important;
+      margin: 0 !important;
+      box-shadow: none !important;
+      line-height: normal;
+      width: 100%;
+      box-sizing: border-box;
+    }
+
+    .catalog-category-select option {
+      background: #262626;
+      color: #ffffff;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 6px 10px;
+    }
+
+    .catalog-select-icon {
+      position: absolute;
+      right: 12px;
+      top: 50%;
+      transform: translateY(-50%);
+      display: inline-flex;
+      pointer-events: none;
+      color: #a1a1aa;
+    }
+
+    @media (max-width: 640px) {
+      .catalog-header {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 12px;
+      }
+      .catalog-title-wrap {
+        width: 100%;
+        justify-content: flex-start;
+      }
+      .catalog-header-actions {
+        width: 100%;
+        justify-content: flex-start;
+        margin-left: 0;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 10px;
+      }
+      .catalog-category-dropdown-wrap {
+        width: 100%;
+        margin-left: 0;
+      }
+      .catalog-category-select {
+        width: 100%;
+      }
     }
 
     .catalog-clear-link {
@@ -126,46 +251,18 @@ $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
       background: rgba(176, 0, 32, 0.1);
     }
 
-    .category-pills-bar {
-      display: flex;
-      gap: 8px;
-      overflow-x: auto;
-      padding: 2px 2px 18px 2px;
-      scrollbar-width: none;
-      -ms-overflow-style: none;
-      margin-bottom: 12px;
-    }
-
-    .category-pills-bar::-webkit-scrollbar {
-      display: none;
-    }
-
-    .catalog-pill {
-      flex: 0 0 auto;
-      padding: 7px 18px;
-      border-radius: 20px;
-      background: #141414;
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      color: var(--text-secondary, #b3b3b3);
-      font-size: 0.82rem;
-      font-weight: 600;
-      text-decoration: none;
-      transition: all 0.2s ease;
-      letter-spacing: 0.02em;
-    }
-
-    .catalog-pill:hover {
-      color: #fff;
-      border-color: rgba(255, 255, 255, 0.3);
-      background: #1c1c1c;
-    }
-
     .catalog-pill.active {
       background: var(--accent-gradient, linear-gradient(135deg, #B00020 0%, #800015 100%));
       color: #fff;
       border-color: var(--accent-primary, #B00020);
       font-weight: 700;
       box-shadow: 0 2px 10px rgba(176, 0, 32, 0.35);
+    }
+
+    @media (max-width: 700px) {
+      .catalog-page-wrap {
+        padding: 18px 12px 40px;
+      }
     }
 
     .catalog-grid {
@@ -183,20 +280,70 @@ $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
     @media (max-width: 700px) {
       .catalog-grid {
-        grid-template-columns: repeat(2, 1fr);
-        gap: 12px;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+      }
+
+      .catalog-card-image {
+        padding: 10px;
+      }
+
+      .catalog-card-body {
+        padding: 10px 10px 12px;
+      }
+
+      .catalog-card-brand {
+        font-size: 0.62rem;
+      }
+
+      .catalog-card-name {
+        font-size: 0.82rem;
+        min-height: 2.5em;
+        line-height: 1.25;
+      }
+
+      .catalog-card-price {
+        font-size: 0.88rem;
+      }
+
+      .catalog-card-btn {
+        width: 26px;
+        height: 26px;
+        font-size: 0.68rem;
       }
     }
 
     @media (max-width: 420px) {
       .catalog-grid {
-        grid-template-columns: 1fr;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+      }
+
+      .catalog-card {
+        border-radius: 12px;
+      }
+
+      .catalog-card-image {
+        padding: 8px;
+      }
+
+      .catalog-card-body {
+        padding: 8px 8px 10px;
+      }
+
+      .catalog-card-name {
+        font-size: 0.78rem;
+      }
+
+      .catalog-card-price {
+        font-size: 0.84rem;
       }
     }
 
     .catalog-card {
       display: flex;
       flex-direction: column;
+      height: 100%;
       background: #111;
       border: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
       border-radius: 14px;
@@ -312,6 +459,35 @@ $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
       transform: scale(1.08);
     }
 
+    .catalog-card-oos {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      z-index: 2;
+      padding: 4px 9px;
+      border-radius: 5px;
+      background: rgba(239, 68, 68, 0.92);
+      border: 1px solid rgba(239, 68, 68, 0.5);
+      color: #fff;
+      font-size: 0.63rem;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+    }
+
+    .catalog-card-btn.is-oos {
+      opacity: 0.4;
+      cursor: not-allowed;
+      background: rgba(255, 255, 255, 0.05);
+      border-color: rgba(255, 255, 255, 0.1);
+    }
+
+    .catalog-card.is-oos:hover .catalog-card-btn {
+      background: rgba(255, 255, 255, 0.05);
+      border-color: rgba(255, 255, 255, 0.1);
+      transform: none;
+    }
+
     .catalog-empty-wrap {
       grid-column: 1 / -1;
       text-align: center;
@@ -345,12 +521,54 @@ $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
       font-size: 0.82rem;
       font-weight: 700;
     }
+
+    /* ===== PRICE FILTER (moved here from the navbar/header) =====
+       Reuses the .price-filter-* classes styled in includes/header.php.
+       The rules below only reproduce the typography the button had inside .header-nav,
+       so the moved button looks exactly the same as it did in the navbar. */
+    .catalog-header-actions .price-filter-wrap {
+      position: relative;
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .catalog-header-actions .price-filter-toggle {
+      font-family: 'Jakarta Sans', sans-serif;
+      font-weight: 750;
+      letter-spacing: 0.05em;
+      text-transform: capitalize;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 34px;
+      line-height: 1;
+      box-sizing: border-box;
+      margin: 0;
+    }
+
+    @media (max-width: 768px) {
+      .catalog-header-actions .price-filter-toggle {
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.15);
+        border-radius: 14px;
+        padding: 3px 8px;
+        font-size: 0.75rem;
+        width: auto;
+      }
+    }
   </style>
 
   <div class="catalog-header">
     <div class="catalog-title-wrap">
       <h1 class="catalog-title">
-        <?php if ($search): ?>
+        <?php if ($priceFiltered): ?>
+          <?= $minPrice !== null ? '₱' . number_format($minPrice, 0) : 'Up to' ?> –
+          <?= $maxPrice !== null ? '₱' . number_format($maxPrice, 0) : 'UP' ?>
+          <?php if ($category && $category !== 'All'): ?>
+            · <?= htmlspecialchars($category) ?>
+          <?php endif; ?>
+        <?php elseif ($search): ?>
           Search: "<?= htmlspecialchars($search) ?>"
         <?php elseif ($promo): ?>
           Promotions &amp; Offers
@@ -363,24 +581,117 @@ $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
       <span class="catalog-count">(<?= count($products) ?>)</span>
     </div>
 
-    <?php if ($search || $promo || ($category && $category !== 'All')): ?>
-      <a href="products.php" class="catalog-clear-link">
-        <i class="fas fa-times"></i> Clear Filter
-      </a>
-    <?php endif; ?>
-  </div>
-
-  <?php if (!$search && !$promo): ?>
-    <div class="category-pills-bar">
-      <?php foreach ($tabs as $tab):
-        $isActive = ($tab === 'All' && !$category || $category === $tab);
-        ?>
-        <a href="products.php?category=<?= urlencode($tab) ?>" class="catalog-pill<?= $isActive ? ' active' : '' ?>">
-          <?= htmlspecialchars($tab) ?>
+    <div class="catalog-header-actions">
+      <?php if ($search || $promo || $priceFiltered || ($category && $category !== 'All')): ?>
+        <a href="products.php" class="catalog-clear-link">
+          <i class="fas fa-times"></i> Clear Filter
         </a>
-      <?php endforeach; ?>
+      <?php endif; ?>
+
+      <!-- Price Range Filter (moved here from the navbar/header) -->
+      <div class="price-filter-wrap">
+        <button type="button"
+          class="price-filter-toggle<?php echo (!empty($_GET['min_price']) || !empty($_GET['max_price'])) ? ' active' : ''; ?>"
+          onclick="togglePriceFilter(event)" title="Filter by price">
+          <i class="fas fa-tags"></i> Price
+        </button>
+        <form class="price-filter-dropdown" id="priceFilterDropdown" action="products.php" method="GET"
+          onsubmit="return validatePriceRange();">
+          <div class="price-filter-head">
+            <span><i class="fas fa-tags"
+                style="color:var(--accent-primary); margin-right:6px;"></i>Price
+              Range</span>
+            <button type="button" onclick="togglePriceFilter(event)" aria-label="Close">&times;</button>
+          </div>
+          <div class="price-filter-body">
+            <label>
+              <span>Min (₱)</span>
+              <input type="number" name="min_price" id="minPrice" min="0" step="0.01"
+                placeholder="e.g. 500"
+                value="<?php echo htmlspecialchars($_GET['min_price'] ?? ''); ?>">
+            </label>
+            <span class="price-filter-sep">–</span>
+            <label>
+              <span>Max (₱)</span>
+              <input type="number" name="max_price" id="maxPrice" min="0" step="0.01"
+                placeholder="e.g. 3000"
+                value="<?php echo htmlspecialchars($_GET['max_price'] ?? ''); ?>">
+            </label>
+          </div>
+          <!-- Preserve the active category/search/promo filter when re-applying the price range. -->
+          <input type="hidden" name="category" value="<?php echo htmlspecialchars($_GET['category'] ?? ''); ?>">
+          <input type="hidden" name="search" value="<?php echo htmlspecialchars($_GET['search'] ?? ''); ?>">
+          <input type="hidden" name="promo" value="<?php echo htmlspecialchars($_GET['promo'] ?? ''); ?>">
+          <div class="price-filter-actions">
+            <button type="submit" class="price-filter-apply"><i class="fas fa-filter"></i>
+              Apply</button>
+          </div>
+        </form>
+      </div>
+
+      <script>
+        window.togglePriceFilter = function (e) {
+          if (e) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+          const dd = document.getElementById('priceFilterDropdown');
+          if (!dd) return;
+          dd.style.display = (dd.style.display === 'block') ? 'none' : 'block';
+        };
+        document.addEventListener('click', function (e) {
+          const dd = document.getElementById('priceFilterDropdown');
+          const wrap = document.querySelector('.price-filter-wrap');
+          if (dd && dd.style.display === 'block' && wrap && !wrap.contains(e.target)) {
+            dd.style.display = 'none';
+          }
+        });
+
+        function validatePriceRange() {
+          const minInput = document.getElementById('minPrice');
+          const maxInput = document.getElementById('maxPrice');
+
+          const minValue = minInput.value.trim();
+          const maxValue = maxInput.value.trim();
+
+          const min = parseFloat(minValue);
+          const max = parseFloat(maxValue);
+
+          // If both values are entered, maximum must be greater than minimum.
+          if (minValue !== '' && maxValue !== '' && max <= min) {
+            alert('Maximum price must be greater than the minimum price.');
+            maxInput.focus();
+            return false;
+          }
+
+          return true;
+        }
+      </script>
+
+      <div class="catalog-category-dropdown-wrap" onclick="const sel=document.getElementById('catalogCategorySelect'); if(event.target!==sel){ try{ if(typeof sel.showPicker==='function') sel.showPicker(); else { sel.focus(); } }catch(e){ sel.focus(); } }">
+        <select class="catalog-category-select" id="catalogCategorySelect" onchange="if(this.value){ window.location.href=this.value; }" aria-label="Select Product Category">
+          <option value="" disabled <?= empty($category) || $category === 'All' ? 'selected' : '' ?>>Select Product Category</option>
+          <option value="products.php<?= $priceFiltered ? '?' . http_build_query(array_filter(['min_price' => $minPrice, 'max_price' => $maxPrice], function($v) { return $v !== null; })) : '' ?>">All Products</option>
+          <?php 
+          $categoryDropdownOptions = ['Jersey', 'Shoes', 'Slides', 'Socks', 'Bag'];
+          foreach ($categoryDropdownOptions as $catOpt):
+            $optParams = ['category' => $catOpt];
+            if ($minPrice !== null) $optParams['min_price'] = $minPrice;
+            if ($maxPrice !== null) $optParams['max_price'] = $maxPrice;
+            $optUrl = 'products.php?' . http_build_query($optParams);
+            $isSelected = (strcasecmp($category, $catOpt) === 0 || ($catOpt === 'Bag' && strcasecmp($category, 'Bags') === 0));
+          ?>
+            <option value="<?= htmlspecialchars($optUrl) ?>" <?= $isSelected ? 'selected' : '' ?>>
+              <?= htmlspecialchars($catOpt) ?>
+            </option>
+          <?php endforeach; ?>
+        </select>
+        <svg class="catalog-select-icon" xmlns="http://www.w3.org/2000/svg" height="18px" viewBox="0 -960 960 960" width="18px" fill="currentColor">
+          <path d="M480-345 240-585l56-56 184 184 184-184 56 56-240 240Z" />
+        </svg>
+      </div>
     </div>
-  <?php endif; ?>
+  </div>
 
   <div class="catalog-grid">
     <?php if (empty($products)): ?>
@@ -391,27 +702,131 @@ $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
       </div>
     <?php else:
       foreach ($products as $p): ?>
-        <a href="product.php?id=<?= $p['Product_ID'] ?>" class="catalog-card">
+        <a href="product.php?id=<?= $p['Product_ID'] ?>" class="catalog-card<?= (int) $p['total_stock'] <= 0 ? ' is-oos' : '' ?>"
+          data-product-id="<?= $p['Product_ID'] ?>">
           <div class="catalog-card-image">
             <?php $imgSrc = store_resolve_product_image_url($p['display_image'] ?? '', $p['Image_Path'] ?? ''); ?>
+            <?php if ((int) $p['total_stock'] <= 0): ?>
+              <span class="catalog-card-oos">Out of Stock</span>
+            <?php endif; ?>
             <img src="<?= htmlspecialchars($imgSrc) ?>" alt="<?= htmlspecialchars($p['Product_Name']) ?>"
-              onerror="this.onerror=null;this.src='/INVENTORY_SYSTEM/IMAGES/placeholder.png';">
+              onerror="this.onerror=null;this.src='../IMAGES/placeholder.png';">
           </div>
           <div class="catalog-card-body">
             <span class="catalog-card-brand"><?= htmlspecialchars($p['Brand'] ?? 'Uncategorized') ?></span>
             <h3 class="catalog-card-name"><?= htmlspecialchars($p['Product_Name']) ?></h3>
-            <?php if (!empty($p['Code_Name'])): ?>
-              <div class="catalog-card-meta"><?= htmlspecialchars($p['Code_Name']) ?></div>
+            <?php if ((float) ($p['avg_rating'] ?? 0) > 0): ?>
+              <div style="margin-bottom:8px;">
+                <?= store_render_stars((float) ($p['avg_rating'] ?? 0), (int) ($p['review_count'] ?? 0)) ?>
+              </div>
+            <?php else: ?>
+              <div class="stars" style="font-size:0.72rem; color:#444; margin-bottom:8px;">
+                <i class="far fa-star"></i><i class="far fa-star"></i><i class="far fa-star"></i><i class="far fa-star"></i><i
+                  class="far fa-star"></i>
+                <span style="color:var(--text-muted); margin-left:4px; font-weight:600; font-size:0.72rem;">No reviews
+                  yet</span>
+              </div>
             <?php endif; ?>
             <div class="catalog-card-footer">
               <span class="catalog-card-price">₱<?= number_format($p['Selling_Price'], 2) ?></span>
-              <span class="catalog-card-btn" aria-hidden="true"><i class="fas fa-arrow-right"></i></span>
+              <span class="catalog-card-btn<?= (int) $p['total_stock'] <= 0 ? ' is-oos' : '' ?>" role="button" tabindex="0"
+                aria-label="<?= (int) $p['total_stock'] <= 0 ? 'Out of Stock' : 'Buy Now' ?>"
+                title="<?= (int) $p['total_stock'] <= 0 ? 'Out of Stock' : 'Buy Now' ?>"
+                <?= (int) $p['total_stock'] <= 0 ? 'aria-disabled="true"' : '' ?>><i
+                  class="fas fa-cart-shopping"></i></span>
             </div>
           </div>
         </a>
+        <form method="POST" action="add_to_cart.php" id="dco_<?= (int) $p['Product_ID'] ?>"
+          class="dco-form" style="display:none;">
+          <input type="hidden" name="product_id" value="<?= (int) $p['Product_ID'] ?>">
+          <input type="hidden" name="variant_id" value="<?= (int) ($p['first_variant_id'] ?? 0) ?>">
+          <input type="hidden" name="qty" value="1">
+          <input type="hidden" name="direct_checkout" value="1">
+          <?php echo store_csrf_field(); ?>
+        </form>
       <?php endforeach;
     endif; ?>
   </div>
 </div>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>
+
+<script>
+  (function () {
+    var POLL_MS = 20000; // every 20 seconds
+
+    function markCardOutOfStock(card) {
+      card.classList.add('is-oos');
+      var btn = card.querySelector('.catalog-card-btn');
+      if (btn) {
+        btn.classList.add('is-oos');
+        btn.setAttribute('aria-disabled', 'true');
+        btn.setAttribute('aria-label', 'Out of Stock');
+        btn.setAttribute('title', 'Out of Stock');
+      }
+      var imgWrap = card.querySelector('.catalog-card-image');
+      if (imgWrap && !imgWrap.querySelector('.catalog-card-oos')) {
+        var tag = document.createElement('span');
+        tag.className = 'catalog-card-oos';
+        tag.textContent = 'Out of Stock';
+        imgWrap.appendChild(tag);
+      }
+    }
+
+    function pollProductStock() {
+      // collect all product IDs from visible cards
+      var cards = document.querySelectorAll('.catalog-card[data-product-id]');
+      if (!cards.length) return;
+
+      var ids = [];
+      cards.forEach(function (card) {
+        ids.push(card.dataset.productId);
+      });
+
+      fetch('get_stock.php?ids=' + ids.join(','))
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (!data.success) return;
+          var stocks = data.products;
+          cards.forEach(function (card) {
+            var pid = parseInt(card.dataset.productId, 10);
+            var stock = stocks[pid] !== undefined ? stocks[pid] : null;
+            if (stock === null) return; // unknown — leave as is
+            if (stock <= 0) {
+              // keep the card visible for display only: label it and disable Buy Now
+              markCardOutOfStock(card);
+            }
+          });
+        })
+        .catch(function () { /* silently ignore */ });
+    }
+
+    document.addEventListener('DOMContentLoaded', function () {
+      setTimeout(pollProductStock, POLL_MS);
+      setInterval(pollProductStock, POLL_MS);
+
+      // Direct Checkout: the bolt on each card goes straight to the existing
+      // add_to_cart.php -> checkout.php flow (cart.php is skipped).
+      document.querySelectorAll('.catalog-card[data-product-id]').forEach(function (card) {
+        var btn = card.querySelector('.catalog-card-btn');
+        var form = document.getElementById('dco_' + card.dataset.productId);
+        if (!btn || !form) return;
+        btn.addEventListener('click', function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (btn.classList.contains('is-oos')) return;
+          form.submit();
+        });
+        btn.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            e.stopPropagation();
+            if (btn.classList.contains('is-oos')) return;
+            form.submit();
+          }
+        });
+      });
+    });
+  })();
+</script>

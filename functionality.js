@@ -127,6 +127,57 @@ function handleHistoryBtnClick(btn) {
     viewHistory(variantId, sku);
 }
 
+function updateEditSupplierStockOptions(supplierBreakdown) {
+    const supplierSelect = document.getElementById('edit_supplier_id');
+    const damagedSupplierSelect = document.getElementById('damaged_supplier_id');
+    const infoBox = document.getElementById('edit_supplier_info_box');
+    const supplierList = document.getElementById('edit_supplier_variants_list');
+    const summaryBadge = document.getElementById('edit_sup_summary_badge');
+    const breakdown = Array.isArray(supplierBreakdown) ? supplierBreakdown : [];
+
+    const stockBySupplier = new Map();
+    breakdown.forEach(stock => {
+        stockBySupplier.set(String(stock.Supplier_ID), parseInt(stock.available_qty, 10) || 0);
+    });
+
+    if (supplierSelect) {
+        Array.from(supplierSelect.options).forEach(option => {
+            if (!option.value || option.value === 'ADD_NEW') return;
+            if (!option.dataset.supplierName) option.dataset.supplierName = option.textContent.trim();
+            const quantity = stockBySupplier.get(String(option.value));
+            option.textContent = quantity === undefined
+                ? option.dataset.supplierName
+                : `${option.dataset.supplierName} — ${quantity} ${quantity === 1 ? 'stock' : 'stocks'}`;
+        });
+    }
+
+    if (supplierList) {
+        supplierList.replaceChildren();
+        breakdown.forEach(stock => {
+            const row = document.createElement('div');
+            const quantity = parseInt(stock.available_qty, 10) || 0;
+            row.textContent = `${stock.Supplier_Name} — ${quantity} ${quantity === 1 ? 'stock' : 'stocks'}`;
+            supplierList.appendChild(row);
+        });
+    }
+    if (summaryBadge) {
+        summaryBadge.textContent = `${breakdown.length} supplier${breakdown.length === 1 ? '' : 's'}`;
+    }
+    if (infoBox) infoBox.style.display = breakdown.length ? 'block' : 'none';
+
+    if (damagedSupplierSelect) {
+        damagedSupplierSelect.innerHTML = '<option value="">-- Select Supplier --</option>';
+        breakdown.forEach(stock => {
+            const quantity = parseInt(stock.available_qty, 10) || 0;
+            const option = document.createElement('option');
+            option.value = stock.Supplier_ID;
+            option.textContent = `${stock.Supplier_Name} — ${quantity} ${quantity === 1 ? 'stock' : 'stocks'}`;
+            damagedSupplierSelect.appendChild(option);
+        });
+        damagedSupplierSelect.value = '';
+    }
+}
+
 function openInventoryHealthDetails(buttonEl) {
     if (!buttonEl) return;
 
@@ -251,7 +302,7 @@ document.addEventListener('click', function (event) {
     handleCustomerReportAction(button);
 });
 
-function addAdditionalImageUrlInput(urlVal = '') {
+function addAdditionalImageUrlInput() {
     const container = document.getElementById('additional_urls_container');
     if (!container) return;
 
@@ -259,7 +310,7 @@ function addAdditionalImageUrlInput(urlVal = '') {
     wrapper.className = 'additional-url-row';
     wrapper.style.cssText = 'display:flex; gap:8px; align-items:center;';
     wrapper.innerHTML = `
-        <input type="url" name="additional_image_urls[]" class="form-control" placeholder="https://assets.adidas.com/images/..." value="${urlVal.replace(/"/g, '&quot;')}" style="flex:1;">
+        <input type="file" name="variant_images[]" class="form-control" accept="image/jpeg,image/png,image/gif,image/webp" style="flex:1;">
         <button type="button" class="btn btn-sm" onclick="this.parentElement.remove()" style="background:rgba(231,76,60,0.2); color:#e74c3c; border:1px solid rgba(231,76,60,0.4); padding:6px 10px; border-radius:6px; cursor:pointer;" title="Remove link">
             <i class="fas fa-trash-alt"></i>
         </button>
@@ -302,12 +353,15 @@ function adjustStock(variantId, sku, currentStock, productName) {
     setVal('edit_size_id', '');
     setVal('edit_color_id', '');
     setVal('edit_supplier_id', '');
+    setVal('damaged_supplier_id', '');
+    updateEditSupplierStockOptions([]);
     setVal('sku_display', sku);
     setVal('barcode_display', '');
     setVal('current_stock', currentStock);
+    setVal('damaged_current_stock', currentStock);
     setVal('quantity', '');
-    setVal('edit_product_image_url', '');
-    setVal('edit_variant_image_url', '');
+    setVal('edit_product_image_file', '');
+    setVal('edit_variant_image_file', '');
 
     // Reset and hide any expanded "+ Add New" fields
     ['edit_new_category_input', 'edit_new_size_input', 'edit_new_color_input', 'edit_new_supplier_group'].forEach(id => {
@@ -346,6 +400,12 @@ function adjustStock(variantId, sku, currentStock, productName) {
                 } else {
                     setVal('edit_size_id', data.Size_ID || '');
                 }
+                ['edit_category_id', 'edit_size_id', 'edit_color_id'].forEach(id => {
+                    const field = document.getElementById(id);
+                    if (field) field.disabled = true;
+                });
+                const productNameField = document.getElementById('edit_product_name');
+                if (productNameField) productNameField.readOnly = true;
                 setVal('edit_color_id', data.Color_ID || '');
                 setVal('edit_supplier_id', data.Supplier_ID || '');
                 setVal('sku_display', data.SKU || sku);
@@ -353,13 +413,13 @@ function adjustStock(variantId, sku, currentStock, productName) {
 
                 if (data.current_stock !== undefined) {
                     setVal('current_stock', data.current_stock);
+                    setVal('damaged_current_stock', data.current_stock);
                 }
+
+                updateEditSupplierStockOptions(data.supplier_breakdown);
 
                 const pImage = data.Product_Image || '';
                 const vImage = data.Variant_Image || '';
-
-                setVal('edit_product_image_url', pImage);
-                setVal('edit_variant_image_url', vImage);
 
                 setSrc('adj_product_image', pImage ? pImage : 'https://via.placeholder.com/120?text=No+Img');
                 setSrc('adj_variant_image', vImage ? vImage : 'https://via.placeholder.com/250?text=No+Img');
@@ -1395,6 +1455,72 @@ function saveCartState() {
 
 let subtotalElem, discountLine, discountElem, cartCountBadge, checkoutBtn;
 
+function calculatePosPromoBreakdown(items) {
+    const pricedItems = items.map(item => {
+        const variant = typeof variantsData !== 'undefined'
+            ? variantsData.find(v => v.Variant_ID == item.variant_id)
+            : null;
+        const productId = variant ? String(variant.Product_ID) : '';
+        const variantId = (item.variant_id !== undefined && item.variant_id !== null) ? String(item.variant_id) : '';
+        const promo = productId && typeof activePromos !== 'undefined'
+            ? activePromos.find(candidate => {
+                if (String(candidate.Discount_Type || '').toUpperCase() === 'B1T1') {
+                    return (candidate.B1T1_Product_IDs || '')
+                        .split(',')
+                        .map(id => id.trim())
+                        .includes(productId);
+                }
+                // Non-B1T1 promos (PERCENTAGE / FIXED) are scoped to variants
+                // via Variant_IDs — same matcher as the server-side checkout.
+                const variantIds = (candidate.Variant_IDs || '').split(',').map(id => id.trim());
+                return variantId !== '' && variantIds.includes(variantId);
+            })
+            : null;
+
+        return {
+            ...item,
+            promoName: promo ? promo.Promo_Name : '',
+            discount: 0,
+            _promo: promo,
+            _productId: productId
+        };
+    });
+
+    const b1t1Groups = new Map();
+    pricedItems.forEach(item => {
+        if (!item._promo) return;
+
+        const promoType = String(item._promo.Discount_Type || '').toUpperCase();
+        if (promoType === 'B1T1') {
+            const key = `${item._promo.Promo_ID}_${item._productId}`;
+            if (!b1t1Groups.has(key)) b1t1Groups.set(key, []);
+            b1t1Groups.get(key).push(item);
+            return;
+        }
+
+        if (promoType === 'PERCENTAGE') {
+            item.discount = (item.price * item.quantity) * (parseFloat(item._promo.Discount_Value) / 100);
+        } else if (promoType === 'FIXED') {
+            item.discount = parseFloat(item._promo.Discount_Value) * item.quantity;
+        }
+    });
+
+    b1t1Groups.forEach(group => {
+        let freeQty = Math.floor(group.reduce((total, item) => total + Number(item.quantity || 0), 0) / 2);
+        group.forEach(item => {
+            const itemFreeQty = Math.min(freeQty, Number(item.quantity || 0));
+            item.discount = itemFreeQty * Number(item.price || 0);
+            freeQty -= itemFreeQty;
+        });
+    });
+
+    const resultItems = pricedItems.map(({ _promo, _productId, ...item }) => item);
+    return {
+        items: resultItems,
+        totalDiscount: resultItems.reduce((total, item) => total + item.discount, 0)
+    };
+}
+
 function updateCart() {
     const cartContainer = document.getElementById('cartContainer');
     const cartGrandTotal = document.getElementById('cartGrandTotal');
@@ -1441,40 +1567,9 @@ function updateCart() {
     let subtotal = 0;
     let totalQty = 0;
 
-    // Promo Calculation logic
-    let promoDiscountTotal = 0;
-    const itemsWithPromos = cart.map(item => {
-        // Find product ID from variantsData
-        const vData = typeof variantsData !== 'undefined' ? variantsData.find(v => v.Variant_ID == item.variant_id) : null;
-        const productId = vData ? vData.Product_ID : null;
-
-        // Find best active promo for this product
-        let bestPromo = null;
-        if (productId && typeof activePromos !== 'undefined') {
-            bestPromo = activePromos.find(p => {
-                const pids = (p.Product_IDs || '').split(',');
-                return pids.includes(productId.toString());
-            });
-        }
-
-        let itemDiscount = 0;
-        let itemPromoName = '';
-
-        if (bestPromo) {
-            itemPromoName = bestPromo.Promo_Name;
-            if (bestPromo.Discount_Type === 'PERCENTAGE') {
-                itemDiscount = (item.price * item.quantity) * (parseFloat(bestPromo.Discount_Value) / 100);
-            } else if (bestPromo.Discount_Type === 'FIXED') {
-                itemDiscount = parseFloat(bestPromo.Discount_Value) * item.quantity;
-            } else if (bestPromo.Discount_Type === 'B1T1') {
-                const freeQty = Math.floor(item.quantity / 2);
-                itemDiscount = freeQty * item.price;
-            }
-        }
-
-        promoDiscountTotal += itemDiscount;
-        return { ...item, promoName: itemPromoName, discount: itemDiscount };
-    });
+    const promoBreakdown = calculatePosPromoBreakdown(cart);
+    const promoDiscountTotal = promoBreakdown.totalDiscount;
+    const itemsWithPromos = promoBreakdown.items;
 
     itemsWithPromos.forEach((item, index) => {
         // Skip freebies in cart display - they'll show in checkout modal instead
@@ -1486,10 +1581,18 @@ function updateCart() {
         const itemPriceDisplay = `<div class="cart-item-price-v2">₱${(item.price * item.quantity).toLocaleString('en-PH', { minimumFractionDigits: 2 })}</div>`;
         const promoLabel = item.promoName ? `<div style="font-size:10px; color:#27ae60; font-weight:700; margin-top:4px;"><i class="fas fa-tag"></i> ${item.promoName} (-₱${item.discount.toFixed(2)})</div>` : '';
 
+        // Resolve the actual variant/product image (variant image preferred —
+        // variantsData already carries the resolved URL per variant).
+        const imgVariant = (typeof variantsData !== 'undefined') ? variantsData.find(v => v.Variant_ID == item.variant_id) : null;
+        const imgSrc = String(item.image || (imgVariant && imgVariant.Image_Path) || '').replace(/"/g, '&quot;');
+        const itemImgHtml = imgSrc
+            ? `<img src="${imgSrc}" alt="" style="width:100%;height:100%;object-fit:cover;" onerror="this.nextElementSibling.style.display='flex';this.remove();"><span style="display:none;font-size:1.2rem;">👟</span>`
+            : `<span style="font-size: 1.2rem;">👟</span>`;
+
         html += `
             <div class="cart-item-v2">
                 <div class="item-img-mini">
-                    <span style="font-size: 1.2rem;">👟</span>
+                    ${itemImgHtml}
                 </div>
                 <div class="cart-item-info-v2">
                     <div class="cart-item-name-v2">${item.brand} ${item.name}</div>
@@ -1587,6 +1690,11 @@ function handleCartControl(e) {
     const btn = e.target.closest('.qty-btn-v2');
     if (!btn) return;
 
+    // Single-owner: qty-button clicks are fully handled here. Stop propagation
+    // so the delegated #cartContainer handler doesn't process the same click a
+    // second time (previously caused instant changes + double increments).
+    e.stopPropagation();
+
     const action = btn.getAttribute('data-action');
     const index = parseInt(btn.getAttribute('data-index'));
 
@@ -1622,30 +1730,40 @@ function handleCartControl(e) {
         }
     } else if (action === 'decrease') {
         if (item.quantity > 1) {
-            item.quantity--;
-            // Update freebie quantity to match total shoes qty if this is a shoe
-            if (item.is_shoes && typeof freebieVariants !== 'undefined' && freebieVariants.length > 0) {
-                const freebie = freebieVariants[0];
-                const totalShoesQty = cart.reduce((s, it) => s + ((it.is_shoes) ? it.quantity : 0), 0);
-                const desiredQty = Math.min(totalShoesQty, parseInt(freebie.Stock || 0));
-                const freebieIndex = cart.findIndex(i => i.is_freebie && i.variant_id == freebie.Variant_ID);
-                if (freebieIndex > -1) {
-                    cart[freebieIndex].quantity = desiredQty;
-                }
-            }
+            // Password-gated: NEVER change the quantity here. It is decreased
+            // only inside the verified callback; Cancel/X leaves it untouched.
+            const itemDesc = `${item.brand} ${item.name}`;
+            const targetQty = item.quantity - 1;
+            showPasswordModal(
+                `Reduce quantity of "${itemDesc}"?`,
+                function () {
+                    const idx = cart.indexOf(item);
+                    if (idx === -1) return;
+                    cart[idx].quantity--;
+                    // Update freebie quantity to match total shoes qty if this is a shoe
+                    if (cart[idx].is_shoes && typeof freebieVariants !== 'undefined' && freebieVariants.length > 0) {
+                        const freebie = freebieVariants[0];
+                        const totalShoesQty = cart.reduce((s, it) => s + ((it.is_shoes) ? it.quantity : 0), 0);
+                        const desiredQty = Math.min(totalShoesQty, parseInt(freebie.Stock || 0));
+                        const freebieIndex = cart.findIndex(i => i.is_freebie && i.variant_id == freebie.Variant_ID);
+                        if (freebieIndex > -1) {
+                            cart[freebieIndex].quantity = desiredQty;
+                        }
+                    }
+                    updateCart();
+                },
+                'REDUCE_QTY',
+                `Reduced "${itemDesc}" to ${targetQty}`
+            );
+            return; // Wait for password verification — quantity unchanged
         }
+        removeFromCart(index);
+        return;
     } else if (action === 'remove') {
-        // Require password verification before removing item from cart
-        const itemDesc = `${item.brand} ${item.name}`;
-        showPasswordModal(
-            `Confirm void/remove "${itemDesc}" from cart?`,
-            function () {
-                performRemoveItemFromCart(index, item);
-            },
-            'VOID_ITEM',
-            `Voiding: ${itemDesc}`
-        );
-        return; // Wait for password verification
+        // Same password-gated removal the delegated handler used; kept here
+        // because propagation is stopped above.
+        removeFromCart(index);
+        return;
     }
 
     updateCart();
@@ -2357,29 +2475,8 @@ function proceedToCheckout() {
             const discountFixed = parseFloat(document.getElementById('discountFixed')?.value) || 0;
             const discountFromPercent = subtotal * (discountPercentage / 100);
 
-            // Recalculate Promo Discount for summary (matching updateCart logic)
-            let promoDiscountTotal = 0;
-            cart.forEach(item => {
-                const vData = typeof variantsData !== 'undefined' ? variantsData.find(v => v.Variant_ID == item.variant_id) : null;
-                const productId = vData ? vData.Product_ID : null;
-                let bestPromo = null;
-                if (productId && typeof activePromos !== 'undefined') {
-                    bestPromo = activePromos.find(p => {
-                        const pids = (p.Product_IDs || '').split(',');
-                        return pids.includes(productId.toString());
-                    });
-                }
-                if (bestPromo) {
-                    if (bestPromo.Discount_Type === 'PERCENTAGE') {
-                        promoDiscountTotal += (item.price * item.quantity) * (parseFloat(bestPromo.Discount_Value) / 100);
-                    } else if (bestPromo.Discount_Type === 'FIXED') {
-                        promoDiscountTotal += parseFloat(bestPromo.Discount_Value) * item.quantity;
-                    } else if (bestPromo.Discount_Type === 'B1T1') {
-                        const freeQty = Math.floor(item.quantity / 2);
-                        promoDiscountTotal += freeQty * item.price;
-                    }
-                }
-            });
+            const checkoutPromoBreakdown = calculatePosPromoBreakdown(cart);
+            const promoDiscountTotal = checkoutPromoBreakdown.totalDiscount;
 
             const manualDiscount = discountFromPercent + discountFixed;
             const totalDiscount = manualDiscount + promoDiscountTotal; // COMBINED
@@ -2407,35 +2504,15 @@ function proceedToCheckout() {
             // Build cart summary rows: collect normal items first, freebies separately to render at bottom
             let normalRows = '';
             let freebieRows = '';
-            cart.forEach(item => {
+            cart.forEach((item, index) => {
                 const lineTotal = (item.price * item.quantity) || 0;
                 const qtyLabel = `<span style="margin-left:8px; font-weight:700;">x${item.quantity}</span>`;
                 const freebieLabel = item.is_freebie ? `<small style="color:#27ae60; font-weight:700; margin-left:6px;">(Freebies)</small>` : '';
 
-                // Determine promo label for this item
-                const vData = typeof variantsData !== 'undefined' ? variantsData.find(v => v.Variant_ID == item.variant_id) : null;
-                const productId = vData ? vData.Product_ID : null;
-                let bestPromo = null;
-                if (productId && typeof activePromos !== 'undefined') {
-                    bestPromo = activePromos.find(p => {
-                        const pids = (p.Product_IDs || '').split(',');
-                        return pids.includes(productId.toString());
-                    });
-                }
-
-                let promoLabelHTML = '';
-                if (bestPromo) {
-                    let itemDiscount = 0;
-                    if (bestPromo.Discount_Type === 'PERCENTAGE') {
-                        itemDiscount = (item.price * item.quantity) * (parseFloat(bestPromo.Discount_Value) / 100);
-                    } else if (bestPromo.Discount_Type === 'FIXED') {
-                        itemDiscount = parseFloat(bestPromo.Discount_Value) * item.quantity;
-                    } else if (bestPromo.Discount_Type === 'B1T1') {
-                        const freeQty = Math.floor(item.quantity / 2);
-                        itemDiscount = freeQty * item.price;
-                    }
-                    promoLabelHTML = `<div style="font-size:11px; color:#27ae60; font-weight:700; margin-top:4px;"><i class=\"fas fa-tag\"></i> ${bestPromo.Promo_Name} (-₱${itemDiscount.toFixed(2)})</div>`;
-                }
+                const promoItem = checkoutPromoBreakdown.items[index];
+                const promoLabelHTML = promoItem && promoItem.promoName
+                    ? `<div style="font-size:11px; color:#27ae60; font-weight:700; margin-top:4px;"><i class=\"fas fa-tag\"></i> ${promoItem.promoName} (-₱${promoItem.discount.toFixed(2)})</div>`
+                    : '';
 
                 const rowHtml = `
                     <div class="summary-row" style="display:flex; align-items:center; gap:12px;">
@@ -2478,9 +2555,10 @@ function proceedToCheckout() {
                         <!-- Promo discounts shown per item; no separate promo total displayed here -->
                         ${discountFromPercent > 0 ? `<div class="summary-line discount"><span>Added Discount (${discountPercentage}%)</span><span>-₱${discountFromPercent.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</span></div>` : ''}
                         ${discountFixed > 0 ? `<div class="summary-line discount"><span>Added Fixed Discount</span><span>-₱${discountFixed.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</span></div>` : ''}
+                        <div class="summary-line discount" id="loyaltyRedemptionSummary" style="display:none;"><span>Loyalty Points Redeemed</span><span id="loyaltyRedemptionValue">-₱0.00</span></div>
                         <div class="receipt-line grand-total">
                             <span>Total</span>
-                            <span>₱${netTotal.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</span>
+                            <span id="checkoutGrandTotal">₱${netTotal.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</span>
                         </div>
                         ${exchangeHTML}
                     </div>
@@ -2502,11 +2580,11 @@ function proceedToCheckout() {
                         <div style="display: flex; gap: 10px;">
                             <div class="checkout-form-group" style="flex:1;">
                                 <label>First Name</label>
-                                <input type="text" name="first_name" id="custFirstName" placeholder="First Name" ${isOnline ? 'required' : ''}>
+                                <input type="text" name="first_name" id="custFirstName" placeholder="First Name" readonly ${isOnline ? 'required' : ''}>
                             </div>
                             <div class="checkout-form-group" style="flex:1;">
                                 <label>Last Name</label>
-                                <input type="text" name="last_name" id="custLastName" placeholder="Last Name" ${isOnline ? 'required' : ''}>
+                                <input type="text" name="last_name" id="custLastName" placeholder="Last Name" readonly ${isOnline ? 'required' : ''}>
                             </div>
                         </div>
 
@@ -2523,7 +2601,7 @@ function proceedToCheckout() {
                             ` : ''}
                             <div class="checkout-form-group" style="flex:1;">
                                 <label>Contact Number (Optional)</label>
-                                <input type="text" name="contact_number" id="custContactNumber" placeholder="09XXXXXXXXX">
+                                <input type="text" name="contact_number" id="custContactNumber" placeholder="09XXXXXXXXX" readonly>
                             </div>
                         </div>
 
@@ -2547,7 +2625,7 @@ function proceedToCheckout() {
             `;
 
             if (currentOrderType === 'walk-in') {
-                checkoutType.textContent = (typeof isExchange !== 'undefined' && isExchange) ? '🔄 Exchange Transaction' : '🚶 Walk-in Customer';
+                checkoutType.textContent = (typeof isExchange !== 'undefined' && isExchange) ? 'Exchange Transaction' : 'Walk-in Customer';
                 checkoutContent.innerHTML = `
                     ${commonLayout}
                     <form id="checkoutForm">
@@ -2583,7 +2661,7 @@ function proceedToCheckout() {
                         <div class="checkout-form-group">
                             <label>Amount Paid</label>
                             <input type="number" name="amount_paid" id="amountPaid" step="any" min="0" ${amountToPay === 0 ? '' : 'required'}
-                                   placeholder="₱0.00" oninput="validatePaymentAmount(this, ${amountToPay})" value="${amountToPay === 0 ? '0' : ''}" ${amountToPay === 0 ? 'readonly' : ''}>
+                                placeholder="₱0.00" oninput="validatePaymentAmount(this, getCheckoutPayableAmount())" value="${amountToPay === 0 ? '0' : ''}" ${amountToPay === 0 ? 'readonly' : ''}>
                             ${amountToPay > 0 ? getQuickAmountSuggestionsHTML(amountToPay, false) : ''}
                         </div>
 
@@ -2635,7 +2713,7 @@ function proceedToCheckout() {
                         <div class="checkout-form-group">
                             <label>Amount Paid</label>
                             <input type="number" name="amount_paid" id="amountPaid" step="any" min="0" ${amountToPay === 0 ? '' : 'required'}
-                                   placeholder="₱0.00" oninput="validatePaymentAmount(this, ${amountToPay})" value="${amountToPay === 0 ? '0' : ''}" ${amountToPay === 0 ? 'readonly' : ''}>
+                                placeholder="₱0.00" oninput="validatePaymentAmount(this, getCheckoutPayableAmount())" value="${amountToPay === 0 ? '0' : ''}" ${amountToPay === 0 ? 'readonly' : ''}>
                             ${amountToPay > 0 ? getQuickAmountSuggestionsHTML(amountToPay, true) : ''}
                         </div>
 
@@ -2730,11 +2808,7 @@ function setQuickAmount(amount, clickedBtn) {
         // Must use bubbles:true so the oninput attribute handler fires correctly
         input.dispatchEvent(new Event('input', { bubbles: true }));
         // Ensure the change display is calculated immediately
-        const netTotal = parseFloat(document.querySelector('input[name="total"]')?.value) || 0;
-        let payableTotal = netTotal;
-        if (typeof isExchange !== 'undefined' && isExchange) {
-            payableTotal = Math.max(0, netTotal - exchangeCredit);
-        }
+        const payableTotal = getCheckoutPayableAmount();
         if (payableTotal > 0) calculateChange(payableTotal);
     }
     // Highlight the selected button
@@ -2777,6 +2851,16 @@ function toggleReferenceField(method) {
     if (refGroup) {
         refGroup.style.display = (method === 'GCASH' || method === 'BANK_TRANSFER' || method === 'CREDIT_CARD') ? 'block' : 'none';
     }
+}
+
+function getCheckoutPayableAmount() {
+    const form = document.getElementById('checkoutForm');
+    const total = parseFloat(form?.querySelector('[name="total"]')?.value) || 0;
+    const points = Math.max(0, parseInt(form?.querySelector('[name="loyalty_points"]')?.value, 10) || 0);
+    const afterPoints = Math.max(0, total - points);
+    return typeof isExchange !== 'undefined' && isExchange
+        ? Math.max(0, afterPoints - exchangeCredit)
+        : afterPoints;
 }
 
 function closeCheckoutModal() {
@@ -2917,13 +3001,7 @@ document.addEventListener('focusout', function (e) {
     const paid = parseFloat(input.value) || 0;
     if (paid <= 0) return;
 
-    const netTotal = parseFloat(document.querySelector('input[name="total"]')?.value) || 0;
-    if (netTotal <= 0) return;
-
-    let payableTotal = netTotal;
-    if (typeof isExchange !== 'undefined' && isExchange) {
-        payableTotal = Math.max(0, netTotal - exchangeCredit);
-    }
+    const payableTotal = getCheckoutPayableAmount();
     if (payableTotal <= 0) return;
 
     if (validatePHPayment(paid, payableTotal) !== null) {
@@ -3016,6 +3094,16 @@ function selectCustomer(c) {
     const loyaltyDisplay = document.getElementById('customerLoyaltyDisplay');
     if (loyaltyDisplay) {
         if (c.loyalty_points !== undefined && c.loyalty_badge !== undefined) {
+            const availablePoints = Math.max(0, parseInt(c.loyalty_points, 10) || 0);
+            const total = parseFloat(document.querySelector('#checkoutForm [name="total"]')?.value) || 0;
+            const maxRedeem = Math.min(availablePoints, Math.floor(total));
+            const redemptionInput = maxRedeem > 0 && !(typeof isExchange !== 'undefined' && isExchange)
+                ? `<div class="checkout-form-group" style="margin-top:10px;margin-bottom:0;">
+                    <label for="loyaltyPointsInput">Redeem Loyalty Points (1 point = ₱1.00)</label>
+                    <input type="number" id="loyaltyPointsInput" name="loyalty_points" min="0" max="${maxRedeem}" step="1" value="0" data-previous-payable="${total}" inputmode="numeric" oninput="updateLoyaltyRedemption(this)">
+                    <small style="display:block;margin-top:4px;color:var(--text-secondary);">Available: ${availablePoints} points. Maximum for this sale: ${maxRedeem} points.</small>
+                </div>`
+                : '';
             loyaltyDisplay.innerHTML = `
                 <div style="display:flex; align-items:center; gap:8px; padding: 10px; background: ${c.loyalty_badge_color}15; border: 1px dashed ${c.loyalty_badge_color}50; border-radius: 8px; margin-top: 10px;">
                     <div style="width: 32px; height: 32px; border-radius: 50%; background: ${c.loyalty_badge_color}; color: white; display: flex; align-items: center; justify-content: center; font-size: 14px;">
@@ -3026,12 +3114,53 @@ function selectCustomer(c) {
                         <div style="font-size: 11px; color: var(--text-secondary);"><strong style="color: ${c.loyalty_badge_color};">${c.loyalty_points}</strong> Loyalty Points</div>
                     </div>
                 </div>
+                ${redemptionInput}
             `;
             loyaltyDisplay.style.display = 'block';
         } else {
             loyaltyDisplay.style.display = 'none';
         }
     }
+}
+
+function updateLoyaltyRedemption(input) {
+    const form = document.getElementById('checkoutForm');
+    const total = parseFloat(form?.querySelector('[name="total"]')?.value) || 0;
+    const maxPoints = Math.min(parseInt(input.max, 10) || 0, Math.floor(total));
+    const points = Math.min(maxPoints, Math.max(0, parseInt(input.value, 10) || 0));
+    input.value = String(points);
+
+    const payable = Math.max(0, total - points);
+    const oldPayable = parseFloat(input.dataset.previousPayable);
+    const amountInput = document.getElementById('amountPaid');
+    if (amountInput) {
+        if (payable <= 0) {
+            amountInput.value = '0';
+            amountInput.removeAttribute('required');
+            amountInput.readOnly = true;
+        } else {
+            amountInput.setAttribute('required', '');
+            amountInput.readOnly = false;
+            if (Number.isFinite(oldPayable) && Math.abs((parseFloat(amountInput.value) || 0) - oldPayable) < 0.01) {
+                amountInput.value = payable.toFixed(2);
+            }
+        }
+    }
+    input.dataset.previousPayable = String(payable);
+
+    const redeemedRow = document.getElementById('loyaltyRedemptionSummary');
+    const redeemedValue = document.getElementById('loyaltyRedemptionValue');
+    const grandTotal = document.getElementById('checkoutGrandTotal');
+    if (redeemedRow) redeemedRow.style.display = points > 0 ? 'flex' : 'none';
+    if (redeemedValue) redeemedValue.textContent = '-₱' + points.toLocaleString('en-PH', { minimumFractionDigits: 2 });
+    if (grandTotal) grandTotal.textContent = '₱' + payable.toLocaleString('en-PH', { minimumFractionDigits: 2 });
+
+    const quickAmounts = document.querySelector('.quick-amounts-container');
+    if (quickAmounts) {
+        const isOnline = form?.querySelector('[name="order_type"]')?.value === 'online';
+        quickAmounts.outerHTML = payable > 0 ? getQuickAmountSuggestionsHTML(payable, isOnline) : '';
+    }
+    calculateChange(payable);
 }
 
 function completeSale() {
@@ -3047,9 +3176,11 @@ function completeSale() {
         const cartSubtotal = parseFloat(formData.get('subtotal')) || 0;
         const netTotal = parseFloat(formData.get('total')) || 0;
         const amountPaid = parseFloat(formData.get('amount_paid')) || 0;
+        const loyaltyPointsUsed = Math.max(0, parseInt(formData.get('loyalty_points'), 10) || 0);
+        const loyaltyDiscount = Math.min(loyaltyPointsUsed, Math.floor(netTotal));
 
         // Determine what the customer actually needs to pay
-        let actualToPay = netTotal;
+        let actualToPay = Math.max(0, netTotal - loyaltyDiscount);
         let exchDiff = 0;
         if (typeof isExchange !== 'undefined' && isExchange) {
             exchDiff = netTotal - exchangeCredit;
@@ -3117,6 +3248,7 @@ function completeSale() {
             discount_type: discountType,
             discount_amount: discountAmount,
             total: netTotal.toFixed(2), // Total
+            loyalty_points: loyaltyDiscount,
             amount_paid: amountPaid.toFixed(2),
             payment_method: formData.get('payment_method'),
             reference_number: formData.get('reference_number') || '',
@@ -3146,7 +3278,7 @@ function completeSale() {
 
         const submitForm = document.createElement('form');
         submitForm.method = 'POST';
-        submitForm.action = 'pos.php';
+        submitForm.action = 'POS.php';
 
         Object.keys(saleData).forEach(key => {
             const input = document.createElement('input');
@@ -3344,6 +3476,20 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     }
 
+    const categorySelect = document.getElementById('pos_category_filter');
+    if (categorySelect) {
+        categorySelect.addEventListener('change', function () {
+            const selectedCategory = categorySelect.value === 'all'
+                ? ''
+                : categorySelect.options[categorySelect.selectedIndex].textContent.trim().toLowerCase();
+
+            document.querySelectorAll('#productGrid .product-card-v2').forEach(card => {
+                const cardCategory = (card.getAttribute('data-category-name') || '').trim().toLowerCase();
+                card.style.display = !selectedCategory || cardCategory === selectedCategory ? 'flex' : 'none';
+            });
+        });
+    }
+
     // ── POS Keyboard Shortcuts ──
     document.addEventListener('keydown', function (e) {
         // F9 = Clear Cart
@@ -3404,8 +3550,9 @@ document.addEventListener('DOMContentLoaded', function () {
                 const brand = card.getAttribute('data-brand');
                 const name = card.getAttribute('data-name');
                 if (id) {
-                    // Check if we're searching by barcode
-                    const searchTerm = (searchBox.value || '').toLowerCase().trim();
+                    // Check if we're searching by barcode (guard: the legacy
+                    // product search box does not exist on all POS layouts)
+                    const searchTerm = ((searchBox && searchBox.value) || '').toLowerCase().trim();
                     let preSelectVariantId = null;
 
                     if (searchTerm) {
@@ -4286,6 +4433,8 @@ let receiveIsSizeAssorted = false;
 let receiveIsColorAssorted = false;
 let receiveProductName = '';
 let receiveProductID = null;
+let receiveProductCostPrice = 0;
+let receiveProductIsFreebie = false;
 
 // ===== ASSORTED BREAKDOWN FUNCTIONS =====
 let currentReceivePO = null;
@@ -4306,36 +4455,40 @@ function addAssortedBreakdownRow() {
     const sizeReadonly = isSizeFixed ? 'readonly' : '';
     const sizeVal = isSizeFixed ? receiveOriginalSize : '';
 
-    const inputStyle = 'padding:8px 10px; border-radius:6px; border:1px solid var(--border-color); background:var(--secondary-bg, #111); color:var(--text-primary); font-size:0.9rem; text-align:center;';
+    const inputStyle = 'padding:5px 7px; border-radius:6px; border:1px solid var(--border-color); background:var(--secondary-bg, #111); color:var(--text-primary); font-size:0.82rem; text-align:center;';
 
     tr.innerHTML = `
-        <td style="padding:10px 12px;">
-            <div style="font-weight:600;color:var(--text-primary,#eee);line-height:1.3;margin-bottom:8px;">${typeof receiveProductName !== 'undefined' ? receiveProductName : 'New Product'}</div>
+        <td style="padding:6px 8px;">
+            <div style="font-weight:600;color:var(--text-primary,#eee);line-height:1.3;margin-bottom:5px;">${typeof receiveProductName !== 'undefined' ? receiveProductName : 'New Product'}</div>
             <div style="font-size:0.82rem;color:var(--text-secondary,#aaa);margin-bottom:3px;">Color</div>
             <input type="text" placeholder="e.g. Black" class="bd-color" value="${colorVal}" ${colorReadonly}
-                style="width:100%; padding:8px 10px; border-radius:6px; border:1px solid var(--border-color); background:${colorBg}; color:var(--text-primary); font-size:0.9rem;"
+                style="width:100%; padding:5px 7px; border-radius:6px; border:1px solid var(--border-color); background:${colorBg}; color:var(--text-primary); font-size:0.82rem;"
                 oninput="handleAssortedVariantFieldInput(this); validateAssortedBreakdown()" onblur="checkAssortedVariantAvailability(this)">
             <div style="font-size:0.82rem;color:var(--text-secondary,#aaa);margin-top:6px;margin-bottom:3px;">Size</div>
             <input type="text" placeholder="e.g. 10US" class="bd-size" value="${sizeVal}" ${sizeReadonly}
-                style="width:100%; padding:8px 10px; border-radius:6px; border:1px solid var(--border-color); background:${sizeBg}; color:var(--text-primary); font-size:0.9rem;"
+                style="width:100%; padding:5px 7px; border-radius:6px; border:1px solid var(--border-color); background:${sizeBg}; color:var(--text-primary); font-size:0.82rem;"
                 oninput="handleAssortedVariantFieldInput(this); validateAssortedBreakdown()" onblur="checkAssortedVariantAvailability(this)">
             <div class="bd-variant-status" style="display:none;margin-top:7px;color:#f39c12;font-size:0.76rem;line-height:1.35;"></div>
         </td>
-        <td style="padding:10px 12px; text-align:center; vertical-align:middle;">
+        <td style="padding:6px 8px; text-align:center; vertical-align:middle;">
+            <input type="number" class="bd-cost-price" value="${receiveProductCostPrice.toFixed(2)}" readonly tabindex="-1"
+                style="width:82px;padding:5px 6px;border-radius:6px;border:1px solid var(--border-color);background:rgba(255,255,255,0.06);color:var(--text-secondary);font-size:0.82rem;text-align:center;">
+        </td>
+        <td style="padding:6px 8px; text-align:center; vertical-align:middle;">
             <input type="text" placeholder="Scan/Type Barcode *" class="bd-barcode" required
-                style="width:120px; padding:8px 10px; border-radius:6px; border:1px solid var(--accent-primary, #c11b17); background:var(--secondary-bg, #111); color:var(--text-primary); font-size:0.9rem;"
+                style="width:112px; padding:5px 7px; border-radius:6px; border:1px solid var(--accent-primary, #c11b17); background:var(--secondary-bg, #111); color:var(--text-primary); font-size:0.82rem;"
                 oninput="rememberAssortedBarcode(this)" onchange="autofillAssortedBarcode(this)">
         </td>
-        <td style="padding:10px 12px; text-align:center; vertical-align:middle;">
+        <td style="padding:6px 8px; text-align:center; vertical-align:middle;">
             <input type="number" min="0" step="1" placeholder="0" class="bd-qty-recv"
                 style="width:70px; ${inputStyle}"
                 onchange="syncAssortedRow(this, 'recv')">
         </td>
-        <td style="padding:10px 12px; text-align:center; vertical-align:middle;">
+        <td style="padding:6px 8px; text-align:center; vertical-align:middle;">
             <button type="button" onclick="removeAssortedBreakdownRow(this)"
                 style="background:rgba(231,76,60,0.15); border:1px solid rgba(231,76,60,0.3); color:#e74c3c; border-radius:6px; padding:6px 10px; cursor:pointer; font-size:0.85rem;"
-                title="Remove row">
-                <i class="fas fa-times"></i>
+                title="Remove row"
+<i class="fas fa-trash"></i>
             </button>
         </td>
     `;
@@ -4570,37 +4723,92 @@ function validateAssortedBreakdown() {
 function updateReceivePriceValidation() {
     const sellingInput = document.getElementById('selling_price');
     const submitBtn = document.getElementById('receive_submit_btn');
-    if (!sellingInput || !submitBtn) return;
+    if (!sellingInput || !submitBtn || !sellingInput.name) return;
 
     const sellingPrice = parseFloat(sellingInput.value || 0);
     const costPrice = parseFloat(sellingInput.dataset.costPrice || 0);
-    const isValid = Number.isFinite(sellingPrice) && sellingPrice > 0 && sellingPrice > costPrice;
+    const isFreebie = sellingInput.dataset.isFreebie === '1';
+    const isValid = isFreebie
+        ? Number.isFinite(sellingPrice) && sellingPrice === 0
+        : Number.isFinite(sellingPrice) && sellingPrice > 0 && sellingPrice >= costPrice;
 
     submitBtn.disabled = !isValid;
     submitBtn.style.opacity = isValid ? '1' : '0.5';
     submitBtn.style.cursor = isValid ? 'pointer' : 'not-allowed';
-    submitBtn.title = isValid ? 'Confirm receipt' : `Selling price must be greater than the PO cost price of ₱${costPrice.toFixed(2)}.`;
+    submitBtn.title = isValid ? 'Confirm receipt' : (isFreebie ? 'Sock-Freebies selling price is fixed at ₱0.00.' : `Selling price must not be lower than the PO cost price of ₱${costPrice.toFixed(2)}.`);
 
     if (sellingInput.value && !isValid) {
-        sellingInput.setCustomValidity(`Selling price must be greater than ₱${costPrice.toFixed(2)}.`);
+        sellingInput.setCustomValidity(`Selling price must not be lower than ₱${costPrice.toFixed(2)}.`);
     } else {
         sellingInput.setCustomValidity('');
     }
 }
 
+function validateReceiveRow(input) {
+    const row = input.closest('tr');
+    if (!row) return;
+    const qtyInput = row.querySelector('input[name="quantity_received[]"]');
+    const qty = parseFloat(qtyInput?.value || 0);
+    const sellingInput = row.querySelector('.receive-selling-price');
+    if (!qtyInput || !sellingInput) return;
+    const costPrice = parseFloat(sellingInput.dataset.costPrice || 0);
+    const isFreebie = sellingInput.dataset.isFreebie === '1';
+    const maxQty = parseFloat(qtyInput.max || 0);
+    const validQty = Number.isFinite(qty) && qty >= 0 && qty <= maxQty;
+    qtyInput.setCustomValidity(validQty ? '' : `Received quantity must be from 0 to ${maxQty}.`);
+    sellingInput.required = qty > 0 && !isFreebie;
+
+    const price = parseFloat(sellingInput.value || 0);
+    const validPrice = isFreebie || qty <= 0 || (Number.isFinite(price) && price > 0 && price >= costPrice);
+    sellingInput.setCustomValidity(validPrice ? '' : `Selling price must not be lower than the PO cost price of ₱${costPrice.toFixed(2)}.`);
+}
+
 function prepareReceiveSubmit() {
     const sellingInput = document.getElementById('selling_price');
-    if (sellingInput) {
+    if (sellingInput && sellingInput.name) {
         const sellingPrice = parseFloat(sellingInput.value || 0);
         const costPrice = parseFloat(sellingInput.dataset.costPrice || 0);
+        const isFreebie = sellingInput.dataset.isFreebie === '1';
 
-        if (!Number.isFinite(sellingPrice) || sellingPrice <= 0) {
+        if (isFreebie && sellingPrice !== 0) {
+            showPOModalError('Sock-Freebies selling price must remain ₱0.00.');
+            return false;
+        }
+
+        if (!isFreebie && (!Number.isFinite(sellingPrice) || sellingPrice <= 0)) {
             showPOModalError('Selling price is required and must be greater than zero.');
             return false;
         }
 
-        if (sellingPrice <= costPrice) {
-            showPOModalError(`Selling price must be greater than the PO cost price of ₱${costPrice.toFixed(2)}.`);
+        if (!isFreebie && sellingPrice < costPrice) {
+            showPOModalError(`Selling price must not be lower than the PO cost price of ₱${costPrice.toFixed(2)}.`);
+            return false;
+        }
+    }
+
+    const batchRows = document.querySelectorAll('#batch_receive_table tbody tr');
+    for (const row of batchRows) {
+        const qtyInput = row.querySelector('input[name="quantity_received[]"]');
+        const returnInput = row.querySelector('input[name="quantity_returned[]"]');
+        const priceInput = row.querySelector('.receive-selling-price');
+        if (!qtyInput || !returnInput || !priceInput) continue;
+        const remaining = parseFloat(qtyInput.max || 0);
+        const qty = parseFloat(qtyInput.value || 0);
+        const returned = parseFloat(returnInput.value || 0);
+        if (!Number.isFinite(qty) || qty < 0 || qty > remaining) {
+            showPOModalError(`Received quantity must be between 0 and ${remaining} for each PO row.`);
+            return false;
+        }
+        if (!Number.isFinite(returned) || returned < 0 || returned > remaining || qty + returned > remaining + 0.001) {
+            showPOModalError(`Received and returned quantities cannot exceed the remaining quantity (${remaining}) for each PO row.`);
+            return false;
+        }
+        const isFreebie = priceInput.dataset.isFreebie === '1';
+        const costPrice = parseFloat(priceInput.dataset.costPrice || 0);
+        const sellingPrice = parseFloat(priceInput.value || 0);
+        if (qty > 0 && !isFreebie && (!Number.isFinite(sellingPrice) || sellingPrice <= 0 || sellingPrice < costPrice)) {
+            showPOModalError(`Enter a valid selling price that is not lower than the PO cost price of ₱${costPrice.toFixed(2)}.`);
+            priceInput.focus();
             return false;
         }
     }
@@ -4722,9 +4930,14 @@ function openReceiveModal(poNumber) {
 
     const sellingInput = document.getElementById('selling_price');
     const costInput = document.getElementById('receive_cost_price');
+    const singlePriceGroup = document.getElementById('receive_single_price_group');
     const costPrice = parseFloat(po.Cost_Price || po.Items?.[0]?.Cost_Price || 0);
     const existingSellingPrice = parseFloat(po.Selling_Price || po.Items?.[0]?.Selling_Price || 0);
+    if (singlePriceGroup) singlePriceGroup.style.display = 'none';
     if (sellingInput) {
+        sellingInput.removeAttribute('name');
+        sellingInput.readOnly = false;
+        sellingInput.dataset.isFreebie = '0';
         sellingInput.dataset.costPrice = String(costPrice);
         const preferredValue = Number.isFinite(existingSellingPrice) && existingSellingPrice > 0 ? existingSellingPrice : (Number.isFinite(costPrice) && costPrice > 0 ? costPrice + 1 : 0.01);
         sellingInput.value = preferredValue.toFixed(2);
@@ -4809,6 +5022,8 @@ function openReceiveModal(poNumber) {
     let tableHtml = '';
 
     if (hasAssorted) {
+        if (singlePriceGroup) singlePriceGroup.style.display = 'block';
+        if (sellingInput) sellingInput.name = 'item_selling_price[]';
         // Record globals for row population
         receiveOriginalSize = assortedItem.Size || '';
         receiveOriginalColor = assortedItem.Color_Name || '';
@@ -4816,6 +5031,18 @@ function openReceiveModal(poNumber) {
         receiveIsColorAssorted = receiveOriginalColor.toLowerCase() === 'assorted';
         receiveProductName = ((assortedItem.Brand ? assortedItem.Brand + ' ' : '') + (assortedItem.Product_Name || 'New Product')).trim();
         receiveProductID = assortedItem.Product_ID || null;
+        receiveProductCostPrice = parseFloat(assortedItem.Cost_Price || 0);
+        const assortedCategory = String(assortedItem.Category_Name || '').toLowerCase();
+        const assortedProductName = `${assortedItem.Brand || ''} ${assortedItem.Product_Name || ''}`.toLowerCase();
+        receiveProductIsFreebie = assortedCategory.includes('sock-freebie') || assortedProductName.includes('sock-freebie');
+        if (sellingInput) {
+            sellingInput.dataset.isFreebie = receiveProductIsFreebie ? '1' : '0';
+            if (receiveProductIsFreebie) {
+                sellingInput.value = '0.00';
+                sellingInput.readOnly = true;
+            }
+        }
+        updateReceivePriceValidation();
 
         // ASSORTED BREAKDOWN TABLE
         const firstPoId = assortedItem.Purchase_Order_ID || po.Purchase_Order_ID;
@@ -4835,10 +5062,12 @@ function openReceiveModal(poNumber) {
                     Please break down the ${totalRemaining} units exactly by providing the specific variant color, size, barcode, and quantities you received.
                 </p>
                 <div id="assorted_qty_status" style="display:none;margin-bottom:15px;padding:10px;border-radius:6px;font-size:0.9rem;text-align:center;"></div>
-                <table style="width:100%;border-collapse:collapse;font-size:0.88rem;margin-bottom:10px;">
+                <div style="overflow-x:auto;max-width:100%;">
+                <table style="width:100%;min-width:520px;border-collapse:collapse;font-size:0.8rem;margin-bottom:8px;">
                     <thead>
                         <tr style="background:var(--secondary-bg, #1a1a1a);">
                             <th style="padding:8px 10px;text-align:left;color:var(--text-secondary, #aaa);font-weight:700;font-size:0.75rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">PRODUCT</th>
+                            <th style="padding:8px 10px;text-align:center;color:var(--text-secondary, #aaa);font-weight:700;font-size:0.75rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">UNIT COST</th>
                             <th style="padding:8px 10px;text-align:center;color:var(--text-secondary, #aaa);font-weight:700;font-size:0.75rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">BARCODE</th>
                             <th style="padding:8px 10px;text-align:center;color:var(--text-secondary, #aaa);font-weight:700;font-size:0.75rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">QTY RECEIVING</th>
                             <th style="padding:8px 10px;text-align:center;color:var(--text-secondary, #aaa);font-weight:700;font-size:0.75rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">ACTION</th>
@@ -4848,6 +5077,7 @@ function openReceiveModal(poNumber) {
                         <!-- Rows injected via JS -->
                     </tbody>
                 </table>
+                </div>
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:10px;">
                     <label style="display:flex;align-items:center;gap:8px;color:var(--text-secondary,#aaa);font-size:0.82rem;font-weight:700;">
                         QTY RETURNED
@@ -4863,16 +5093,18 @@ function openReceiveModal(poNumber) {
     } else {
         // STANDARD BATCH RECEIVE TABLE
         tableHtml = `
-        <div id="batch_receive_table" style="margin:16px 0;border:1px solid var(--border-color);border-radius:10px;overflow:hidden;">
-            <table style="width:100%;border-collapse:collapse;font-size:0.88rem;">
+        <div id="batch_receive_table" style="margin:10px 0;border:1px solid var(--border-color);border-radius:10px;overflow-x:auto;overflow-y:hidden;max-width:100%;scrollbar-width:thin;">
+            <table style="width:100%;min-width:900px;border-collapse:collapse;font-size:0.8rem;">
                 <thead>
                     <tr style="background:var(--secondary-bg,#1a1a1a);">
-                        <th style="padding:8px 10px;text-align:left;color:var(--text-secondary);font-weight:700;font-size:0.75rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">PRODUCT</th>
-                        <th style="padding:8px 10px;text-align:center;color:var(--text-secondary);font-weight:700;font-size:0.75rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">BARCODE</th>
-                        <th style="padding:8px 10px;text-align:center;color:var(--text-secondary);font-weight:700;font-size:0.75rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">ORDERED</th>
-                        <th style="padding:8px 10px;text-align:center;color:var(--text-secondary);font-weight:700;font-size:0.75rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">RECEIVED</th>
-                        <th style="padding:8px 10px;text-align:center;color:var(--text-secondary);font-weight:700;font-size:0.75rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">QTY RECEIVING</th>
-                        <th style="padding:8px 10px;text-align:center;color:var(--text-secondary);font-weight:700;font-size:0.75rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">QTY RETURNED</th>
+                        <th style="padding:6px 8px;text-align:left;color:var(--text-secondary);font-weight:700;font-size:0.7rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">PRODUCT</th>
+                        <th style="padding:6px 8px;text-align:center;color:var(--text-secondary);font-weight:700;font-size:0.7rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">BARCODE</th>
+                        <th style="padding:6px 8px;text-align:center;color:var(--text-secondary);font-weight:700;font-size:0.7rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">ORDERED</th>
+                        <th style="padding:6px 8px;text-align:center;color:var(--text-secondary);font-weight:700;font-size:0.7rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">RECEIVED</th>
+                        <th style="padding:6px 8px;text-align:center;color:var(--text-secondary);font-weight:700;font-size:0.7rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">COST PRICE</th>
+                        <th style="padding:6px 8px;text-align:center;color:var(--text-secondary);font-weight:700;font-size:0.7rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">SELLING PRICE</th>
+                        <th style="padding:6px 8px;text-align:center;color:var(--text-secondary);font-weight:700;font-size:0.7rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">QTY RECEIVING</th>
+                        <th style="padding:6px 8px;text-align:center;color:var(--text-secondary);font-weight:700;font-size:0.7rem;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid var(--border-color);">QTY RETURNED</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -4880,6 +5112,12 @@ function openReceiveModal(poNumber) {
             const remaining = item.Quantity_Ordered - item.Quantity_Received;
             const isDone = remaining <= 0;
             const rowStyle = isDone ? 'opacity:0.45;' : '';
+            const costPrice = parseFloat(item.Cost_Price || 0);
+            const currentSellingPrice = parseFloat(item.Selling_Price || 0);
+            const itemName = `${item.Brand || ''} ${item.Product_Name || ''}`.toLowerCase();
+            const categoryName = String(item.Category_Name || '').toLowerCase();
+            const isFreebie = itemName.includes('sock-freebies') || itemName.includes('sock freebies') || categoryName.includes('sock-freebies') || categoryName.includes('sock freebies');
+            const defaultSellingPrice = isFreebie ? 0 : (currentSellingPrice > 0 ? currentSellingPrice : costPrice + 1);
             const multiAttrs = item.isMultiColorVariant ? `data-parent-po-id="${item.parentPoId}" data-variant-color="${item.Color_Name || ''}" data-variant-size="${item.Size || 'One Size'}" data-ordered-qty="${item.Quantity_Ordered}"` : '';
             const poIdInput = `<input type="hidden" name="po_id[]" value="${item.Purchase_Order_ID}">`;
             const colorInput = `<input type="hidden" name="receive_color[]" value="${item.isMultiColorVariant ? (item.Color_Name || '') : ''}">`;
@@ -4887,28 +5125,37 @@ function openReceiveModal(poNumber) {
 
             return `
                         <tr style="border-bottom:1px solid var(--border-color,#222);${rowStyle}" ${multiAttrs}>
-                            <td style="padding:10px 12px;">
+                            <td style="padding:6px 8px;">
                                 ${poIdInput}
                                 ${colorInput}
                                 ${sizeInput}
                                 <div style="font-weight:600;color:var(--text-primary,#eee);line-height:1.3;">${item.Brand ? item.Brand + ' ' : ''}${item.Product_Name || 'New Product'}</div>
                                 <div style="font-size:0.78rem;color:var(--text-secondary,#777);margin-top:2px;">${item.Size || ''} ${item.Size_Unit || ''} · ${item.Color_Name || ''}</div>
                             </td>
-                            <td style="padding:10px 12px;text-align:center;">
+                            <td style="padding:6px 8px;text-align:center;">
                                 ${isDone || (item.Barcode && !item.isMultiColorVariant)
                     ? `<span style="font-size:0.85rem;color:var(--text-secondary,#777);">${item.Barcode || 'N/A'}</span><input type="hidden" name="barcode[]" value="${item.Barcode || ''}">`
                     : `<input type="text" name="barcode[]" value="${item.Barcode || ''}" placeholder="Scan/Type Barcode" style="width:130px;text-align:center;background:var(--secondary-bg,#111);border:1px solid var(--border-color,#333);border-radius:6px;padding:5px 6px;color:var(--text-primary,#eee);" onkeydown="if(event.key==='Enter'){event.preventDefault();}">`
                 }
                             </td>
-                            <td style="padding:10px 12px;text-align:center;color:var(--text-secondary,#888);">${item.Quantity_Ordered}</td>
-                            <td style="padding:10px 12px;text-align:center;color:${item.Quantity_Received > 0 ? '#2ecc71' : 'var(--text-secondary,#888)'};">${item.Quantity_Received}</td>
-                            <td style="padding:10px 12px;text-align:center;">
+                            <td style="padding:6px 8px;text-align:center;color:var(--text-secondary,#888);">${item.Quantity_Ordered}</td>
+                            <td style="padding:6px 8px;text-align:center;color:${item.Quantity_Received > 0 ? '#2ecc71' : 'var(--text-secondary,#888)'};">${item.Quantity_Received}</td>
+                            <td style="padding:6px 8px;text-align:center;">
+                                <input type="number" value="${costPrice.toFixed(2)}" readonly tabindex="-1" style="width:82px;text-align:center;background:rgba(255,255,255,0.06);border:1px solid var(--border-color,#333);border-radius:6px;padding:4px 6px;color:var(--text-secondary,#aaa);font-size:0.8rem;">
+                            </td>
+                            <td style="padding:6px 8px;text-align:center;">
+                                ${isDone
+                    ? `<span style="color:var(--text-secondary,#888);">₱${defaultSellingPrice.toFixed(2)}</span><input type="hidden" name="item_selling_price[]" value="${defaultSellingPrice}">`
+                    : `<input type="number" name="item_selling_price[]" class="receive-selling-price" value="${defaultSellingPrice.toFixed(2)}" min="${isFreebie ? 0 : costPrice}" step="0.01" data-cost-price="${costPrice}" data-is-freebie="${isFreebie ? '1' : '0'}" ${isFreebie ? 'readonly' : ''} style="width:88px;text-align:center;background:${isFreebie ? 'rgba(255,255,255,0.06)' : 'var(--secondary-bg,#111)'};border:1px solid var(--border-color,#333);border-radius:6px;padding:4px 6px;color:var(--text-primary,#eee);font-size:0.8rem;" oninput="validateReceiveRow(this)">`
+                }
+                            </td>
+                            <td style="padding:6px 8px;text-align:center;">
                                 ${isDone
                     ? `<span style="color:#2ecc71;font-size:0.8rem;">&#10003; Complete</span><input type="hidden" name="quantity_received[]" value="0">`
                     : `<input type="number" name="quantity_received[]" value="0" min="0" max="${remaining}" style="width:70px;text-align:center;background:var(--secondary-bg,#111);border:1px solid var(--border-color,#333);border-radius:6px;padding:5px 6px;color:var(--text-primary,#eee);" oninput="syncReceiveReturnRow(this, ${remaining})">`
                 }
                             </td>
-                            <td style="padding:10px 12px;text-align:center;">
+                            <td style="padding:6px 8px;text-align:center;">
                                 ${isDone
                     ? `<input type="hidden" name="quantity_returned[]" value="0">`
                     : `<input type="number" name="quantity_returned[]" value="${remaining}" min="0" max="${remaining}" style="width:70px;text-align:center;background:var(--secondary-bg,#111);border:1px solid var(--border-color,#333);border-radius:6px;padding:5px 6px;color:var(--text-primary,#eee);" oninput="syncReceiveReturnRow(this, ${remaining})">`
@@ -5049,10 +5296,16 @@ function syncReceiveReturnRow(el, remaining) {
 
     let recvVal = parseFloat(recv.value) || 0;
     let retVal = parseFloat(ret.value) || 0;
-    if (recvVal < 0) recvVal = 0;
-    if (retVal < 0) retVal = 0;
-    if (recvVal > remaining) recvVal = remaining;
-    if (retVal > remaining) retVal = remaining;
+    if (recvVal < 0 || recvVal > remaining) {
+        recv.setCustomValidity(`Received quantity must be between 0 and ${remaining}.`);
+        return;
+    }
+    recv.setCustomValidity('');
+    if (retVal < 0 || retVal > remaining) {
+        ret.setCustomValidity(`Returned quantity must be between 0 and ${remaining}.`);
+        return;
+    }
+    ret.setCustomValidity('');
 
     if (el.name && el.name.indexOf('quantity_received') !== -1) {
         // User edited received; returned = remaining - received
@@ -5065,6 +5318,7 @@ function syncReceiveReturnRow(el, remaining) {
         recv.value = recvVal;
         ret.value = retVal;
     }
+    validateReceiveRow(recv);
 
     const barcodeInput = row.querySelector('input[name="barcode[]"]');
     if (barcodeInput) {
@@ -5418,13 +5672,56 @@ document.addEventListener('DOMContentLoaded', function () {
 function handleCategoryAutoFillSize(selectElem) {
     if (!selectElem) return;
     const selectedOption = selectElem.options[selectElem.selectedIndex];
-    const selectedText = (selectedOption ? (selectedOption.getAttribute('data-name') || selectedOption.text) : '').trim().toLowerCase();
+    const customCategory = document.getElementById('new_product_category_name');
+    const selectedText = (selectElem.value === 'new' && customCategory
+        ? customCategory.value
+        : (selectedOption ? (selectedOption.getAttribute('data-name') || selectedOption.text) : '')).trim().toLowerCase();
 
     if (selectedText.includes('bag')) {
         const sizeInput = document.getElementById('new_product_size');
         if (sizeInput) {
             sizeInput.value = 'One Size';
         }
+    }
+}
+
+function toggleNewCategoryInput(selectElem) {
+    const input = document.getElementById('new_product_category_name');
+    const status = document.getElementById('new_product_category_status');
+    if (!input || !selectElem) return;
+    const showInput = selectElem.value === 'new';
+    input.style.display = showInput ? 'block' : 'none';
+    input.required = showInput;
+    if (!showInput) {
+        input.value = '';
+        if (status) {
+            status.style.display = 'none';
+            status.textContent = '';
+        }
+    }
+}
+
+function resolveExistingPOCategory(input) {
+    const select = document.getElementById('new_product_category_id');
+    const status = document.getElementById('new_product_category_status');
+    if (!select || !input || !input.value.trim()) return;
+
+    const normalizedName = input.value.trim().toLocaleLowerCase();
+    const existing = Array.from(select.options).find(option =>
+        option.value && option.value !== 'new'
+        && option.text.trim().toLocaleLowerCase() === normalizedName
+    );
+
+    if (existing) {
+        select.value = existing.value;
+        input.value = '';
+        toggleNewCategoryInput(select);
+        if (status) {
+            status.textContent = `Using existing category: ${existing.text.trim()}.`;
+            status.style.color = '#16a34a';
+            status.style.display = 'block';
+        }
+        handleCategoryAutoFillSize(select);
     }
 }
 
@@ -5450,12 +5747,129 @@ function toggleQuickAddProduct(select) {
 
 function toggleQuickAddSupplier(select) {
     const fields = document.getElementById('quick_add_supplier_fields');
-    if (select.value === 'new') {
+    const isNewSupplier = select.value === 'new';
+    if (isNewSupplier) {
         fields.style.display = 'block';
     } else {
         fields.style.display = 'none';
     }
+    ['new_supplier_name', 'new_supplier_contact', 'new_supplier_email', 'new_supplier_address'].forEach(id => {
+        const input = document.getElementById(id);
+        if (input) {
+            input.disabled = !isNewSupplier;
+            if (id === 'new_supplier_name' || id === 'new_supplier_contact'
+                || id === 'new_supplier_email' || id === 'new_supplier_address') {
+                input.required = isNewSupplier;
+            }
+        }
+    });
 }
+
+const poSupplierValidationState = { name: 'idle', contact: 'idle', email: 'idle' };
+const poSupplierValidationValues = { name: '', contact: '', email: '' };
+const poSupplierValidationTimers = {};
+const poSupplierValidationRequests = { name: 0, email: 0 };
+
+function showPOSupplierFieldState(field, state, message) {
+    const status = document.getElementById(`new_supplier_${field}_status`);
+    if (!status) return;
+    poSupplierValidationState[field] = state;
+    status.textContent = message || '';
+    status.style.display = message ? 'block' : 'none';
+    status.style.color = state === 'valid' ? '#16a34a' : (state === 'pending' ? '#64748b' : '#dc2626');
+}
+
+function checkPOSupplierUnique(field, immediate = false) {
+    const input = document.getElementById(`new_supplier_${field}`);
+    if (!input) return;
+    const value = input.value.trim();
+    clearTimeout(poSupplierValidationTimers[field]);
+
+    if (!value) {
+        poSupplierValidationValues[field] = '';
+        showPOSupplierFieldState(field, 'idle', '');
+        return;
+    }
+    if (field === 'email'
+        && (!input.validity.valid || !/@(gmail|yahoo)\.com$/i.test(value))) {
+        showPOSupplierFieldState(field, 'invalid', 'Enter a valid @gmail.com or @yahoo.com email address.');
+        return;
+    }
+
+    const requestId = ++poSupplierValidationRequests[field];
+    poSupplierValidationValues[field] = value;
+    showPOSupplierFieldState(field, 'pending', 'Checking availability...');
+
+    const runCheck = () => {
+        const params = new URLSearchParams({ ajax: 'check_supplier_field', field, value });
+        fetch(`purchase_orders.php?${params.toString()}`, {
+            credentials: 'same-origin',
+            cache: 'no-store'
+        })
+            .then(response => {
+                if (!response.ok) throw new Error('Supplier validation request failed.');
+                return response.json();
+            })
+            .then(result => {
+                if (requestId !== poSupplierValidationRequests[field]
+                    || input.value.trim() !== value) return;
+                if (typeof result.available !== 'boolean') {
+                    throw new Error(result.message || 'Supplier validation response was invalid.');
+                }
+                showPOSupplierFieldState(
+                    field,
+                    result.available ? 'valid' : 'invalid',
+                    result.available
+                        ? (field === 'name' ? 'Supplier name is available.' : 'Email is available.')
+                        : (field === 'name' ? 'This supplier name already exists.' : 'This email is already in use.')
+                );
+            })
+            .catch(error => {
+                if (requestId !== poSupplierValidationRequests[field]) return;
+                console.error('Supplier uniqueness check failed:', error);
+                showPOSupplierFieldState(field, 'invalid', 'Could not verify uniqueness. Please try again.');
+            });
+    };
+
+    if (immediate) runCheck();
+    else poSupplierValidationTimers[field] = setTimeout(runCheck, 350);
+}
+
+function validatePOSupplierContact() {
+    const input = document.getElementById('new_supplier_contact');
+    if (!input) return false;
+    const value = input.value.trim();
+    poSupplierValidationValues.contact = value;
+    if (/^639\d{9}$/.test(value)) {
+        showPOSupplierFieldState('contact', 'valid', 'Contact number is valid.');
+        return true;
+    }
+    showPOSupplierFieldState('contact', 'invalid', 'Must start with 639 and contain exactly 12 digits.');
+    return false;
+}
+
+function bindPOSupplierValidation() {
+    const name = document.getElementById('new_supplier_name');
+    const contact = document.getElementById('new_supplier_contact');
+    const email = document.getElementById('new_supplier_email');
+    if (name) {
+        name.addEventListener('input', () => checkPOSupplierUnique('name'));
+        name.addEventListener('blur', () => checkPOSupplierUnique('name', true));
+    }
+    if (contact) {
+        contact.addEventListener('input', validatePOSupplierContact);
+        contact.addEventListener('blur', validatePOSupplierContact);
+    }
+    if (email) {
+        email.addEventListener('input', () => checkPOSupplierUnique('email'));
+        email.addEventListener('blur', () => {
+            if (email.value.trim()) checkPOSupplierUnique('email', true);
+            else showPOSupplierFieldState('email', 'idle', '');
+        });
+    }
+}
+
+bindPOSupplierValidation();
 
 function addToPOCart() {
     const variantSelect = document.getElementById('variant_select');
@@ -5489,10 +5903,11 @@ function addToPOCart() {
         const newName = document.getElementById('new_product_name').value.trim();
         const newBrand = document.getElementById('new_product_brand').value.trim();
         const newCat = document.getElementById('new_product_category_id').value;
+        const newCategoryName = document.getElementById('new_product_category_name').value.trim();
         const newColor = document.getElementById('new_product_color').value.trim();
         const newSize = document.getElementById('new_product_size').value.trim();
 
-        if (!newName || !newBrand || !newCat || !newColor || !newSize) {
+        if (!newName || !newBrand || !newCat || (newCat === 'new' && !newCategoryName) || !newColor || !newSize) {
             alert('Please fill in all NEW product details (Name, Brand, Category, Color, Size).');
             return;
         }
@@ -5525,6 +5940,7 @@ function addToPOCart() {
                         name: newName,
                         brand: newBrand,
                         category_id: newCat,
+                        category_name: newCategoryName,
                         color: col,
                         size: newSize
                     }
@@ -5544,6 +5960,7 @@ function addToPOCart() {
                     name: newName,
                     brand: newBrand,
                     category_id: newCat,
+                    category_name: newCategoryName,
                     color: newColor,
                     size: newSize
                 }
@@ -5675,6 +6092,7 @@ function renderPOCart() {
                 appendHiddenInput('new_product_names[]', item.new_details.name);
                 appendHiddenInput('new_product_brands[]', item.new_details.brand);
                 appendHiddenInput('new_product_categories[]', item.new_details.category_id);
+                appendHiddenInput('new_product_category_names[]', item.new_details.category_name || '');
                 appendHiddenInput('new_product_colors[]', item.new_details.color);
                 appendHiddenInput('new_product_sizes[]', item.new_details.size);
             }
@@ -6339,6 +6757,57 @@ function validatePOForm() {
             showPOModalError('Please enter the name of the new supplier.');
             return false;
         }
+        const newSupAddress = document.getElementById('new_supplier_address');
+        if (!newSupAddress || !newSupAddress.value.trim()) {
+            showPOModalError('Please enter the address of the new supplier.');
+            if (newSupAddress) newSupAddress.focus();
+            return false;
+        }
+        const contact = document.getElementById('new_supplier_contact');
+        const email = document.getElementById('new_supplier_email');
+        validatePOSupplierContact();
+        if (!email.value.trim()) {
+            showPOModalError('Please enter the email address of the new supplier.');
+            email.focus();
+            return false;
+        }
+        if (poSupplierValidationState.name === 'invalid' && poSupplierValidationValues.name === newSupName) {
+            const status = document.getElementById('new_supplier_name_status');
+            showPOModalError(status && status.textContent
+                ? status.textContent
+                : 'Supplier name is already in use.');
+            return false;
+        }
+        if (poSupplierValidationState.name !== 'valid' || poSupplierValidationValues.name !== newSupName) {
+            checkPOSupplierUnique('name', true);
+            showPOModalError('Please wait for the supplier name uniqueness check to finish.');
+            return false;
+        }
+        if (poSupplierValidationState.contact !== 'valid'
+            || poSupplierValidationValues.contact !== contact.value.trim()) {
+            showPOModalError('Supplier contact must start with 639 and contain exactly 12 digits.');
+            contact.focus();
+            return false;
+        }
+        if (!/@(gmail|yahoo)\.com$/i.test(email.value.trim())) {
+            showPOModalError('Supplier email must be a valid @gmail.com or @yahoo.com address.');
+            email.focus();
+            return false;
+        }
+        if (poSupplierValidationState.email === 'invalid'
+            && poSupplierValidationValues.email === email.value.trim()) {
+            const status = document.getElementById('new_supplier_email_status');
+            showPOModalError(status && status.textContent
+                ? status.textContent
+                : 'Supplier email is already in use.');
+            return false;
+        }
+        if (poSupplierValidationState.email !== 'valid'
+            || poSupplierValidationValues.email !== email.value.trim()) {
+            checkPOSupplierUnique('email', true);
+            showPOModalError('Please wait for the supplier email uniqueness check to finish.');
+            return false;
+        }
     }
 
     // Expected delivery date validation (max 2 months from today)
@@ -6389,9 +6858,10 @@ function validatePOForm() {
         const newName = document.getElementById('new_product_name').value.trim();
         const newBrand = document.getElementById('new_product_brand').value.trim();
         const newCat = document.getElementById('new_product_category_id').value;
+        const newCategoryName = document.getElementById('new_product_category_name').value.trim();
         const newColor = document.getElementById('new_product_color').value.trim();
         const newSize = document.getElementById('new_product_size').value.trim();
-        if (!newName || !newBrand || !newCat || !newColor || !newSize) {
+        if (!newName || !newBrand || !newCat || (newCat === 'new' && !newCategoryName) || !newColor || !newSize) {
             showPOModalError('Please fill in all new product details (Name, Brand, Category, Color, Size).');
             return false;
         }
@@ -6861,9 +7331,9 @@ window.updateOrderStatus = function (saleId, newStatus, shippingFee = null) {
                 .then(res => res.json())
                 .then(data => {
                     if (data.success) {
-                        showToast("Status updated successfully! ✅", "success");
+                        showToast("Status updated successfully!", "success");
                         setTimeout(() => {
-                            window.location.href = 'pos.php?tab=orders';
+                            window.location.href = 'POS.php?tab=orders';
                         }, 500);
                     } else {
                         showToast(data.error || "Failed to update order status", "error");
@@ -6936,7 +7406,7 @@ window.openDeliveryRetryModal = function (saleId) {
                 if (!data.success) throw new Error(data.error || 'Failed to update delivery.');
                 modal.remove();
                 showToast('Delivery re-attempt scheduled successfully.', 'success');
-                setTimeout(() => { window.location.href = 'pos.php?tab=orders'; }, 500);
+                setTimeout(() => { window.location.href = 'POS.php?tab=orders'; }, 500);
             })
             .catch(error => {
                 console.error('Delivery retry failed:', error);
@@ -6964,8 +7434,8 @@ window.cancelOrder = function (saleId) {
                 .then(r => r.json())
                 .then(d => {
                     if (d.success) {
-                        showToast('Order cancelled. Stock has been restored. ✅', 'success');
-                        setTimeout(() => window.location.href = 'pos.php?tab=orders', 800);
+                        showToast('Order cancelled. Stock has been restored.', 'success');
+                        setTimeout(() => window.location.href = 'POS.php?tab=orders', 800);
                     } else {
                         showToast(d.error || 'Failed to cancel order.', 'error');
                     }
@@ -6980,6 +7450,148 @@ window.cancelOrder = function (saleId) {
             okIcon: 'fa-times'
         }
     );
+};
+
+function showCancelReasonModal(saleId, onConfirm) {
+    let modal = document.getElementById('customCancelReasonModal');
+    if (!modal) {
+        modal = document.createElement('div');
+        modal.id = 'customCancelReasonModal';
+        modal.className = 'modal';
+        modal.style.cssText = 'display:none; position:fixed; z-index:999999; left:0; top:0; width:100%; height:100%; background:rgba(0,0,0,0.75); backdrop-filter:blur(8px); align-items:center; justify-content:center;';
+        modal.innerHTML = `
+            <div class="modal-content confirm-modal-content" style="max-width:380px !important; border-radius:16px; padding:22px 24px !important; background:var(--bg-card, #1e1e1e); border:1px solid var(--border-color, #333); box-shadow:0 20px 50px rgba(0,0,0,0.5); text-align:left;">
+                <div style="display:flex; align-items:center; gap:12px; margin-bottom:14px;">
+                    <div style="width:40px; height:40px; border-radius:10px; background:rgba(193,27,23,0.12); color:var(--accent-primary, #c11b17); display:flex; align-items:center; justify-content:center; flex-shrink:0;">
+                        <i class="fas fa-times-circle" style="font-size:18px;"></i>
+                    </div>
+                    <div>
+                        <h3 style="margin:0; font-size:16px; font-weight:700; color:var(--text-primary, #fff); line-height:1.2;">Cancel Order</h3>
+                        <p id="cancelReasonSubtitle" style="margin:2px 0 0; font-size:12px; color:var(--text-secondary, #aaa);"></p>
+                    </div>
+                </div>
+                <p style="margin:0 0 12px; font-size:13px; color:var(--text-primary, #ddd); line-height:1.4;">Please select a reason for cancelling this order. All item stocks will be restored back to inventory.</p>
+                <div style="margin-bottom:18px;">
+                    <label style="font-size:12px; font-weight:600; display:block; margin-bottom:6px; color:var(--text-primary, #ddd);">Reason for Cancellation</label>
+                    <select id="cancelReasonSelect" style="width:100%; padding:10px 12px; background:var(--bg-primary, #121212); border:1px solid var(--border-color, #444); border-radius:8px; color:var(--text-primary, #fff); font-size:14px; font-weight:600; box-sizing:border-box; outline:none;">
+                        <option value="">Select a reason...</option>
+                        <option value="Invalid or fake proof of payment">Invalid or fake proof of payment</option>
+                        <option value="Incorrect payment amount">Incorrect payment amount</option>
+                        <option value="Payment not received">Payment not received</option>
+                        <option value="Item out of stock">Item out of stock</option>
+                        <option value="Customer requested cancellation">Customer requested cancellation</option>
+                        <option value="Duplicate order">Duplicate order</option>
+                        <option value="Unable to reach customer">Unable to reach customer</option>
+                        <option value="Others">Others</option>
+                    </select>
+                </div>
+                <div id="cancelReasonOtherWrap" style="margin-bottom:18px; display:none;">
+                    <label style="font-size:12px; font-weight:600; display:block; margin-bottom:6px; color:var(--text-primary, #ddd);">Please specify reason</label>
+                    <input type="text" id="cancelReasonOtherInput" placeholder="Type the reason" style="width:100%; padding:10px 12px; background:var(--bg-primary, #121212); border:1px solid var(--border-color, #444); border-radius:8px; color:var(--text-primary, #fff); font-size:14px; font-weight:600; box-sizing:border-box; outline:none;" />
+                </div>
+                <div style="display:flex; justify-content:flex-end; gap:10px;">
+                    <button id="cancelReasonCloseBtn" type="button" class="confirm-cancel-btn" style="padding:8px 16px; border-radius:8px;">
+                        <i class="fas fa-times"></i> Close
+                    </button>
+                    <button id="cancelReasonOkBtn" type="button" class="confirm-ok-btn" style="padding:8px 18px; border-radius:8px;" disabled>
+                        <i class="fas fa-ban"></i> Confirm Cancel
+                    </button>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(modal);
+    }
+
+    const subtitleElem = document.getElementById('cancelReasonSubtitle');
+    const selectElem = document.getElementById('cancelReasonSelect');
+    const otherWrap = document.getElementById('cancelReasonOtherWrap');
+    const otherInput = document.getElementById('cancelReasonOtherInput');
+    const okBtn = document.getElementById('cancelReasonOkBtn');
+    const closeBtn = document.getElementById('cancelReasonCloseBtn');
+
+    if (subtitleElem) subtitleElem.textContent = 'Order #' + saleId;
+
+    const newOkBtn = okBtn.cloneNode(true);
+    okBtn.parentNode.replaceChild(newOkBtn, okBtn);
+    const newCloseBtn = closeBtn.cloneNode(true);
+    closeBtn.parentNode.replaceChild(newCloseBtn, closeBtn);
+
+    selectElem.value = '';
+    otherInput.value = '';
+    otherWrap.style.display = 'none';
+
+    const refreshOkState = () => {
+        const reason = selectElem.value;
+        const needsOther = reason === 'Others';
+        otherWrap.style.display = needsOther ? 'block' : 'none';
+        const valid = reason !== '' && (!needsOther || otherInput.value.trim() !== '');
+        newOkBtn.disabled = !valid;
+        newOkBtn.style.opacity = valid ? '' : '0.55';
+        newOkBtn.style.cursor = valid ? 'pointer' : 'not-allowed';
+    };
+    selectElem.onchange = refreshOkState;
+    otherInput.oninput = refreshOkState;
+    refreshOkState();
+
+    modal.style.display = 'flex';
+
+    const getSelectedReason = function () {
+        return selectElem.value === 'Others' ? otherInput.value.trim() : selectElem.value;
+    };
+
+    newOkBtn.addEventListener('click', function () {
+        if (newOkBtn.disabled) return;
+        modal.style.display = 'none';
+        onConfirm(getSelectedReason());
+    });
+    newCloseBtn.addEventListener('click', function () {
+        modal.style.display = 'none';
+    });
+
+    otherInput.onkeydown = function (e) {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            if (!newOkBtn.disabled) {
+                modal.style.display = 'none';
+                onConfirm(getSelectedReason());
+            }
+        } else if (e.key === 'Escape') {
+            e.preventDefault();
+            modal.style.display = 'none';
+        }
+    };
+    selectElem.onkeydown = function (e) {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            modal.style.display = 'none';
+        }
+    };
+}
+
+window.cancelOrderWithReason = function (saleId) {
+    showCancelReasonModal(saleId, function (reason) {
+        const fd = new URLSearchParams();
+        fd.append('sale_id', saleId);
+        fd.append('status', 'CANCELLED');
+        fd.append('cancel_reason', reason || '');
+
+        fetch('update_order_status.php', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: fd.toString(),
+            credentials: 'include'
+        })
+            .then(r => r.json())
+            .then(d => {
+                if (d.success) {
+                    showToast('Order cancelled. Stock has been restored.', 'success');
+                    setTimeout(() => window.location.href = 'POS.php?tab=orders', 800);
+                } else {
+                    showToast(d.error || 'Failed to cancel order.', 'error');
+                }
+            })
+            .catch(() => showToast('Network error.', 'error'));
+    });
 };
 
 window.confirmOnlineOrder = function (saleId) {
@@ -7000,7 +7612,7 @@ window.confirmOnlineOrder = function (saleId) {
                 .then(d => {
                     if (d.success) {
                         showToast('Order confirmed and marked as Order Placed. ✅', 'success');
-                        setTimeout(() => window.location.href = 'pos.php?tab=orders', 800);
+                        setTimeout(() => window.location.href = 'POS.php?tab=orders', 800);
                     } else {
                         showToast(d.error || 'Failed to confirm order.', 'error');
                     }
@@ -7022,9 +7634,10 @@ window.confirmOnlineOrder = function (saleId) {
 
 window.switchOrderSubTab = function (tab) {
     const tabs = {
-        active: { btn: document.getElementById('activeTabBtn'), section: document.getElementById('active-orders-section') },
-        history: { btn: document.getElementById('historyTabBtn'), section: document.getElementById('history-orders-section') },
-        reviews: { btn: document.getElementById('reviewsTabBtn'), section: document.getElementById('reviews-section') }
+        active: { btn: document.getElementById('activeTabBtn'), section: document.getElementById('active-orders-section'), display: 'block' },
+        history: { btn: document.getElementById('historyTabBtn'), section: document.getElementById('history-orders-section'), display: 'block' },
+        reviews: { btn: document.getElementById('reviewsTabBtn'), section: document.getElementById('reviews-section'), display: 'block' },
+        chat: { btn: document.getElementById('chatTabBtn'), section: document.getElementById('chat-section'), display: 'flex' }
     };
 
     Object.keys(tabs).forEach(t => {
@@ -7036,7 +7649,15 @@ window.switchOrderSubTab = function (tab) {
             item.btn.style.background = 'var(--accent-primary)';
             item.btn.style.color = 'white';
             item.btn.style.border = 'none';
-            item.section.style.display = 'block';
+            item.section.style.display = item.display || 'block';
+            if (t === 'chat' && typeof loadCashierConversations === 'function') {
+                loadCashierConversations();
+                // Size the panel to the space actually available (page chrome
+                // heights vary) so the input row always fits on screen.
+                if (typeof fitCashierChatPanel === 'function') {
+                    requestAnimationFrame(() => fitCashierChatPanel());
+                }
+            }
         } else {
             item.btn.classList.remove('active');
             item.btn.style.background = 'var(--bg-card)';
@@ -7045,6 +7666,12 @@ window.switchOrderSubTab = function (tab) {
             item.section.style.display = 'none';
         }
     });
+
+    // Status filter belongs to the Active Orders list only
+    const statusFilterWrap = document.getElementById('orderStatusFilterWrap');
+    if (statusFilterWrap) {
+        statusFilterWrap.style.display = (tab === 'active') ? 'inline-flex' : 'none';
+    }
 };
 
 // ── SMART ORDER ROW CLICK ──
@@ -7080,16 +7707,16 @@ window.openOrderDetailsWithStatusSelector = function (saleId, currentStatus) {
 
             const hasPop = o.Reference_Number && o.Reference_Number.toLowerCase().includes('uploads/');
             const customerBlock = `
-                <div style="background:var(--bg-primary);border:1px solid var(--border-color);border-radius:12px;padding:16px;margin-bottom:16px;display:flex;justify-content:space-between;align-items:flex-start;">
+                <div style="background:var(--bg-primary);border:1px solid var(--border-color);border-radius:12px;padding:12px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:flex-start;">
                     <div>
                         <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;font-weight:700;margin-bottom:4px;">Customer</div>
-                        <div style="font-weight:700;color:var(--text-primary);font-size:16px;">${(o.First_Name || '') + ' ' + (o.Last_Name || '')}</div>
+                        <div style="font-weight:700;color:var(--text-primary);font-size:15px;">${(o.First_Name || '') + ' ' + (o.Last_Name || '')}</div>
                         <div style="font-size:13px;color:var(--text-secondary);margin-top:3px;"><i class="fas fa-phone" style="margin-right:6px;"></i>${o.Contact_Number || '—'}</div>
                         ${o.Delivery_Address ? `<div style="font-size:12px;color:var(--text-secondary);margin-top:3px;"><i class="fas fa-map-marker-alt" style="margin-right:6px;color:#ef4444;"></i>${o.Delivery_Address}</div>` : ''}
                     </div>
                     ${hasPop ? `
                     <div>
-                        <button onclick="if(typeof viewProofOfPayment==='function') viewProofOfPayment('${o.Reference_Number.replace(/'/g, "\\'")}', '${o.Transaction_Number}')" 
+                        <button id="orderModalViewProofBtn" onclick="if(typeof viewProofOfPayment==='function') viewProofOfPayment('${o.Reference_Number.replace(/'/g, "\\'")}', '${o.Transaction_Number}')" 
                                 style="padding:8px 14px; font-size:12px; font-weight:700; display:inline-flex; align-items:center; gap:6px; background:var(--accent-primary); color:white; border:none; border-radius:8px; cursor:pointer; width:auto; height:auto; white-space:nowrap;">
                             <i class="fas fa-receipt"></i> View Proof of Payment
                         </button>
@@ -7097,10 +7724,10 @@ window.openOrderDetailsWithStatusSelector = function (saleId, currentStatus) {
                 </div>`;
 
             const itemsBlock = `
-                <div style="margin-bottom:16px;">
-                    <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;font-weight:700;margin-bottom:10px;border-bottom:2px solid var(--accent-primary);width:fit-content;padding-bottom:4px;">Items Ordered</div>
+                <div style="margin-bottom:12px;">
+                    <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;font-weight:700;margin-bottom:8px;border-bottom:2px solid var(--accent-primary);width:fit-content;padding-bottom:4px;">Items Ordered</div>
                     ${items.map(i => `
-                        <div style="display:flex;justify-content:space-between;padding:9px 0;border-bottom:1px solid var(--border-color);">
+                        <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-color);">
                             <div>
                                 <div style="font-weight:600;color:var(--text-primary);font-size:13px;">${i.Brand} ${i.Product_Name}</div>
                                 <div style="font-size:11px;color:var(--text-secondary);">${i.Size || ''} ${i.Color_Name || ''}</div>
@@ -7110,9 +7737,9 @@ window.openOrderDetailsWithStatusSelector = function (saleId, currentStatus) {
                                 <div style="font-size:11px;color:var(--text-secondary);">${i.Quantity} × ₱${parseFloat(i.Price).toLocaleString()}</div>
                             </div>
                         </div>`).join('')}
-                    <div style="display:flex;justify-content:space-between;padding:12px 0 0 0;">
+                    <div style="display:flex;justify-content:space-between;padding:8px 0 0 0;">
                         <span style="font-weight:700;color:var(--text-primary);">Total</span>
-                        <span style="font-weight:800;font-size:18px;color:var(--accent-primary);">₱${parseFloat(o.Total).toLocaleString('en-PH', { minimumFractionDigits: 2 })}</span>
+                        <span style="font-weight:800;font-size:16px;color:var(--accent-primary);">₱${parseFloat(o.Total).toLocaleString('en-PH', { minimumFractionDigits: 2 })}</span>
                     </div>
                 </div>`;
 
@@ -7137,8 +7764,8 @@ window.openOrderDetailsWithStatusSelector = function (saleId, currentStatus) {
             else if (currentStatus === 'Completed') cIndex = 6;
             else if (['Cancelled', 'CANCELLED'].includes(currentStatus)) cIndex = -99;
 
-            let timelineHtml = `<div style="flex:1; border-right:1px solid var(--border-color); padding-right:20px;">
-    <div style="font-weight:700; color:var(--text-secondary); margin-bottom:15px; font-size:12px; text-transform:uppercase; letter-spacing:0.5px;">Order Progress</div>`;
+            let timelineHtml = `<div style="flex:1; border-right:1px solid var(--border-color); padding-right:14px;">
+    <div style="font-weight:700; color:var(--text-secondary); margin-bottom:10px; font-size:12px; text-transform:uppercase; letter-spacing:0.5px;">Order Progress</div>`;
 
             steps.forEach((step, i) => {
                 let icon, color, weight;
@@ -7160,7 +7787,7 @@ window.openOrderDetailsWithStatusSelector = function (saleId, currentStatus) {
                 const activeStateText = (i === cIndex && currentStatus === 'Re-upload Proof of Payment') ? '<div style="font-size:11px;color:#f59e0b;margin-top:2px;font-weight:600;"><i class="fas fa-exclamation-circle" style="margin-right:4px;"></i>Needs Re-upload</div>' : '';
 
                 timelineHtml += `
-                <div style="display:flex; align-items:flex-start; position:relative; min-height:45px;">
+                <div style="display:flex; align-items:flex-start; position:relative; min-height:36px;">
                     <div style="width:20px; display:flex; flex-direction:column; align-items:center;">
                         <i class="${(i <= cIndex && cIndex !== -99) ? 'fas' : 'far'} ${icon}" style="color:${color}; z-index:2; background:var(--bg-primary); font-size:14px; margin-top:3px;"></i>
                         ${!isLast ? `<div style="width:2px; height:100%; background:${(i < cIndex && cIndex !== -99) ? '#10b981' : '#e2e8f0'}; position:absolute; top:18px; bottom:-10px; z-index:1;"></div>` : ''}
@@ -7174,8 +7801,8 @@ window.openOrderDetailsWithStatusSelector = function (saleId, currentStatus) {
             timelineHtml += `</div>`;
 
             // 2. Actions configuration
-            let actionsHtml = `<div style="flex:1.2; padding-left:20px;">
-                <div style="font-weight:700; color:#475569; margin-bottom:15px; font-size:12px; text-transform:uppercase; letter-spacing:0.5px;">Current Stage Action</div>
+            let actionsHtml = `<div class="stage-action-panel" style="flex:1.2; padding-left:14px;">
+                <div style="font-weight:700; color:#475569; margin-bottom:10px; font-size:12px; text-transform:uppercase; letter-spacing:0.5px;">Current Stage Action</div>
                 <div style="display:flex; flex-direction:column; gap:8px;">`;
 
             if (cIndex === -99) {
@@ -7188,14 +7815,23 @@ window.openOrderDetailsWithStatusSelector = function (saleId, currentStatus) {
                 </div>`;
             } else if (['Payment Verification', 'Re-upload Proof of Payment'].includes(currentStatus)) {
                 actionsHtml += `
-                    <button onclick="updateOrderStatus(${saleId}, 'Preparing Order')" style="width:100%;text-align:left;background:#10b981; color:white; border:none; padding:12px 14px; border-radius:8px; font-weight:600; cursor:pointer;">
+                    <button onclick="updateOrderStatus(${saleId}, 'Payment Verified')" style="width:100%;text-align:left;background:#10b981; color:white; border:none; padding:12px 14px; border-radius:8px; font-weight:600; cursor:pointer;">
                         <i class="fas fa-check-circle" style="margin-right:6px;width:18px;text-align:center;"></i> Payment Verified
                     </button>
                     ${currentStatus === 'Payment Verification' ? `
                     <button onclick="updateOrderStatus(${saleId}, 'Re-upload Proof of Payment')" style="width:100%;text-align:left;background:#f59e0b; color:white; border:none; padding:12px 14px; border-radius:8px; font-weight:600; cursor:pointer;">
                         <i class="fas fa-upload" style="margin-right:6px;width:18px;text-align:center;"></i> Re-upload Proof of Payment
                     </button>` : ''}
-                    <button onclick="cancelOrder(${saleId})" style="width:100%;text-align:left;background:#ef4444; color:white; border:none; padding:12px 14px; border-radius:8px; font-weight:600; cursor:pointer;">
+                    <button onclick="cancelOrderWithReason(${saleId})" style="width:100%;text-align:left;background:#ef4444; color:white; border:none; padding:12px 14px; border-radius:8px; font-weight:600; cursor:pointer;">
+                        <i class="fas fa-times-circle" style="margin-right:6px;width:18px;text-align:center;"></i> Cancel Order
+                    </button>
+                `;
+            } else if (currentStatus === 'Payment Verified') {
+                actionsHtml += `
+                    <button onclick="updateOrderStatus(${saleId}, 'Preparing to Ship')" style="width:100%; background:#3b82f6; color:white; border:none; padding:12px 14px; border-radius:8px; font-weight:600; cursor:pointer;">
+                         Mark as Preparing to Ship <i class="fas fa-arrow-right" style="margin-left:6px;"></i>
+                    </button>
+                    <button onclick="cancelOrderWithReason(${saleId})" style="width:100%;text-align:left;background:#ef4444; color:white; border:none; padding:12px 14px; border-radius:8px; font-weight:600; cursor:pointer;">
                         <i class="fas fa-times-circle" style="margin-right:6px;width:18px;text-align:center;"></i> Cancel Order
                     </button>
                 `;
@@ -7207,8 +7843,8 @@ window.openOrderDetailsWithStatusSelector = function (saleId, currentStatus) {
                 `;
             } else if (currentStatus === 'Preparing to Ship') {
                 actionsHtml += `
-                    <div style="background:#f0fdf4; border:1.5px dashed #86efac; border-radius:8px; padding:15px;">
-                        <div style="font-size:12px; color:#16a34a; font-weight:700; margin-bottom:14px;"><i class="fas fa-motorcycle" style="margin-right:8px;"></i>Assign Delivery Rider</div>
+                    <div class="inline-rider-card" style="background:#f0fdf4; border:1.5px dashed #86efac; border-radius:8px; padding:12px;">
+                        <div style="font-size:12px; color:#16a34a; font-weight:700; margin-bottom:10px;"><i class="fas fa-motorcycle" style="margin-right:8px;"></i>Assign Delivery Rider</div>
                         <form id="inlineRiderForm" style="display:flex; flex-direction:column; gap:10px;">
                             <input type="hidden" name="sale_id" value="${saleId}">
                             <div>
@@ -7236,7 +7872,7 @@ window.openOrderDetailsWithStatusSelector = function (saleId, currentStatus) {
             } else if (['Rider Assigned', 'Shipped'].includes(currentStatus)) {
                 const hasValidFee = o.Shipping_Fee !== null && parseFloat(o.Shipping_Fee) >= 0;
                 actionsHtml += `
-                    <div style="background:#f9f5ff; border:1.5px dashed #d8b4fe; border-radius:8px; padding:15px; margin-bottom: 8px;">
+                    <div class="inline-shipping-card" style="background:#f9f5ff; border:1.5px dashed #d8b4fe; border-radius:8px; padding:15px; margin-bottom: 8px;">
                         <div style="font-size:12px; color:#7c3aed; font-weight:700; margin-bottom:12px;">
                             <i class="fas fa-truck-ramp-box" style="margin-right:8px;"></i>Out for Delivery Action
                         </div>
@@ -7283,12 +7919,12 @@ window.openOrderDetailsWithStatusSelector = function (saleId, currentStatus) {
 
             actionsHtml += `</div>
                 <button onclick="document.getElementById('orderDetailsModal').style.display='none'"
-    style="width:100%; margin-top:20px; padding:12px; border:1px solid var(--border-color); background:var(--bg-card); color:var(--text-secondary); border-radius:10px; font-weight:600; cursor:pointer; font-size:13px;">
+    style="width:100%; margin-top:12px; padding:10px; border:1px solid var(--border-color); background:var(--bg-card); color:var(--text-secondary); border-radius:10px; font-weight:600; cursor:pointer; font-size:13px;">
     Close
 </button>
             </div>`;
 
-            const wrapperHtml = `<div style="background:var(--bg-primary); border:1px solid var(--border-color); border-radius:12px; padding:20px; display:flex; margin-top:20px;">
+            const wrapperHtml = `<div style="background:var(--bg-primary); border:1px solid var(--border-color); border-radius:12px; padding:14px; display:flex; margin-top:14px;">
     ${timelineHtml}
     ${actionsHtml}
 </div>`;
@@ -7333,31 +7969,48 @@ window.openOrderDetailsWithStatusSelector = function (saleId, currentStatus) {
                     e.preventDefault();
 
                     const btn = form.querySelector('button[type="submit"]');
-                    btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Processing...';
-                    btn.disabled = true;
+                    const riderNameInput = form.querySelector('[name="rider_name"]');
+                    const riderName = riderNameInput ? riderNameInput.value.trim() : '';
 
-                    const formData = new FormData(form);
+                    // Custom confirmation first — Cancel/NO closes the modal
+                    // with zero changes; nothing is assigned until YES.
+                    showConfirmModal(
+                        riderName ? `Assign rider "${riderName}" to this order?` : 'Assign this rider to the order?',
+                        function () {
+                            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Processing...';
+                            btn.disabled = true;
 
-                    fetch('pos_rider_assignment.php', {
-                        method: 'POST',
-                        body: formData
-                    })
-                        .then(r => r.json())
-                        .then(d => {
-                            if (d.success) {
-                                alert('Rider assigned successfully! Status updated.');
-                                window.location.reload();
-                            } else {
-                                alert(d.error || 'Failed to assign rider.');
-                                btn.innerHTML = '<i class="fas fa-motorcycle"></i> Assign Rider';
-                                btn.disabled = false;
-                            }
-                        })
-                        .catch(err => {
-                            alert('A network error occurred.');
-                            btn.innerHTML = '<i class="fas fa-motorcycle"></i> Assign Rider';
-                            btn.disabled = false;
-                        });
+                            const formData = new FormData(form);
+
+                            fetch('pos_rider_assignment.php', {
+                                method: 'POST',
+                                body: formData
+                            })
+                                .then(r => r.json())
+                                .then(d => {
+                                    if (d.success) {
+                                        showToast('Rider assigned successfully! Order status has been updated.', 'success');
+                                        setTimeout(() => window.location.reload(), 800);
+                                    } else {
+                                        showToast(d.error || 'Failed to assign rider.', 'error');
+                                        btn.innerHTML = '<i class="fas fa-motorcycle"></i> Assign Rider';
+                                        btn.disabled = false;
+                                    }
+                                })
+                                .catch(err => {
+                                    showToast('A network error occurred.', 'error');
+                                    btn.innerHTML = '<i class="fas fa-motorcycle"></i> Assign Rider';
+                                    btn.disabled = false;
+                                });
+                        },
+                        {
+                            title: 'Assign Delivery Rider',
+                            icon: 'fa-motorcycle',
+                            iconColor: '#c11b17',
+                            okLabel: 'Yes, Assign Rider',
+                            okIcon: 'fa-check'
+                        }
+                    );
                 });
             }
         })
@@ -7436,8 +8089,8 @@ window.openOrderDetailsWithRider = function (saleId) {
                     </div>
                     ${o.Delivery_Notes ? `<div style="margin-top:8px;font-size:12px;font-style:italic;color:#9a3412;">${o.Delivery_Notes}</div>` : ''}
                 </div>` : `
-                <div style="background:#f0fdf4;border:1.5px dashed #86efac;border-radius:12px;padding:20px;">
-                    <div style="font-size:12px;color:#16a34a;font-weight:700;margin-bottom:14px;"><i class="fas fa-motorcycle" style="margin-right:8px;"></i>Assign Delivery Rider</div>
+                <div class="inline-rider-card" style="background:#f0fdf4;border:1.5px dashed #86efac;border-radius:12px;padding:14px;">
+                    <div style="font-size:12px;color:#16a34a;font-weight:700;margin-bottom:10px;"><i class="fas fa-motorcycle" style="margin-right:8px;"></i>Assign Delivery Rider</div>
                     <form id="inlineRiderForm" style="display:flex;flex-direction:column;gap:12px;">
                         <input type="hidden" name="sale_id" value="${saleId}">
                         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
@@ -7498,7 +8151,7 @@ window.openOrderDetailsWithRider = function (saleId) {
                             if (d.success) {
                                 showToast('Rider assigned! Status → Ready for Pickup 🎉', 'success');
                                 document.getElementById('orderDetailsModal').style.display = 'none';
-                                setTimeout(() => window.location.href = 'pos.php?tab=orders', 800);
+                                setTimeout(() => window.location.href = 'POS.php?tab=orders', 800);
                             }
                             else {
                                 showToast(d.error || 'Failed to assign rider.', 'error');
@@ -7556,10 +8209,10 @@ window.openOrderDetailsWithProgress = function (saleId, opts) {
                 </div>`;
 
             const itemsBlock = `
-                <div style="margin-bottom:16px;">
-                    <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;font-weight:700;margin-bottom:10px;border-bottom:2px solid var(--accent-primary);width:fit-content;padding-bottom:4px;">Items Ordered</div>
+                <div style="margin-bottom:12px;">
+                    <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;font-weight:700;margin-bottom:8px;border-bottom:2px solid var(--accent-primary);width:fit-content;padding-bottom:4px;">Items Ordered</div>
                     ${items.map(i => `
-                        <div style="display:flex;justify-content:space-between;padding:9px 0;border-bottom:1px solid var(--border-color);">
+                        <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-color);">
                             <div>
                                 <div style="font-weight:600;color:var(--text-primary);font-size:13px;">${i.Brand} ${i.Product_Name}</div>
                                 <div style="font-size:11px;color:var(--text-secondary);">${i.Size || ''} ${i.Color_Name || ''}</div>
@@ -7569,9 +8222,9 @@ window.openOrderDetailsWithProgress = function (saleId, opts) {
                                 <div style="font-size:11px;color:var(--text-secondary);">${i.Quantity} × ₱${parseFloat(i.Price).toLocaleString()}</div>
                             </div>
                         </div>`).join('')}
-                    <div style="display:flex;justify-content:space-between;padding:12px 0 0 0;">
+                    <div style="display:flex;justify-content:space-between;padding:8px 0 0 0;">
                         <span style="font-weight:700;color:var(--text-primary);">Total</span>
-                        <span style="font-weight:800;font-size:18px;color:var(--accent-primary);">₱${parseFloat(o.Total).toLocaleString('en-PH', { minimumFractionDigits: 2 })}</span>
+                        <span style="font-weight:800;font-size:16px;color:var(--accent-primary);">₱${parseFloat(o.Total).toLocaleString('en-PH', { minimumFractionDigits: 2 })}</span>
                     </div>
                 </div>`;
 
@@ -7629,7 +8282,7 @@ window.openOrderDetailsWithProgress = function (saleId, opts) {
                         if (d.success) {
                             showToast(`Order updated → ${opts.nextStatus.replace(/_/g, ' ')} ✅`, 'success');
                             document.getElementById('orderDetailsModal').style.display = 'none';
-                            setTimeout(() => window.location.href = 'pos.php?tab=orders', 800);
+                            setTimeout(() => window.location.href = 'POS.php?tab=orders', 800);
                         } else {
                             showToast(d.error || 'Failed to update.', 'error');
                         }
@@ -7867,3 +8520,592 @@ if (document.readyState === 'loading') {
     initUniversalTabPersistence();
 }
 
+// ═══════════════════════════════════════════════════════════════════
+// CASHIER CHAT (staff side of the existing customer chat system).
+// Drives the chat panel in POS.php via chat_staff_api.php. Loaded only
+// where the panel exists; every entry point guards missing elements.
+// ═══════════════════════════════════════════════════════════════════
+(function () {
+    function hasChatPanel() {
+        return !!document.getElementById('chat-section');
+    }
+
+    function esc(s) {
+        return String(s == null ? '' : s)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function formatChatTime(ts) {
+        if (!ts) return '';
+        const d = new Date(String(ts).replace(' ', 'T'));
+        if (isNaN(d.getTime())) return String(ts);
+        return d.toLocaleString('en-PH', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    }
+
+    function cashierChatCsrf() {
+        const m = document.cookie.match(/(?:^|;\s*)app_csrf=([a-f0-9]{64})/);
+        return m ? m[1] : '';
+    }
+
+    const CashierChat = {
+        customerId: 0,
+        orderId: null,
+        saleId: 0,
+        customerName: '',
+        orderLabel: '',
+        pollTimer: null,
+        lastMsgId: 0,
+        replyTo: null,
+        sending: false,
+        typingAt: 0
+    };
+    window.CashierChat = CashierChat;
+
+    function isChatTabVisible() {
+        const sec = document.getElementById('chat-section');
+        return !!sec && sec.style.display !== 'none';
+    }
+
+    // Size the section to exactly fill the space available: the binding edge
+    // is the tab box bottom (it clips via overflow:hidden), the wrapper box
+    // bottom when it scrolls, or the viewport bottom — whichever is smallest.
+    // This both removes empty space below and guarantees the composer fits.
+    function fitCashierChatPanel() {
+        const sec = document.getElementById('chat-section');
+        if (!sec || sec.style.display === 'none') return;
+        const secRect = sec.getBoundingClientRect();
+        if (secRect.top < 0 || secRect.top >= window.innerHeight) return;
+        const tab = document.getElementById('pos-manage-orders-tab');
+        const wrap = sec.parentElement;
+        let edge = window.innerHeight;
+        [tab, wrap].forEach(box => {
+            if (!box || box === sec) return;
+            const cs = window.getComputedStyle ? getComputedStyle(box) : null;
+            const oy = cs ? cs.overflowY : '';
+            if (oy !== 'hidden' && oy !== 'auto' && oy !== 'scroll') return;
+            const bottom = box.getBoundingClientRect().bottom;
+            if (bottom < edge) edge = bottom;
+        });
+        const target = Math.floor(edge - secRect.top - 8);
+        if (target <= 0) return;
+        const cur = Math.floor(secRect.height);
+        if (Math.abs(target - cur) > 2) {
+            sec.style.height = Math.max(300, target) + 'px';
+        }
+    }
+    window.fitCashierChatPanel = fitCashierChatPanel;
+
+    function stopChatPolling() {
+        if (CashierChat.pollTimer) {
+            clearInterval(CashierChat.pollTimer);
+            CashierChat.pollTimer = null;
+        }
+    }
+
+    // Open the staff chat for a customer in the context of an order.
+    // Called by the "Chat with Customer" buttons in Active Orders.
+    // Find-or-create: resolve_thread returns the EXISTING thread when the
+    // customer already has one, so opening never duplicates conversations
+    // (opening itself inserts nothing — safe under rapid/double clicks).
+    window._openCashierChatFromOrder = function (customerId, saleId) {
+        if (!hasChatPanel()) return;
+        customerId = parseInt(customerId, 10) || 0;
+        saleId = parseInt(saleId, 10) || 0;
+        if (typeof window.switchOrderSubTab === 'function') {
+            window.switchOrderSubTab('chat');
+        } else {
+            const sec = document.getElementById('chat-section');
+            if (sec) sec.style.display = 'flex';
+        }
+        if (customerId <= 0 && !(saleId > 0)) {
+            if (typeof showToast === 'function') showToast('Could not identify the customer for this order.', 'error');
+            return;
+        }
+        fetch('chat_staff_api.php?action=resolve_thread&customer_id=' + customerId + '&sale_id=' + saleId, { credentials: 'include' })
+            .then(res => res.json())
+            .then(data => {
+                if (data && data.success && parseInt(data.customer_id, 10) > 0) {
+                    const label = (data.order_id != null)
+                        ? 'Order #' + data.order_id
+                        : (data.transaction_number ? 'Order #' + data.transaction_number : 'General chat');
+                    openCashierConversation(parseInt(data.customer_id, 10), {
+                        orderId: (data.order_id != null) ? data.order_id : null,
+                        saleId: saleId,
+                        customerName: data.customer_name || undefined,
+                        orderLabel: label
+                    });
+                } else if (typeof showToast === 'function') {
+                    showToast(data && data.error ? data.error : 'Could not identify the customer for this order.', 'error');
+                }
+            })
+            .catch(() => {
+                if (typeof showToast === 'function') showToast('Network error opening chat.', 'error');
+            });
+    };
+
+    function setChatHeader() {
+        const nameEl = document.getElementById('chatAreaCustomerName');
+        const orderEl = document.getElementById('chatAreaOrderInfo');
+        const headEl = document.getElementById('chatAreaHeader');
+        const inputEl = document.getElementById('chatAreaInput');
+        if (nameEl) nameEl.textContent = CashierChat.customerName || 'Customer';
+        if (orderEl) {
+            if (CashierChat.orderLabel) {
+                orderEl.textContent = CashierChat.orderLabel;
+                orderEl.style.display = 'block';
+            } else {
+                orderEl.style.display = 'none';
+            }
+        }
+        if (headEl) headEl.style.display = 'flex';
+        if (inputEl) inputEl.style.display = 'block';
+        const cid = document.getElementById('cashierChatCustomerId');
+        const oid = document.getElementById('cashierChatOrderId');
+        if (cid) cid.value = CashierChat.customerId || '';
+        if (oid) oid.value = CashierChat.orderId || '';
+    }
+
+    // Move the conversation-list highlight to the given customer instantly,
+    // without waiting for a list reload.
+    function moveCashierHighlight(customerId) {
+        const list = document.getElementById('chatConvItems');
+        if (!list) return;
+        list.querySelectorAll('[data-cid]').forEach(row => {
+            const on = parseInt(row.getAttribute('data-cid'), 10) === customerId;
+            row.style.background = on ? 'rgba(193,27,23,0.08)' : '';
+            row.style.borderColor = on ? '#c11b17' : '';
+        });
+    }
+
+    function openCashierConversation(customerId, opts) {
+        opts = opts || {};
+        customerId = parseInt(customerId, 10) || 0;
+        if (customerId <= 0) return;
+        CashierChat.customerId = customerId;
+        CashierChat.orderId = opts.orderId != null ? opts.orderId : null;
+        CashierChat.saleId = parseInt(opts.saleId, 10) || 0;
+        // Never carry over the previous conversation's name — it belongs to a
+        // different customer until proven otherwise below.
+        CashierChat.customerName = opts.customerName || 'Customer';
+        CashierChat.orderLabel = opts.orderLabel || '';
+        CashierChat.lastMsgId = 0;
+        CashierChat.replyTo = null;
+        // New generation: any in-flight fetch from the previous conversation
+        // must not render into this one.
+        CashierChat.gen = (CashierChat.gen || 0) + 1;
+        if (typeof cancelChatReply === 'function') cancelChatReply(true);
+        clearCashierChatAttachment();
+        const messageBox = document.getElementById('chatAreaMessages');
+        if (messageBox) messageBox.innerHTML = '';
+        setChatHeader();
+        // Move the list highlight immediately to the clicked customer.
+        moveCashierHighlight(customerId);
+        // Resolve the display name from the conversation list when unknown.
+        // When opened without any order context (e.g. from customer search),
+        // adopt the customer's most recent thread so their actual order
+        // conversation loads instead of only the general thread.
+        fetch('chat_staff_api.php?action=conversations', { credentials: 'include' })
+            .then(res => res.json())
+            .then(data => {
+                if (CashierChat.customerId !== customerId) return; // switched meanwhile
+                if (data && data.success && Array.isArray(data.conversations)) {
+                    const found = data.conversations.find(c => parseInt(c.customer_id, 10) === customerId);
+                    if (found) {
+                        if (!opts.customerName && found.customer_name) {
+                            CashierChat.customerName = found.customer_name;
+                        }
+                        if (!CashierChat.orderId && !CashierChat.saleId && found.conversations && found.conversations.length && found.conversations[0].order_id) {
+                            CashierChat.orderId = found.conversations[0].order_id;
+                            CashierChat.orderLabel = 'Order #' + found.conversations[0].order_id;
+                        }
+                        setChatHeader();
+                    }
+                }
+                fetchCashierMessages(false);
+            })
+            .catch(() => { if (CashierChat.customerId === customerId) fetchCashierMessages(false); });
+        if (CashierChat.orderId) fetchCashierMessages(false);
+        stopChatPolling();
+        CashierChat.pollTimer = setInterval(() => {
+            if (isChatTabVisible() && CashierChat.customerId > 0) fetchCashierMessages(true, true);
+        }, 1500);
+        markCashierRead();
+    }
+    window.openCashierConversation = openCashierConversation;
+
+    function buildFetchUrl(allThreads) {
+        let url = 'chat_staff_api.php?action=fetch&customer_id=' + CashierChat.customerId;
+        if (CashierChat.orderId) url += '&order_id=' + CashierChat.orderId;
+        if (CashierChat.lastMsgId > 0) url += '&after=' + CashierChat.lastMsgId;
+        if (allThreads) url += '&all_threads=1';
+        return url;
+    }
+
+    function fetchCashierMessages(silent, allThreads) {
+        if (!hasChatPanel() || CashierChat.customerId <= 0) return;
+        const myGen = CashierChat.gen || 0;
+        const myCustomer = CashierChat.customerId;
+        const myOrder = CashierChat.orderId;
+        fetch(buildFetchUrl(allThreads), { credentials: 'include' })
+            .then(res => res.json())
+            .then(data => {
+                // Drop stale responses: another conversation was opened after
+                // this request started.
+                if ((CashierChat.gen || 0) !== myGen) return;
+                if (CashierChat.customerId !== myCustomer || CashierChat.orderId !== myOrder) return;
+                if (!data || !data.success || !Array.isArray(data.messages)) return;
+                renderCashierMessages(data.messages);
+                markCashierRead();
+            })
+            .catch(() => {
+                if (!silent && typeof showToast === 'function') showToast('Could not load messages.', 'error');
+            });
+    }
+
+    function renderCashierMessages(messages) {
+        const box = document.getElementById('chatAreaMessages');
+        if (!box) return;
+        const nearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 120;
+        const firstLoad = CashierChat.lastMsgId === 0;
+        if (!messages.length) {
+            if (firstLoad) {
+                box.innerHTML = '<div style="text-align:center;padding:40px 16px;color:var(--text-secondary);">'
+                    + '<i class="fas fa-comment-dots" style="font-size:2rem;opacity:0.15;margin-bottom:10px;display:block;"></i>'
+                    + '<p style="margin:0;font-size:12px;">No messages yet. Say hello to the customer!</p></div>';
+            }
+            return;
+        }
+        const existingIds = new Set(Array.from(box.querySelectorAll('[data-msgid]')).map(el => el.getAttribute('data-msgid')));
+        if (firstLoad) box.innerHTML = '';
+        let html = '';
+        messages.forEach(m => {
+            const id = parseInt(m.Message_ID, 10) || 0;
+            if (existingIds.has(String(id))) return;
+            if (id > CashierChat.lastMsgId) CashierChat.lastMsgId = id;
+            const mine = (m.Sender_Type === 'CASHIER');
+            const sys = (m.Sender_Type === 'SYSTEM');
+            const bubble = mine
+                ? 'background:#c11b17;color:#fff;border-radius:10px 10px 2px 10px;'
+                : 'background:var(--bg-primary);color:var(--text-primary);border:1px solid var(--border-color);border-radius:10px 10px 10px 2px;';
+            const align = sys ? 'center' : (mine ? 'flex-end' : 'flex-start');
+            let inner = '';
+            if (m.Reply_Message) {
+                inner += '<div style="font-size:10px;opacity:0.75;border-left:2px solid currentColor;padding-left:6px;margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px;">' + esc(m.Reply_Message) + '</div>';
+            }
+            if (m.Message) {
+                inner += '<div style="white-space:pre-wrap;word-break:break-word;">' + esc(m.Message) + '</div>';
+            }
+            if (m.Attachment_Path) {
+                // Serve via the authorized proxy (works on any deploy path),
+                // mirroring the customer-side rendering.
+                const aType = (m.Attachment_Type === 'video') ? 'video' : 'image';
+                const aName = esc(m.Attachment_Name || (aType === 'video' ? 'Video' : 'Image'));
+                const aUrl = 'chat_attachment.php?id=' + encodeURIComponent(id);
+                const aUrlJs = aUrl.replace(/'/g, "\\'");
+                if (aType === 'image') {
+                    inner += '<button type="button" onclick="event.stopPropagation();if(typeof openChatMediaViewer===\'function\')openChatMediaViewer(\'' + aUrlJs + '\',\'image\')" aria-label="View attached image" '
+                        + 'style="padding:0;border:0;background:transparent;cursor:zoom-in;display:block;margin-top:6px;">'
+                        + '<img src="' + aUrl + '" alt="' + aName + '" loading="lazy" '
+                        + 'style="max-width:200px;max-height:150px;border-radius:6px;display:block;"></button>';
+                } else {
+                    inner += '<div style="position:relative;margin-top:6px;max-width:220px;">'
+                        + '<video src="' + aUrl + '" controls playsinline preload="metadata" '
+                        + 'style="width:100%;max-height:160px;border-radius:6px;background:#000;display:block;"></video>'
+                        + '<button type="button" onclick="event.stopPropagation();if(typeof openChatMediaViewer===\'function\')openChatMediaViewer(\'' + aUrlJs + '\',\'video\')" aria-label="Expand video" title="Expand video" '
+                        + 'style="position:absolute;top:6px;right:6px;width:28px;height:28px;border:0;border-radius:6px;background:rgba(0,0,0,.65);color:#fff;cursor:pointer;">'
+                        + '<i class="fas fa-expand"></i></button></div>';
+                }
+            }
+            inner += '<div style="font-size:9px;opacity:0.65;margin-top:4px;text-align:right;">' + esc(formatChatTime(m.Created_At)) + '</div>';
+            if (sys) {
+                html += '<div style="display:flex;justify-content:center;"><div style="font-size:10px;color:var(--text-secondary);background:var(--bg-primary);border:1px solid var(--border-color);border-radius:10px;padding:4px 10px;max-width:90%;">' + inner + '</div></div>';
+            } else {
+                html += '<div style="display:flex;justify-content:' + align + ';">'
+                    + '<div data-msgid="' + id + '" data-msgtext="' + esc(m.Message || '') + '" onclick="if(typeof setChatReply===\'function\'&&!event.target.closest(\'img,a\'))setChatReply(' + id + ',this.getAttribute(\'data-msgtext\'))" '
+                    + 'style="max-width:75%;padding:8px 10px;font-size:12px;line-height:1.4;cursor:pointer;' + bubble + '">' + inner + '</div></div>';
+            }
+        });
+        if (html) box.insertAdjacentHTML('beforeend', html);
+        if (firstLoad || nearBottom) box.scrollTop = box.scrollHeight;
+    }
+
+    function markCashierRead() {
+        if (CashierChat.customerId <= 0) return;
+        const fd = new FormData();
+        fd.append('customer_id', CashierChat.customerId);
+        fd.append('sender_type', 'CUSTOMER');
+        fd.append('csrf_token', cashierChatCsrf());
+        fetch('chat_staff_api.php?action=mark_read', { method: 'POST', credentials: 'include', body: fd })
+            .then(() => { refreshCashierUnread(); })
+            .catch(() => {});
+    }
+
+    window.sendCashierChatMessage = function (e) {
+        if (e) { e.preventDefault(); }
+        if (CashierChat.sending || CashierChat.customerId <= 0) return false;
+        const input = document.getElementById('cashierChatInput');
+        const fileInput = document.getElementById('cashierChatAttachment');
+        const text = input ? input.value.trim() : '';
+        const hasFile = fileInput && fileInput.files && fileInput.files.length > 0;
+        if (!text && !hasFile) return false;
+        CashierChat.sending = true;
+        const fd = new FormData();
+        fd.append('customer_id', CashierChat.customerId);
+        if (CashierChat.orderId) fd.append('order_id', CashierChat.orderId);
+        if (CashierChat.saleId) fd.append('sale_id', CashierChat.saleId);
+        fd.append('message', text);
+        if (CashierChat.replyTo) fd.append('reply_to', CashierChat.replyTo);
+        if (hasFile) fd.append('attachment', fileInput.files[0]);
+        fd.append('csrf_token', cashierChatCsrf());
+        fetch('chat_staff_api.php?action=send', { method: 'POST', credentials: 'include', body: fd })
+            .then(res => res.json())
+            .then(data => {
+                CashierChat.sending = false;
+                if (data && data.success) {
+                    if (input) { input.value = ''; input.style.height = 'auto'; }
+                    clearCashierChatAttachment();
+                    cancelChatReply(true);
+                    fetchCashierMessages(true);
+                    loadCashierConversations();
+                } else if (data && data.code === 'FILE_TOO_LARGE') {
+                    clearCashierChatAttachment();
+                    showCashierChatLimitModal();
+                } else if (typeof showToast === 'function') {
+                    showToast((data && data.error) || 'Failed to send message.', 'error');
+                }
+            })
+            .catch(() => {
+                CashierChat.sending = false;
+                if (typeof showToast === 'function') showToast('Network error sending message.', 'error');
+            });
+        return false;
+    };
+
+    window.closeCashierChat = function () {
+        stopChatPolling();
+        CashierChat.customerId = 0;
+        CashierChat.orderId = null;
+        CashierChat.saleId = 0;
+        CashierChat.customerName = '';
+        CashierChat.orderLabel = '';
+        CashierChat.lastMsgId = 0;
+        CashierChat.replyTo = null;
+        const cid = document.getElementById('cashierChatCustomerId');
+        const oid = document.getElementById('cashierChatOrderId');
+        if (cid) cid.value = '';
+        if (oid) oid.value = '';
+        const headEl = document.getElementById('chatAreaHeader');
+        const inputEl = document.getElementById('chatAreaInput');
+        if (headEl) headEl.style.display = 'none';
+        if (inputEl) inputEl.style.display = 'none';
+        const box = document.getElementById('chatAreaMessages');
+        if (box) {
+            box.innerHTML = '<div style="text-align:center;padding:40px 16px;color:var(--text-secondary);">'
+                + '<i class="fas fa-comment-dots" style="font-size:2.5rem;opacity:0.15;margin-bottom:10px;display:block;"></i>'
+                + '<p style="margin:0;font-size:13px;font-weight:600;">Select a customer conversation</p>'
+                + '<p style="margin:4px 0 0;font-size:11px;">Search for a customer or click a conversation from the list</p></div>';
+        }
+        loadCashierConversations();
+    };
+
+    window.loadCashierConversations = function () {
+        const list = document.getElementById('chatConvItems');
+        if (!list) return;
+        fetch('chat_staff_api.php?action=conversations', { credentials: 'include' })
+            .then(res => res.json())
+            .then(data => {
+                if (!data || !data.success || !Array.isArray(data.conversations) || !data.conversations.length) {
+                    list.innerHTML = '<div style="padding:30px 14px;text-align:center;color:var(--text-secondary);">'
+                        + '<i class="fas fa-comments" style="font-size:1.8rem;opacity:0.2;margin-bottom:8px;"></i>'
+                        + '<p style="margin:0;font-size:11px;">No conversations yet</p></div>';
+                    return;
+                }
+                let html = '';
+                data.conversations.forEach(c => {
+                    const cid = parseInt(c.customer_id, 10) || 0;
+                    const threads = c.conversations || [];
+                    if (!threads.length) return;
+                    // One row per customer: show only their most recent thread
+                    // (backend orders newest first). This keeps the active
+                    // thread identical to what find-or-create opens/sends in.
+                    const recent = threads[0];
+                    const active = (cid === CashierChat.customerId) ? 'background:rgba(193,27,23,0.08);border-color:#c11b17;' : '';
+                    const label = recent.order_id ? 'Order #' + recent.order_id : 'General chat';
+                    const unread = threads.reduce((s, t) => s + (parseInt(t.unread_count, 10) || 0), 0);
+                    html += '<div data-cid="' + cid + '" onclick="openCashierConversation(' + cid + ',{orderId:' + (recent.order_id ? recent.order_id : 'null') + ',customerName:\'' + esc(c.customer_name).replace(/'/g, "\\'") + '\',orderLabel:\'' + esc(label).replace(/'/g, "\\'") + '\'})" '
+                        + 'style="padding:10px 12px;border-bottom:1px solid var(--border-color);cursor:pointer;display:flex;gap:8px;align-items:center;' + active + '">'
+                        + '<div style="width:30px;height:30px;border-radius:50%;background:rgba(193,27,23,0.12);display:flex;align-items:center;justify-content:center;flex-shrink:0;">'
+                        + '<i class="fas fa-user" style="color:#c11b17;font-size:11px;"></i></div>'
+                        + '<div style="min-width:0;flex:1;">'
+                        + '<div style="font-weight:700;font-size:11px;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(c.customer_name) + '</div>'
+                        + '<div style="font-size:10px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(label) + ' · ' + esc(recent.last_message || '') + '</div>'
+                        + '</div>'
+                        + (unread > 0 ? '<div style="background:#ef4444;color:#fff;border-radius:10px;font-size:9px;font-weight:700;padding:1px 7px;flex-shrink:0;">' + unread + '</div>' : '')
+                        + '</div>';
+                });
+                list.innerHTML = html || '<div style="padding:30px 14px;text-align:center;color:var(--text-secondary);"><p style="margin:0;font-size:11px;">No conversations yet</p></div>';
+            })
+            .catch(() => {});
+    };
+
+    window.searchChatCustomers = function (q) {
+        const list = document.getElementById('chatConvItems');
+        if (!list) return;
+        q = String(q == null ? '' : q).trim();
+        if (q.length < 2) {
+            loadCashierConversations();
+            return;
+        }
+        fetch('chat_staff_api.php?action=search_customers&q=' + encodeURIComponent(q), { credentials: 'include' })
+            .then(res => res.json())
+            .then(data => {
+                if (!data || !data.success || !Array.isArray(data.customers) || !data.customers.length) {
+                    list.innerHTML = '<div style="padding:30px 14px;text-align:center;color:var(--text-secondary);"><p style="margin:0;font-size:11px;">No customers found</p></div>';
+                    return;
+                }
+                let html = '';
+                data.customers.forEach(c => {
+                    const cid = parseInt(c.Customer_ID, 10) || 0;
+                    const nm = c.display_name || ((c.First_Name || '') + ' ' + (c.Last_Name || '')).trim() || 'Customer';
+                    const unread = parseInt(c.unread_count, 10) || 0;
+                    html += '<div data-cid="' + cid + '" onclick="openCashierConversation(' + cid + ',{customerName:\'' + esc(nm).replace(/'/g, "\\'") + '\'})" '
+                        + 'style="padding:10px 12px;border-bottom:1px solid var(--border-color);cursor:pointer;display:flex;gap:8px;align-items:center;">'
+                        + '<div style="width:30px;height:30px;border-radius:50%;background:rgba(193,27,23,0.12);display:flex;align-items:center;justify-content:center;flex-shrink:0;">'
+                        + '<i class="fas fa-user" style="color:#c11b17;font-size:11px;"></i></div>'
+                        + '<div style="min-width:0;flex:1;">'
+                        + '<div style="font-weight:700;font-size:11px;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(nm) + '</div>'
+                        + '<div style="font-size:10px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(c.Email || c.Contact_Number || '') + '</div>'
+                        + '</div>'
+                        + (unread > 0 ? '<div style="background:#ef4444;color:#fff;border-radius:10px;font-size:9px;font-weight:700;padding:1px 7px;flex-shrink:0;">' + unread + '</div>' : '')
+                        + '</div>';
+                });
+                list.innerHTML = html;
+            })
+            .catch(() => {});
+    };
+
+    window.setChatReply = function (msgId, text) {
+        CashierChat.replyTo = parseInt(msgId, 10) || null;
+        const prev = document.getElementById('chatReplyPreview');
+        const prevText = document.getElementById('chatReplyPreviewText');
+        if (prev && prevText && CashierChat.replyTo) {
+            prevText.textContent = 'Replying to: ' + String(text || '').slice(0, 120);
+            prev.style.display = 'block';
+            const input = document.getElementById('cashierChatInput');
+            if (input) input.focus();
+        } else {
+            cancelChatReply(true);
+        }
+    };
+
+    window.cancelChatReply = function (silent) {
+        CashierChat.replyTo = null;
+        const prev = document.getElementById('chatReplyPreview');
+        if (prev) prev.style.display = 'none';
+    };
+
+    window.previewCashierChatAttachment = function (input) {
+        const prev = document.getElementById('cashierChatAttachmentPreview');
+        const thumb = document.getElementById('cashierChatAttachmentThumbnail');
+        const nameEl = document.getElementById('cashierChatAttachmentName');
+        if (!input || !input.files || !input.files.length) {
+            clearCashierChatAttachment();
+            return;
+        }
+        const file = input.files[0];
+        const maxFileSize = 15 * 1024 * 1024;
+        if (file.size > maxFileSize) {
+            input.value = '';
+            clearCashierChatAttachment();
+            showCashierChatLimitModal();
+            return;
+        }
+        // Mirror the backend allow-list so unsupported files are rejected in
+        // the composer itself (the server still re-validates on send).
+        const allowedTypes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'video/mp4', 'video/webm', 'video/quicktime'];
+        if (allowedTypes.indexOf(file.type) === -1) {
+            if (typeof showToast === 'function') showToast('Unsupported file. Only images (JPG, PNG, GIF, WebP) and videos (MP4, WebM, MOV) are allowed.', 'error');
+            input.value = '';
+            clearCashierChatAttachment();
+            return;
+        }
+        if (nameEl) nameEl.textContent = file.name;
+        if (thumb) {
+            if (file.type.indexOf('image/') === 0) {
+                const url = URL.createObjectURL(file);
+                thumb.innerHTML = '<img src="' + url + '" style="width:100%;height:100%;object-fit:cover;" onload="URL.revokeObjectURL(\'' + url + '\')">';
+            } else {
+                thumb.innerHTML = '<i class="fas fa-video"></i>';
+            }
+        }
+        if (prev) prev.style.display = 'flex';
+    };
+
+    window.showCashierChatLimitModal = function () {
+        const modal = document.getElementById('cashierChatLimitModal');
+        if (modal) modal.style.display = 'flex';
+    };
+
+    window.closeCashierChatLimitModal = function () {
+        const modal = document.getElementById('cashierChatLimitModal');
+        if (modal) modal.style.display = 'none';
+    };
+
+    window.clearCashierChatAttachment = function () {
+        const fileInput = document.getElementById('cashierChatAttachment');
+        const prev = document.getElementById('cashierChatAttachmentPreview');
+        if (fileInput) fileInput.value = '';
+        if (prev) prev.style.display = 'none';
+    };
+
+    // Staff typing indicator (throttled) so customers see "staff is typing".
+    window.sendCashierTyping = function () {
+        if (!hasChatPanel() || CashierChat.customerId <= 0) return;
+        const now = Date.now();
+        if (now - CashierChat.typingAt < 3000) return;
+        CashierChat.typingAt = now;
+        const fd = new FormData();
+        fd.append('customer_id', CashierChat.customerId);
+        fd.append('order_id', CashierChat.orderId || 0);
+        fetch('typing_staff_api.php?action=set', { method: 'POST', credentials: 'include', body: fd }).catch(() => {});
+    };
+
+    function refreshCashierUnread() {
+        if (!hasChatPanel()) return;
+        fetch('chat_staff_api.php?action=unread', { credentials: 'include' })
+            .then(res => res.json())
+            .then(data => {
+                const n = (data && data.success) ? (parseInt(data.count, 10) || 0) : 0;
+                const tabBadge = document.getElementById('chatUnreadBadge');
+                const totalBadge = document.getElementById('chatTotalUnread');
+                if (tabBadge) {
+                    tabBadge.textContent = n > 99 ? '99+' : String(n);
+                    tabBadge.style.display = n > 0 ? 'inline-block' : 'none';
+                }
+                if (totalBadge) {
+                    totalBadge.textContent = n > 99 ? '99+' : String(n);
+                    totalBadge.style.display = n > 0 ? 'inline-block' : 'none';
+                }
+            })
+            .catch(() => {});
+    }
+    window.refreshCashierUnread = refreshCashierUnread;
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => {
+            if (hasChatPanel()) {
+                refreshCashierUnread();
+                setInterval(() => { if (hasChatPanel()) refreshCashierUnread(); }, 20000);
+                window.addEventListener('resize', () => { fitCashierChatPanel(); });
+            }
+        });
+    } else if (hasChatPanel()) {
+        refreshCashierUnread();
+        setInterval(() => { if (hasChatPanel()) refreshCashierUnread(); }, 20000);
+        window.addEventListener('resize', () => { fitCashierChatPanel(); });
+    }
+})();

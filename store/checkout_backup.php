@@ -741,6 +741,10 @@ $formattedDeliveryAddress = trim(implode("\n", array_filter([
         </div>
       </div>
 
+      <?php $locationData = function_exists('store_load_ph_locations') ? store_load_ph_locations() : ['provinces' => []]; ?>
+      <script>
+        window.phLocationsData = <?= json_encode($locationData, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
+      </script>
       <script>
         // Expose location cascade functions globally so the Edit-Delivery AJAX handler can call them
         window._locationData = { provinces: [] };
@@ -759,7 +763,9 @@ $formattedDeliveryAddress = trim(implode("\n", array_filter([
             return;
           }
 
-          let locationData = { provinces: [] };
+          let locationData = (window.phLocationsData && Array.isArray(window.phLocationsData.provinces) && window.phLocationsData.provinces.length > 0)
+            ? window.phLocationsData
+            : { provinces: [] };
 
           function sortByName(items) {
             return [...items].sort(function (a, b) {
@@ -768,7 +774,15 @@ $formattedDeliveryAddress = trim(implode("\n", array_filter([
           }
 
           function optionMarkup(value, label) {
-            return '<option value="' + value + '">' + label + '</option>';
+            const escapeOptionText = function (text) {
+              return String(text)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#039;');
+            };
+            return '<option value="' + escapeOptionText(value) + '">' + escapeOptionText(label) + '</option>';
           }
 
           function normalizeBarangayEntry(item, fallbackPostal) {
@@ -813,11 +827,11 @@ $formattedDeliveryAddress = trim(implode("\n", array_filter([
           // populateCities: provinceName required, optTargetCity optional (for edit repopulation)
           function populateCities(provinceName, optTargetCity, optTargetBarangay) {
             const province = (locationData.provinces || []).find(function (item) {
-              return item.name === provinceName;
+              return item.name === provinceName || item.name.toLowerCase() === (provinceName || '').toLowerCase();
             });
             resetSelect(citySelect, 'Select City / Municipality');
             resetSelect(barangaySelect, 'Select Barangay');
-            postalInput.value = '';
+            if (postalInput) postalInput.value = '';
             if (!province) return;
             const cities = sortByName(province.cities || []);
             cities.forEach(function (city) {
@@ -826,21 +840,28 @@ $formattedDeliveryAddress = trim(implode("\n", array_filter([
             citySelect.disabled = false;
             const targetCity = optTargetCity || citySelect.dataset.selected || '';
             if (targetCity) {
-              citySelect.value = targetCity;
-              populateBarangays(provinceName, targetCity, optTargetBarangay);
+              let matchedCity = cities.find(function (c) {
+                return c.name === targetCity || c.name.toLowerCase() === targetCity.toLowerCase();
+              });
+              if (matchedCity) {
+                citySelect.value = matchedCity.name;
+                populateBarangays(province.name, matchedCity.name, optTargetBarangay);
+              } else {
+                citySelect.value = targetCity;
+              }
             }
           }
 
           // populateBarangays: supports optional target barangay for edit repopulation
           function populateBarangays(provinceName, cityName, optTargetBarangay) {
             const province = (locationData.provinces || []).find(function (item) {
-              return item.name === provinceName;
+              return item.name === provinceName || item.name.toLowerCase() === (provinceName || '').toLowerCase();
             });
             resetSelect(barangaySelect, 'Select Barangay');
-            postalInput.value = '';
+            if (postalInput) postalInput.value = '';
             if (!province) return;
             const city = (province.cities || []).find(function (item) {
-              return item.name === cityName;
+              return item.name === cityName || item.name.toLowerCase() === (cityName || '').toLowerCase();
             });
             if (!city) return;
             const barangays = sortByName((city.barangays || [])
@@ -854,25 +875,44 @@ $formattedDeliveryAddress = trim(implode("\n", array_filter([
             barangaySelect.disabled = false;
             const targetBarangay = optTargetBarangay || barangaySelect.dataset.selected || '';
             if (targetBarangay) {
-              barangaySelect.value = targetBarangay;
-              const matched = barangays.find(function (item) { return item.name === targetBarangay; });
-              if (matched && matched.postal) postalInput.value = matched.postal;
+              let matchedBarangay = barangays.find(function (item) {
+                return item.name === targetBarangay || item.name.toLowerCase() === targetBarangay.toLowerCase();
+              });
+              if (matchedBarangay) {
+                barangaySelect.value = matchedBarangay.name;
+                if (matchedBarangay.postal && postalInput) postalInput.value = matchedBarangay.postal;
+              } else {
+                barangaySelect.value = targetBarangay;
+              }
             }
           }
 
           function populateProvinces(targetProvince, targetCity, targetBarangay) {
-            provinceSelect.innerHTML = optionMarkup('', 'Select Province');
-            const provinces = sortByName(locationData.provinces || []);
-            provinces.forEach(function (province) {
-              provinceSelect.insertAdjacentHTML('beforeend', optionMarkup(province.name, province.name));
-            });
-            const prov = targetProvince || provinceSelect.dataset.selected || '';
+            if ((locationData.provinces || []).length > 0) {
+              const currentVal = provinceSelect.value;
+              provinceSelect.innerHTML = optionMarkup('', 'Select Province');
+              const provinces = sortByName(locationData.provinces || []);
+              provinces.forEach(function (province) {
+                provinceSelect.insertAdjacentHTML('beforeend', optionMarkup(province.name, province.name));
+              });
+              if (currentVal) provinceSelect.value = currentVal;
+            }
+            const prov = targetProvince || provinceSelect.dataset.selected || provinceSelect.value || '';
             provinceSearch.value = '';
             applyProvinceFilter();
             provinceSelect.disabled = false;
             if (prov) {
-              provinceSelect.value = prov;
-              populateCities(prov, targetCity, targetBarangay);
+              let matchedProv = (locationData.provinces || []).find(function (p) {
+                return p.name === prov || p.name.toLowerCase() === prov.toLowerCase();
+              });
+              if (matchedProv) {
+                provinceSelect.value = matchedProv.name;
+                populateCities(matchedProv.name, targetCity, targetBarangay);
+              } else {
+                provinceSelect.value = prov;
+                resetSelect(citySelect, 'Select City / Municipality');
+                resetSelect(barangaySelect, 'Select Barangay');
+              }
             } else {
               resetSelect(citySelect, 'Select City / Municipality');
               resetSelect(barangaySelect, 'Select Barangay');
@@ -915,37 +955,43 @@ $formattedDeliveryAddress = trim(implode("\n", array_filter([
               postalInput.value = '';
               return;
             }
-            const province = (locationData.provinces || []).find(function (item) { return item.name === selectedProvince; });
-            const city = (province && province.cities || []).find(function (item) { return item.name === selectedCity; });
-            const barangay = ((city && city.barangays || [])
-              .map(function (item) {
-                return normalizeBarangayEntry(item, city && city.postal ? city.postal : '');
-              })
-              .filter(Boolean))
-              .find(function (item) { return item.name === selectedBarangay; });
-            postalInput.value = barangay && barangay.postal ? barangay.postal : '';
+            const province = (locationData.provinces || []).find(function (item) {
+              return item.name === selectedProvince || item.name.toLowerCase() === selectedProvince.toLowerCase();
+            });
+            const city = (province && province.cities || []).find(function (item) {
+              return item.name === selectedCity || item.name.toLowerCase() === selectedCity.toLowerCase();
+            });
+            const barangays = city ? (city.barangays || []).map(function (item) {
+              return normalizeBarangayEntry(item, city.postal || '');
+            }).filter(Boolean) : [];
+            const barangay = barangays.find(function (item) {
+              return item.name === selectedBarangay || item.name.toLowerCase() === selectedBarangay.toLowerCase();
+            });
+            postalInput.value = barangay && barangay.postal ? barangay.postal : (city && city.postal ? city.postal : '');
           });
 
-          setLoadingState(true);
-          fetch('data/ph_locations.json')
-            .then(function (response) {
-              if (!response.ok) {
-                throw new Error('Unable to load location data.');
-              }
-              return response.json();
-            })
-            .then(function (data) {
-              locationData = data || { provinces: [] };
-              populateProvinces();
-              setLoadingState(false);
-            })
-            .catch(function () {
-              provinceSelect.innerHTML = optionMarkup('', 'Location data unavailable');
-              provinceSelect.disabled = true;
-              citySelect.disabled = true;
-              barangaySelect.disabled = true;
-              setLoadingState(false);
-            });
+          setLoadingState(false);
+          populateProvinces();
+
+          if (!locationData.provinces || locationData.provinces.length === 0) {
+            setLoadingState(true);
+            fetch('data/ph_locations.json')
+              .then(function (response) {
+                if (!response.ok) {
+                  throw new Error('Unable to load location data.');
+                }
+                return response.json();
+              })
+              .then(function (data) {
+                locationData = data || { provinces: [] };
+                populateProvinces();
+                setLoadingState(false);
+              })
+              .catch(function () {
+                provinceSelect.disabled = false;
+                setLoadingState(false);
+              });
+          }
         });
       </script>
 

@@ -1,6 +1,5 @@
 <?php
 require_once __DIR__ . '/config.php';
-require_once __DIR__ . '/includes/header.php';
 
 if (!store_is_logged_in()) {
   header('Location: login.php?return_to=dashboard.php');
@@ -41,13 +40,15 @@ function getOrderBadgeColor($status)
       return '#6B7280';
   }
 }
+
+require_once __DIR__ . '/includes/header.php';
 ?>
 
 <style>
   .orders-container {
-    max-width: 1000px;
+    max-width: 1200px;
     margin: 0 auto;
-    padding: 24px 16px;
+    padding: 16px;
   }
 
   .orders-card {
@@ -67,23 +68,23 @@ function getOrderBadgeColor($status)
     width: 100%;
     border-collapse: collapse;
     text-align: left;
-    font-size: 0.84rem;
+    font-size: 0.8rem;
   }
 
   .orders-table th {
     background: rgba(255, 255, 255, 0.02);
     color: var(--text-muted);
-    font-size: 0.72rem;
+    font-size: 0.7rem;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    padding: 14px 16px;
+    padding: 10px 12px;
     border-bottom: 1px solid var(--border-color);
     white-space: nowrap;
   }
 
   .orders-table td {
-    padding: 14px 16px;
+    padding: 8px 12px;
     border-bottom: 1px solid var(--border-light);
     vertical-align: middle;
     color: var(--text-secondary);
@@ -105,7 +106,7 @@ function getOrderBadgeColor($status)
 
   .order-id-badge {
     font-weight: 800;
-    font-size: 0.85rem;
+    font-size: 0.8rem;
     color: var(--text-primary);
     letter-spacing: -0.01em;
   }
@@ -113,36 +114,36 @@ function getOrderBadgeColor($status)
   .order-date-main {
     color: var(--text-primary);
     font-weight: 600;
-    font-size: 0.82rem;
+    font-size: 0.78rem;
   }
 
   .order-date-sub {
-    font-size: 0.72rem;
+    font-size: 0.68rem;
     color: var(--text-muted);
-    margin-top: 2px;
+    margin-top: 1px;
   }
 
   .order-items-preview {
-    max-width: 240px;
+    max-width: 360px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     color: var(--text-secondary);
-    font-size: 0.82rem;
+    font-size: 0.78rem;
   }
 
   .order-payment-tag {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 0.8rem;
+    font-size: 0.78rem;
     font-weight: 600;
     color: var(--text-secondary);
   }
 
   .order-price {
     font-weight: 800;
-    font-size: 0.92rem;
+    font-size: 0.85rem;
     color: var(--accent-primary);
     letter-spacing: -0.01em;
   }
@@ -150,9 +151,9 @@ function getOrderBadgeColor($status)
   .order-status-pill {
     display: inline-flex;
     align-items: center;
-    padding: 4px 10px;
+    padding: 3px 8px;
     border-radius: 9999px;
-    font-size: 0.7rem;
+    font-size: 0.68rem;
     font-weight: 800;
     letter-spacing: 0.04em;
     text-transform: uppercase;
@@ -210,7 +211,8 @@ function getOrderBadgeColor($status)
       <div class="orders-empty-state">
         <i class="fas fa-box-open"></i>
         <h3>No Orders Placed Yet</h3>
-        <p>Looks like you haven't placed any orders with us so far. Browse our latest sneaker drops and place your first order.</p>
+        <p>Looks like you haven't placed any orders with us so far. Browse our latest sneaker drops and place your first
+          order.</p>
         <a class="btn" href="index.php" style="display:inline-flex; align-items:center; gap:8px;">
           <i class="fas fa-store"></i> Start Shopping
         </a>
@@ -235,7 +237,8 @@ function getOrderBadgeColor($status)
               ?>
               <tr onclick="window.location='order_summary.php?id=<?= $o['Order_ID'] ?>'">
                 <td>
-                  <span class="order-id-badge"><?= htmlspecialchars($o['Sales_Transaction_Number'] ?: $o['Transaction_Number'] ?: 'N/A') ?></span>
+                  <span
+                    class="order-id-badge"><?= htmlspecialchars($o['Sales_Transaction_Number'] ?: $o['Transaction_Number'] ?: 'N/A') ?></span>
                 </td>
                 <td>
                   <div class="order-date-main"><?= date('M d, Y', strtotime($o['Created_At'])) ?></div>
@@ -256,7 +259,8 @@ function getOrderBadgeColor($status)
                   <span class="order-price">₱<?= number_format($o['Total_Amount'], 2) ?></span>
                 </td>
                 <td>
-                  <span class="order-status-pill" style="background: <?= $badgeColor ?>1A; color: <?= $badgeColor ?>; border: 1px solid <?= $badgeColor ?>40;">
+                  <span class="order-status-pill"
+                    style="background: <?= $badgeColor ?>1A; color: <?= $badgeColor ?>; border: 1px solid <?= $badgeColor ?>40;">
                     <?= htmlspecialchars($o['Status']) ?>
                   </span>
                 </td>

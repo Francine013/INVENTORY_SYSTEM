@@ -43,6 +43,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $new_hash = password_hash($new_pass, PASSWORD_DEFAULT);
         $stmt = $conn->prepare("UPDATE users SET Password_Hash = ?, Changed_Password = 0, Login_Attempts = 3 WHERE User_ID = ?");
         if ($stmt->execute([$new_hash, $user->User_id])) {
+            try {
+                $conn->prepare("INSERT INTO system_audit_logs (User_ID, Action, Description) VALUES (?, 'PASSWORD_CHANGE', 'User changed password.')")->execute([$user->User_id]);
+            } catch (Exception $e) {
+            }
             $success = "Password updated successfully! Redirecting you to dashboard...";
             header("refresh:2;url=dashboard.php");
         } else {

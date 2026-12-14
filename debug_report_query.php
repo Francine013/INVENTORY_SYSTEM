@@ -1,6 +1,17 @@
 <?php
 require 'config.php';
 
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+if (empty($_SESSION['User_id']) || empty($_SESSION['Role']) || $_SESSION['Role'] !== 'ADMIN') {
+    http_response_code(403);
+    header('Content-Type: text/plain');
+    echo "Access denied.";
+    exit;
+}
+header('Cache-Control: no-store');
+
 $db = new Database();
 $conn = $db->getConnection();
 

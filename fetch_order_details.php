@@ -1,14 +1,8 @@
 <?php
-session_start();
 require_once "config.php";
+no_cache_json_headers();
 
-if (empty($_SESSION['User_id'])) {
-    echo json_encode(['success' => false, 'error' => 'Unauthorized']);
-    exit;
-}
-
-$db = new Database();
-$conn = $db->getConnection();
+$conn = require_json_auth(['ADMIN', 'CASHIER']);
 
 $sale_id = (int)($_GET['sale_id'] ?? 0);
 if (!$sale_id) {
@@ -61,6 +55,8 @@ try {
     ]);
 
 } catch (Exception $e) {
-    echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+    http_response_code(500);
+    error_log('fetch_order_details error: ' . $e->getMessage());
+    echo json_encode(['success' => false, 'error' => 'Could not load the order details.']);
 }
 ?>

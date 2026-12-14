@@ -1,5 +1,9 @@
 <?php
-$conn = new PDO("mysql:host=localhost;dbname=inventory_db", "root", "");
+$conn = new PDO(
+    "mysql:host=localhost;dbname=u471803939_inventory_db",
+    "u471803939_inventory_user",
+    "KicksSouth08"
+);
 $conn->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 
 try {

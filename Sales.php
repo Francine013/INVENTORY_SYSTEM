@@ -99,8 +99,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'retur
 
             if (!$item)
                 throw new Exception("Sale item ID $item_id not found.");
-           if (!in_array(strtoupper($item['Sale_Status']), ['COMPLETED', 'DELIVERED']))
-    throw new Exception("Only completed or delivered sales can be returned.");
+            if (!in_array(strtoupper($item['Sale_Status']), ['COMPLETED', 'DELIVERED']))
+                throw new Exception("Only completed or delivered sales can be returned.");
             if ($item['Status'] !== 'SOLD')
                 throw new Exception("Item {$item['SKU']} has already been returned or exchanged.");
             if ($qty < 1 || $qty > $item['Quantity'])
@@ -118,10 +118,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'retur
 
                 // Insert new row for returned quantity
                 $insItem = $conn->prepare("
-                    INSERT INTO sales_item (Sale_ID, Variant_ID, Quantity, Price, Status)
-                    VALUES (?, ?, ?, ?, 'RETURNED')
+                    INSERT INTO sales_item (Sale_ID, Variant_ID, Quantity, Price, Status, Supplier_ID)
+                    VALUES (?, ?, ?, ?, 'RETURNED', ?)
                 ");
-                $insItem->execute([$sale_id, $item['Variant_ID'], $qty, $item['Price']]);
+                $insItem->execute([$sale_id, $item['Variant_ID'], $qty, $item['Price'], $item['Supplier_ID'] ?? null]);
                 $target_item_id = $conn->lastInsertId();
             } else {
                 // Update existing row status
@@ -154,6 +154,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'retur
                 $conn->prepare("UPDATE inventory SET Quantity_In_Stock = Quantity_In_Stock + ? WHERE Variant_ID = ?")
                     ->execute([$qty, $variant_id]);
 
+                // ── Also restore to supplier_inventory ──
+                $supId = !empty($item['Supplier_ID']) ? (int) $item['Supplier_ID'] : 0;
+                if (!$supId) {
+                    $supLookup = $conn->prepare("SELECT p.Supplier_ID FROM products p JOIN product_variants pv ON p.Product_ID = pv.Product_ID WHERE pv.Variant_ID = ? LIMIT 1");
+                    $supLookup->execute([$variant_id]);
+                    $supId = (int) $supLookup->fetchColumn();
+                }
+                if ($supId > 0 && $qty > 0) {
+                    $conn->prepare("
+                        INSERT INTO supplier_inventory (Variant_ID, Supplier_ID, Quantity)
+                        VALUES (?, ?, ?)
+                        ON DUPLICATE KEY UPDATE Quantity = Quantity + VALUES(Quantity), Last_Updated = CURRENT_TIMESTAMP
+                    ")->execute([$variant_id, $supId, $qty]);
+                }
+
                 // Log adjustment activity
                 $transStmt = $conn->prepare("
                     INSERT INTO `activity` (Activity_Type, Activity_Number, Processed_By, Received_By, Reference_ID, Status, Notes)
@@ -171,13 +186,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'retur
             }
             // 2. DEFECTIVE CONDITION: Create RTV Record directly (Do NOT add back to inventory)
             else {
-                $supplierIdStmt = $conn->prepare("
-                    SELECT po.Supplier_ID FROM purchase_orders po
-                    WHERE po.Variant_ID = ? AND po.Status = 'RECEIVED'
-                    ORDER BY po.Received_Date DESC LIMIT 1
-                ");
-                $supplierIdStmt->execute([$variant_id]);
-                $supplier_id = (int) ($supplierIdStmt->fetchColumn() ?: 1);
+                // Determine supplier: prefer Supplier_ID tracked on the sale item (from FIFO)
+                $supplier_id = !empty($item['Supplier_ID']) ? (int) $item['Supplier_ID'] : 0;
+                if (!$supplier_id) {
+                    $supplierIdStmt = $conn->prepare("
+                        SELECT po.Supplier_ID FROM purchase_orders po
+                        WHERE po.Variant_ID = ? AND po.Status = 'RECEIVED'
+                        ORDER BY po.Received_Date DESC LIMIT 1
+                    ");
+                    $supplierIdStmt->execute([$variant_id]);
+                    $supplier_id = (int) ($supplierIdStmt->fetchColumn() ?: 1);
+                }
 
                 $rtvStatus = ($Role === 'ADMIN') ? 'RETURNED' : 'PENDING';
 
@@ -280,7 +299,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'void_
         $conn->beginTransaction();
 
         // Fetch the sale
-       $saleStmt = $conn->prepare("SELECT * FROM sales WHERE Sale_ID = ? AND Status IN ('COMPLETED','PENDING','DELIVERED') LIMIT 1");
+        $saleStmt = $conn->prepare("SELECT * FROM sales WHERE Sale_ID = ? AND Status IN ('COMPLETED','PENDING','DELIVERED') LIMIT 1");
         $saleStmt->execute([$sale_id]);
         $sale = $saleStmt->fetch(PDO::FETCH_ASSOC);
 
@@ -313,6 +332,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'void_
         foreach ($voidItems as $it) {
             $conn->prepare("UPDATE inventory SET Quantity_In_Stock = Quantity_In_Stock + ? WHERE Variant_ID = ?")
                 ->execute([$it['Quantity'], $it['Variant_ID']]);
+
+            // ── Also restore to supplier_inventory ──
+            $vQty = (int) $it['Quantity'];
+            $vVarId = (int) $it['Variant_ID'];
+            $supLookup = $conn->prepare("SELECT p.Supplier_ID FROM products p JOIN product_variants pv ON p.Product_ID = pv.Product_ID WHERE pv.Variant_ID = ? LIMIT 1");
+            $supLookup->execute([$vVarId]);
+            $supId = (int) $supLookup->fetchColumn();
+            if ($supId > 0 && $vQty > 0) {
+                $conn->prepare("
+                    INSERT INTO supplier_inventory (Variant_ID, Supplier_ID, Quantity)
+                    VALUES (?, ?, ?)
+                    ON DUPLICATE KEY UPDATE Quantity = Quantity + VALUES(Quantity), Last_Updated = CURRENT_TIMESTAMP
+                ")->execute([$vVarId, $supId, $vQty]);
+            }
         }
 
         // ── Log void transaction (VOID type, VOID- prefix) ──
@@ -355,9 +388,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['ajax_items'])) {
     }
 
     $stmt = $conn->prepare("
-        SELECT si.Item_ID, si.Quantity, si.Price, si.Subtotal, si.Status AS Item_Status,
+        SELECT si.Item_ID, si.Quantity, si.Price, si.Subtotal, si.Status AS Item_Status, si.Supplier_ID,
                p.Product_Name, p.Brand, p.Cost_Price, p.Image_Path,
                pv.SKU, sz.Size, sz.Size_Unit, col.Color_Name, cat.Category_Name,
+               sup.Supplier_Name,
                s.Sale_ID, s.Transaction_Number, s.Sale_Date, s.Status AS Sale_Status,
                s.Total AS Sale_Total, s.Subtotal AS Sale_Subtotal,
                s.Discount_Amount AS Sale_Discount, s.Promo_Discount AS Sale_Promo_Discount,
@@ -370,6 +404,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['ajax_items'])) {
         LEFT JOIN category cat ON p.Category_ID = cat.Category_ID
         LEFT JOIN sizes sz ON pv.Size_ID = sz.Size_ID
         LEFT JOIN colors col ON pv.Color_ID = col.Color_ID
+        LEFT JOIN supplier sup ON si.Supplier_ID = sup.Supplier_ID
         WHERE si.Sale_ID = ?
         ORDER BY si.Item_ID ASC
     ");
@@ -480,7 +515,7 @@ $dateFrom = $_GET['date_from'] ?? '';
 $dateTo = $_GET['date_to'] ?? '';
 $statusFilt = $_GET['status'] ?? 'all';
 $page = max(1, (int) ($_GET['page'] ?? 1));
-$perPage = 20;
+$perPage = 10;
 $offset = ($page - 1) * $perPage;
 
 // Build WHERE (against the sales table directly)
@@ -513,7 +548,9 @@ if ($statusFilt === 'EXCHANGED') {
 } elseif ($statusFilt === 'COMPLETED') {
     $where[] = "s.Status IN ('COMPLETED','DELIVERED')";
 } elseif ($statusFilt === 'VOIDED') {
-    $where[] = "s.Status IN ('VOIDED','CANCELLED')";
+    $where[] = "s.Status = 'VOIDED'";
+} elseif ($statusFilt === 'CANCELLED' || $statusFilt === 'CANCELED') {
+    $where[] = "s.Status IN ('CANCELLED', 'CANCELED')";
 } elseif ($statusFilt !== 'all') {
     $where[] = "s.Status = :status";
     $params[':status'] = $statusFilt;
@@ -552,6 +589,10 @@ try {
     $countStmt->execute($params);
     $totalRecords = (int) $countStmt->fetchColumn();
     $totalPages = max(1, (int) ceil($totalRecords / $perPage));
+    if ($page > $totalPages && $totalPages > 0) {
+        $page = $totalPages;
+        $offset = ($page - 1) * $perPage;
+    }
 
     // ── Conditional SQL fragment: only add SOLD items when NOT viewing the EXCHANGED tab ──
     $exchangeSoldAddon = ($statusFilt !== 'EXCHANGED')
@@ -578,7 +619,7 @@ try {
             s.Amount_Paid,
             s.Change_Amount,
             s.Reference_Number,
-            COALESCE(CONCAT(h.First_Name, ' ', h.Last_Name), 'Unassigned') AS Handled_By,
+            COALESCE(MAX(CONCAT(h.First_Name, ' ', h.Last_Name)), 'Unassigned') AS Handled_By,
             CASE
     WHEN s.Status = 'EXCHANGED' THEN COALESCE((
         SELECT SUM(ad.Unit_Price * ad.Quantity)
@@ -600,7 +641,7 @@ try {
     ), 0)
     ELSE s.Total
 END AS Display_Total,
-            COALESCE(c.FB_Name, CONCAT(c.First_Name, ' ', c.Last_Name), 'Walk-in') AS Customer_Name,
+            COALESCE(MAX(c.FB_Name), MAX(CONCAT(c.First_Name, ' ', c.Last_Name)), 'Walk-in') AS Customer_Name,
             COUNT(si.Item_ID)            AS Item_Count,
             SUM(si.Quantity)             AS Total_Qty,
             GROUP_CONCAT(DISTINCT si.Status ORDER BY si.Status SEPARATOR ',') AS Item_Statuses
@@ -609,7 +650,7 @@ END AS Display_Total,
         LEFT JOIN users h      ON COALESCE(s.Handled_By, s.User_ID) = h.User_ID
         LEFT JOIN sales_item si ON si.Sale_ID     = s.Sale_ID
         WHERE $whereSQL
-        GROUP BY s.Sale_ID
+        GROUP BY s.Sale_ID, h.User_ID, c.Customer_ID
         ORDER BY s.Sale_Date DESC
         LIMIT $perPage OFFSET $offset
     ");
@@ -727,277 +768,122 @@ try {
     <link rel="stylesheet" href="style.css">
     <style>
         /* ══════════════════════════════════════
-           STAT CARDS
+           STAT CARDS  (matches purchase_orders.php)
         ══════════════════════════════════════ */
         .sales-stats-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
             gap: 12px;
             margin-bottom: 16px;
-        }
-
-        .sales-stat-card {
-            background: var(--bg-card);
-            border: 1px solid var(--border-color);
-            border-radius: 8px;
-            padding: 10px 12px;
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            box-shadow: var(--shadow-sm);
-            transition: all 0.2s ease;
-            position: relative;
-            overflow: hidden;
-        }
-
-        .sales-stat-card:hover {
-            transform: translateY(-1px);
-            border-color: var(--accent-primary);
-            box-shadow: var(--shadow-lg);
-        }
-
-        .sales-stat-card::before {
-            content: '';
-            position: absolute;
-            inset: 0 auto 0 0;
-            width: 3px;
-            background: var(--accent-primary);
-        }
-
-        .stat-icon {
-            width: 34px;
-            height: 34px;
-            border-radius: 7px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 0.95rem;
-            flex-shrink: 0;
-        }
-
-        .stat-icon.blue {
-            background: rgba(52, 152, 219, 0.15);
-            color: 'red';
-        }
-
-        .stat-icon.green {
-           background: rgba(231, 76, 60, 0.15);
-            color: 'red';
-        }
-
-        .stat-icon.orange {
-            background: rgba(230, 126, 34, 0.15);
-            color: #e67e22;
-        }
-
-        .stat-icon.red {
-            background: rgba(231, 76, 60, 0.15);
-            color: #e74c3c;
-        }
-
-        .stat-text-value {
-            font-size: 1.2rem;
-            font-weight: 700;
-            color: var(--text-primary);
-            line-height: 1.1;
-        }
-
-        .stat-text-label {
-            font-size: 10px;
-            font-weight: 600;
-            color: var(--text-secondary);
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-            margin-top: 2px;
         }
 
         /* ══════════════════════════════════════
            FILTERS — STATUS TABS + SEARCH ROW
         ══════════════════════════════════════ */
 
-        /* --- top row: compact status tabs --- */
-        .status-tabs {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 4px;
-            margin-bottom: 10px;
+        .sales-filter-tabs {
+            margin-bottom: 14px;
         }
 
-        .status-tab {
+        .sales-status-tab {
             display: inline-flex;
             align-items: center;
             gap: 5px;
-            padding: 5px 10px;
-            border-radius: 5px;
-            border: 1px solid var(--border-color);
-            background: var(--bg-card);
+            white-space: nowrap;
+        }
+
+        .sales-status-tab .tab-count {
+            padding: 1px 6px;
+            border-radius: 10px;
+            background: rgba(0, 0, 0, 0.08);
+            font-size: 11px;
+            font-weight: 600;
+        }
+
+        .sales-status-tab.active .tab-count {
+            background: rgba(255, 255, 255, 0.2);
+        }
+
+        .sales-filter-container {
+            margin: 0 0 12px;
+        }
+
+        .sales-filters-left {
+            display: flex;
+            align-items: flex-end;
+            gap: 10px;
+            flex: 1;
+            min-width: 0;
+        }
+
+        .sales-filters-left .filter-group {
+            min-width: 190px;
+        }
+
+        .sales-search-group {
+            flex: 1 1 260px;
+        }
+
+        .sales-date-group {
+            flex: 0 1 390px;
+        }
+
+        .sales-date-controls {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+        }
+
+        .sales-date-controls span {
+            flex: 0 0 auto;
             color: var(--text-secondary);
             font-size: 12px;
-            font-weight: 600;
-            cursor: pointer;
-            text-decoration: none;
-            transition: all 0.18s ease;
-            white-space: nowrap;
-            user-select: none;
         }
 
-        .status-tab:hover {
-            border-color: rgba(231, 76, 60, 0.5);
-            color: #e74c3c;
-            background: rgba(231, 76, 60, 0.05);
+        .sales-date-controls input[type="date"] {
+            flex: 1 1 130px;
+            min-width: 0;
         }
 
-        .status-tab.active {
-            border-color: var(--accent-primary);
-            color: #fff;
-        }
-
-        .status-tab .tab-count {
-            background: rgba(255, 255, 255, 0.22);
-            padding: 1px 7px;
-            border-radius: 20px;
-            font-size: 0.72rem;
-            font-weight: 800;
-        }
-
-        .status-tab:not(.active) .tab-count {
-            background: rgba(255, 255, 255, 0.06);
-            color: var(--text-secondary);
-        }
-
-        /* Keep active states compact and consistent with module status colors. */
-        .tab-all.active {
-            background: #c11b17;
-        }
-
-        .tab-completed.active {
-            background: #27ae60;
-        }
-
-        .tab-pending.active {
-            background: #f1c40f;
-            color: #1a1a1a;
-        }
-
-        .tab-pending.active .tab-count {
-            background: rgba(0, 0, 0, 0.15);
-            color: #1a1a1a;
-        }
-
-        .tab-returned.active {
-            background: #e67e22;
-        }
-
-        .tab-exchanged.active {
-            background: #8e44ad;
-        }
-
-        .tab-voided.active {
-            background: #636e72;
-        }
-
-        /* --- bottom row: search + date row --- */
-        .sales-filter-row {
+        .sales-filter-action {
             display: flex;
-            flex-wrap: wrap;
-            gap: 10px;
-            align-items: flex-end;
-            margin-bottom: 16px;
-        }
-
-        .sales-filter-row .sfr-search {
-            flex: 1 1 220px;
-            position: relative;
-        }
-
-        .sales-filter-row .sfr-search i {
-            position: absolute;
-            left: 12px;
-            top: 50%;
-            transform: translateY(-50%);
-            color: var(--text-secondary);
-            pointer-events: none;
-            font-size: 0.85rem;
-        }
-
-        .sales-filter-row .sfr-search input {
-            width: 100%;
-            box-sizing: border-box;
-            padding: 9px 12px 9px 34px;
-            border-radius: 9px;
-            border: 1.5px solid var(--border-color);
-            background: var(--bg-primary);
-            color: var(--text-primary);
-            font-size: 0.88rem;
-            transition: border-color 0.2s;
-        }
-
-        .sales-filter-row .sfr-search input:focus {
-            outline: none;
-            border-color: #e74c3c;
-            box-shadow: 0 0 0 3px rgba(231, 76, 60, 0.12);
-        }
-
-        .sfr-date {
-            display: flex;
-            align-items: center;
             gap: 8px;
-            flex-wrap: wrap;
+            flex: 0 0 auto;
+            align-items: flex-end;
         }
 
-        .sfr-date label {
-            font-size: 0.72rem;
-            font-weight: 700;
-            color: var(--text-secondary);
-            text-transform: uppercase;
-            letter-spacing: 0.04em;
+        .sales-filter-action .btn {
+            min-height: 32px;
             white-space: nowrap;
         }
 
-        .sfr-date input[type=date] {
-            padding: 8px 10px;
-            border-radius: 8px;
-            border: 1.5px solid var(--border-color);
-            background: var(--bg-primary);
-            color: var(--text-primary);
-            font-size: 0.85rem;
-            height: 38px;
-            cursor: pointer;
-            transition: border-color 0.2s;
-        }
+        @media (max-width: 768px) {
+            .sales-filter-container {
+                align-items: stretch;
+            }
 
-        .sfr-date input[type=date]:focus {
-            outline: none;
-            border-color: #e74c3c;
-        }
+            .sales-filters-left {
+                flex-direction: column;
+                align-items: stretch;
+                width: 100%;
+            }
 
-        .sfr-date .sfr-sep {
-            color: var(--text-secondary);
-            font-size: 0.8rem;
-            font-weight: 700;
-        }
+            .sales-filters-left .filter-group,
+            .sales-search-group,
+            .sales-date-group {
+                width: 100%;
+                min-width: 0;
+                flex: 1 1 auto;
+            }
 
-        .sfr-clear-btn {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            padding: 8px 14px;
-            border-radius: 8px;
-            border: 1.5px solid var(--border-color);
-            background: transparent;
-            color: var(--text-secondary);
-            font-size: 0.82rem;
-            font-weight: 700;
-            cursor: pointer;
-            text-decoration: none;
-            transition: all 0.18s;
-            white-space: nowrap;
-        }
+            .sales-filter-action {
+                width: 100%;
+                flex-direction: column;
+            }
 
-        .sfr-clear-btn:hover {
-            border-color: #e74c3c;
-            color: #e74c3c;
-            background: rgba(231, 76, 60, 0.06);
+            .sales-filter-action .btn {
+                width: 100%;
+            }
         }
 
         /* active filter bar indicator */
@@ -1006,13 +892,23 @@ try {
             align-items: center;
             gap: 8px;
             padding: 8px 14px;
-            background: rgba(231, 76, 60, 0.08);
-            border: 1px solid rgba(231, 76, 60, 0.2);
+            background: rgba(100, 116, 139, 0.1);
+            border: 1px solid rgba(100, 116, 139, 0.28);
             border-radius: 8px;
             font-size: 0.82rem;
-            color: #e74c3c;
+            color: #475569;
             font-weight: 600;
             margin-bottom: 8px;
+        }
+
+        [data-theme='dark'] .filter-active-bar {
+            background: rgba(148, 163, 184, 0.12);
+            border-color: rgba(148, 163, 184, 0.28);
+            color: #cbd5e1;
+        }
+
+        [data-theme='dark'] .filter-active-bar a {
+            color: #f87171 !important;
         }
 
         .filter-active-bar.show {
@@ -1058,7 +954,7 @@ try {
         .sales-table-wrap table {
             width: 100%;
             border-collapse: collapse;
-            font-size: 0.875rem;
+            table-layout: auto;
         }
 
         .sales-table-wrap thead th {
@@ -1066,13 +962,13 @@ try {
             top: 0;
             z-index: 10;
             background: var(--bg-card);
-            padding: 12px 16px;
+            padding: 5px 6px;
             text-align: left;
-            font-size: 0.72rem;
+            font-size: 0.7rem;
             font-weight: 700;
             color: var(--text-secondary);
             text-transform: uppercase;
-            letter-spacing: 0.05em;
+            letter-spacing: 0.03em;
             white-space: nowrap;
             border-bottom: 1px solid var(--border-color);
         }
@@ -1081,14 +977,15 @@ try {
             border-bottom: 1px solid var(--border-color);
             transition: background 0.15s;
             cursor: pointer;
+            background: transparent !important;
         }
 
         .sales-table-wrap tbody tr.sale-row:hover {
-            background: rgba(255, 255, 255, 0.035);
+            background: transparent !important;
         }
 
         .sales-table-wrap tbody tr.sale-row.expanded {
-            background: rgba(52, 152, 219, 0.05);
+            background: transparent !important;
         }
 
         .sales-table-wrap tbody tr.sale-row:last-child {
@@ -1096,9 +993,17 @@ try {
         }
 
         .sales-table-wrap td {
-            padding: 13px 16px;
+            padding: 7px 5px;
+            font-size: 12px;
+            line-height: 1.15;
             color: var(--text-primary);
             vertical-align: middle;
+        }
+
+        #salesTable > thead > tr > th,
+        #salesTable > tbody > tr > td {
+            padding-top: 24px;
+            padding-bottom: 24px;
         }
 
         /* ── Expand caret ── */
@@ -1116,7 +1021,7 @@ try {
         /* ── Transaction number ── */
         .txn-number {
             font-family: 'Courier New', monospace;
-            font-size: 0.82rem;
+            font-size: 0.92rem;
             font-weight: 700;
             color: var(--text-primary);
             display: flex;
@@ -1125,13 +1030,13 @@ try {
         }
 
         .txn-date {
-            font-size: 0.73rem;
+            font-size: 0.78rem;
             color: var(--text-secondary);
             margin-top: 2px;
         }
 
         .txn-badge-exchange {
-            font-size: 0.62rem;
+            font-size: 0.68rem;
             font-weight: 800;
             background: rgba(155, 89, 182, 0.15);
             color: #9b59b6;
@@ -1165,9 +1070,9 @@ try {
             display: inline-flex;
             align-items: center;
             gap: 4px;
-            padding: 4px 10px;
-            border-radius: 20px;
-            font-size: 0.7rem;
+            padding: 0;
+            background: transparent !important;
+            font-size: 0.86rem;
             font-weight: 800;
             text-transform: uppercase;
             letter-spacing: 0.04em;
@@ -1175,63 +1080,68 @@ try {
         }
 
         .sb-completed {
-            background: rgba(46, 204, 113, 0.15);
+            background: transparent !important;
             color: #2ecc71;
         }
 
         .sb-exchanged {
-            background: rgba(155, 89, 182, 0.18);
+            background: transparent !important;
             color: #9b59b6;
         }
 
         .sb-returned {
-            background: rgba(230, 126, 34, 0.18);
+            background: transparent !important;
             color: #e67e22;
         }
 
         .sb-refunded {
-            background: rgba(231, 76, 60, 0.15);
+            background: transparent !important;
             color: #e74c3c;
         }
 
         .sb-voided {
-            background: rgba(127, 140, 141, 0.15);
+            background: transparent !important;
             color: #95a5a6;
         }
 
         .sb-cancelled {
-            background: rgba(192, 57, 43, 0.12);
+            background: transparent !important;
             color: #c0392b;
         }
 
         .sb-delivered {
-            background: rgba(52, 152, 219, 0.15);
+            background: transparent !important;
             color: #3498db;
         }
 
         .sb-pending {
-            background: rgba(241, 196, 15, 0.15);
+            background: transparent !important;
             color: #f1c40f;
         }
 
         .sb-preparing {
-            background: rgba(230, 126, 34, 0.15);
+            background: transparent !important;
             color: #e67e22;
         }
 
         .sb-out_for_delivery {
-            background: rgba(52, 152, 219, 0.12);
+            background: transparent !important;
             color: #2980b9;
         }
 
         .sb-confirmed {
-            background: rgba(155, 89, 182, 0.15);
+            background: transparent !important;
             color: #9b59b6;
         }
 
         .sb-awaiting_rider {
-            background: rgba(241, 196, 15, 0.12);
+            background: transparent !important;
             color: #d4ac0d;
+        }
+
+        .sb-ready_for_pickup {
+            background: transparent !important;
+            color: #1abc9c;
         }
 
         /* ══════════════════════════════════════
@@ -1241,30 +1151,72 @@ try {
             display: inline-flex;
             align-items: center;
             gap: 4px;
-            padding: 3px 8px;
-            border-radius: 5px;
-            font-size: 0.72rem;
+            padding: 3px 10px;
+            border-radius: 20px;
+            font-size: 0.8rem;
             font-weight: 700;
         }
 
         .pay-cash {
-            background: rgba(46, 204, 113, 0.1);
-            color: #2ecc71;
+            background: #dcfce7;
+            color: #15803d;
+            border: 1px solid #86efac;
         }
 
         .pay-gcash {
-            background: rgba(52, 152, 219, 0.1);
-            color: #3498db;
+            background: #dbeafe;
+            color: #1d4ed8;
+            border: 1px solid #93c5fd;
+        }
+
+        .pay-maya,
+        .pay-paymaya {
+            background: #ccfbf1;
+            color: #0f766e;
+            border: 1px solid #5eead4;
+        }
+
+        [data-theme='dark'] .pay-cash {
+            background: rgba(34, 197, 94, 0.15);
+            color: #4ade80;
+            border: 1px solid rgba(34, 197, 94, 0.35);
+        }
+
+        [data-theme='dark'] .pay-gcash {
+            background: rgba(52, 152, 219, 0.15);
+            color: #60a5fa;
+            border: 1px solid rgba(52, 152, 219, 0.35);
+        }
+
+        [data-theme='dark'] .pay-maya,
+        [data-theme='dark'] .pay-paymaya {
+            background: rgba(0, 200, 151, 0.18);
+            color: #00e6a8;
+            border: 1px solid rgba(0, 200, 151, 0.35);
         }
 
         .pay-bank {
-            background: rgba(155, 89, 182, 0.1);
-            color: #9b59b6;
+            background: #f3e8ff;
+            color: #7e22ce;
+            border: 1px solid #d8b4fe;
+        }
+
+        [data-theme='dark'] .pay-bank {
+            background: rgba(155, 89, 182, 0.15);
+            color: #c084fc;
+            border: 1px solid rgba(155, 89, 182, 0.35);
         }
 
         .pay-online {
-            background: rgba(241, 196, 15, 0.1);
-            color: #d4ac0d;
+            background: #fef3c7;
+            color: #b45309;
+            border: 1px solid #fde68a;
+        }
+
+        [data-theme='dark'] .pay-online {
+            background: rgba(245, 158, 11, 0.15);
+            color: #fcd34d;
+            border: 1px solid rgba(245, 158, 11, 0.35);
         }
 
         /* ══════════════════════════════════════
@@ -1274,30 +1226,30 @@ try {
             display: inline-flex;
             align-items: center;
             gap: 4px;
-            padding: 3px 9px;
-            border-radius: 20px;
-            font-size: 0.68rem;
+            padding: 0;
+            background: transparent !important;
+            font-size: 0.72rem;
             font-weight: 700;
             text-transform: uppercase;
         }
 
         .ib-sold {
-            background: rgba(46, 204, 113, 0.12);
+            background: transparent !important;
             color: #2ecc71;
         }
 
         .ib-returned {
-            background: rgba(231, 76, 60, 0.12);
+            background: transparent !important;
             color: #e74c3c;
         }
 
         .ib-exchanged {
-            background: rgba(52, 152, 219, 0.12);
+            background: transparent !important;
             color: #3498db;
         }
 
         .ib-voided {
-            background: rgba(127, 140, 141, 0.12);
+            background: transparent !important;
             color: #95a5a6;
         }
 
@@ -1314,7 +1266,7 @@ try {
 
         .items-expand-cell {
             padding: 0 !important;
-            background: rgba(0, 0, 0, 0.12);
+            background: transparent !important;
         }
 
         .items-panel {
@@ -1405,8 +1357,8 @@ try {
             background: linear-gradient(135deg, #e74c3c, #c0392b);
             color: #fff;
             border: none;
-            padding: 7px 14px;
-            border-radius: 8px;
+            padding: 7px 16px;
+            border-radius: 20px;
             font-size: 0.8rem;
             font-weight: 700;
             cursor: pointer;
@@ -1430,8 +1382,8 @@ try {
         .btn-exchange-link {
             background: linear-gradient(135deg, #3498db, #2980b9);
             color: #fff;
-            padding: 7px 14px;
-            border-radius: 8px;
+            padding: 7px 16px;
+            border-radius: 20px;
             font-size: 0.8rem;
             font-weight: 700;
             display: inline-flex;
@@ -1447,11 +1399,11 @@ try {
         }
 
         .btn-void {
-            background: transparent;
-            color: #95a5a6;
-            border: 1px solid rgba(127, 140, 141, 0.3);
-            padding: 7px 14px;
-            border-radius: 8px;
+            background: #EEEEEE;
+            color: #b91c1c;
+            border: 1px solid #d4d4d8;
+            padding: 7px 16px;
+            border-radius: 20px;
             font-size: 0.8rem;
             font-weight: 700;
             cursor: pointer;
@@ -1462,9 +1414,10 @@ try {
         }
 
         .btn-void:hover {
-            background: rgba(231, 76, 60, 0.1);
-            color: #e74c3c;
-            border-color: #e74c3c;
+            background: #e0e0e0;
+            color: #dc2626;
+            border-color: #c4c4c8;
+            transform: translateY(-1px);
         }
 
         .items-loading {
@@ -1498,52 +1451,46 @@ try {
         /* ══════════════════════════════════════
            PAGINATION
         ══════════════════════════════════════ */
-        .pagination-bar {
+        .pagination {
             display: flex;
+            justify-content: center;
             align-items: center;
-            justify-content: space-between;
-            padding: 14px 18px;
-            border-top: 1px solid var(--border-color);
-            flex-wrap: wrap;
             gap: 10px;
+            margin-top: 30px;
+            padding: 20px 0;
         }
 
-        .pagination-info {
-            color: var(--text-secondary);
-            font-size: 0.85rem;
-        }
-
-        .pagination-links {
-            display: flex;
-            gap: 6px;
-        }
-
-        .pg-link {
+        .page-link {
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            min-width: 34px;
-            height: 34px;
+            min-width: 35px;
+            height: 35px;
             padding: 0 10px;
-            border-radius: 7px;
-            border: 1px solid var(--border-color);
             background: var(--bg-card);
+            border: 1px solid var(--border-color);
             color: var(--text-secondary);
             text-decoration: none;
-            font-size: 0.85rem;
-            font-weight: 600;
+            border-radius: 6px;
+            font-size: 0.9rem;
             transition: all 0.2s;
         }
 
-        .pg-link:hover {
+        .page-link:hover {
+            background: var(--bg-primary);
+            color: var(--text-primary);
             border-color: #e74c3c;
-            color: #e74c3c;
         }
 
-        .pg-link.active {
+        .page-link.active {
             background: #e74c3c;
             color: #fff;
             border-color: #e74c3c;
+        }
+
+        .page-info {
+            color: var(--text-secondary);
+            font-size: 0.9rem;
         }
 
         /* ══════════════════════════════════════
@@ -1747,19 +1694,53 @@ try {
     </style>
 </head>
 
-<body>
+<body class="sales-page">
     <?php include 'includes/sidebar.php'; ?>
 
     <div class="main-content">
         <!-- Page Header -->
         <div class="page-header">
-            <p class="date"><?php echo date('l, F j, Y'); ?></p>
-            <h1 class="page-title">Sales
-                Transactions</h1>
-            <div class="user-header-info">
+            <div class="header-left">
+                <form method="GET" action="sales.php" class="header-search-form">
+                    <?php if ($statusFilt !== 'all'): ?>
+                        <input type="hidden" name="status" value="<?php echo htmlspecialchars($statusFilt); ?>">
+                    <?php endif; ?>
+                    <?php if (!empty($dateFrom)): ?>
+                        <input type="hidden" name="date_from" value="<?php echo htmlspecialchars($dateFrom); ?>">
+                    <?php endif; ?>
+                    <?php if (!empty($dateTo)): ?>
+                        <input type="hidden" name="date_to" value="<?php echo htmlspecialchars($dateTo); ?>">
+                    <?php endif; ?>
+                    <div class="header-search-wrap">
+                        <svg class="header-search-icon" xmlns="http://www.w3.org/2000/svg" height="18px" viewBox="0 -960 960 960" width="18px" fill="currentColor"><path d="M784-120 532-372q-30 24-69 38t-83 14q-109 0-184.5-75.5T120-580q0-109 75.5-184.5T380-840q109 0 184.5 75.5T640-580q0 44-14 83t-38 69l252 252-56 56ZM380-400q75 0 127.5-52.5T560-580q0-75-52.5-127.5T380-760q-75 0-127.5 52.5T200-580q0 75 52.5 127.5T380-400Z"/></svg>
+                        <input type="text" name="search" class="header-search-input" placeholder="Search transaction # or staff..." value="<?php echo htmlspecialchars($search); ?>">
+                        <?php if (!empty($search)): ?>
+                            <a href="sales.php<?php
+                                $p = [];
+                                if ($statusFilt !== 'all') $p['status'] = $statusFilt;
+                                if (!empty($dateFrom)) $p['date_from'] = $dateFrom;
+                                if (!empty($dateTo)) $p['date_to'] = $dateTo;
+                                echo !empty($p) ? '?' . http_build_query($p) : '';
+                            ?>" class="header-search-clear" title="Clear search">
+                                <svg xmlns="http://www.w3.org/2000/svg" height="16px" viewBox="0 -960 960 960" width="16px" fill="currentColor"><path d="m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z"/></svg>
+                            </a>
+                        <?php endif; ?>
+                    </div>
+                </form>
+            </div>
+            <h1 class="page-title">Sales Transactions</h1>
+            <div class="header-right">
                 <?php include 'includes/notif_bell.php'; ?>
-                <span class="user-name"><?php echo htmlspecialchars($First_Name . ' ' . $Last_Name); ?></span>
-                <span class="role-badge <?php echo strtolower($Role); ?>"><?php echo $Role; ?></span>
+                <div class="user-profile-section user-header-info">
+                    <?php include 'includes/theme_toggle.php'; ?>
+                    <div class="user-profile-details">
+                        <span class="user-role <?php echo strtolower(str_replace(' ', '_', $Role)); ?>"><?php echo htmlspecialchars(str_replace('_', ' ', $Role)); ?></span>
+                        <span class="user-name"><?php echo htmlspecialchars($First_Name . ' ' . $Last_Name); ?></span>
+                    </div>
+                    <div class="user-avatar-circle <?php echo strtolower(str_replace(' ', '_', $Role)); ?>">
+                        <i class="fas fa-user"></i>
+                    </div>
+                </div>
             </div>
         </div>
 
@@ -1769,37 +1750,32 @@ try {
         <?php endif; ?>
 
         <!-- ── Stats ── -->
-        <div class="sales-stats-grid">
-            <div class="sales-stat-card">
-                <div class="stat-icon red"><i class="fas fa-shopping-bag"></i></div>
-                <div>
-                    <div class="stat-text-value"><?php echo number_format($stats['total_sales']); ?></div>
-                    <div class="stat-text-label">Total Transactions</div>
-                </div>
+        <div class="stats-grid sales-stats-grid">
+            <div class="stat-box completed">
+                <div class="number"><?php echo number_format($stats['total_sales']); ?></div>
+                <h3>Total Transactions</h3>
             </div>
-            <div class="sales-stat-card">
-                <div class="stat-icon green"><i class="fas fa-peso-sign"></i></div>
-                <div>
-                    <div class="stat-text-value">₱<?php echo number_format($stats['total_revenue'], 0); ?></div>
-                    <div class="stat-text-label"><?php
-                    if ($statusFilt === 'EXCHANGED')
-                        echo 'Total Exchange';
-                    elseif ($statusFilt === 'RETURNED')
-                        echo 'Total Returned';
-                    elseif ($statusFilt === 'PENDING')
-                        echo 'Total Pending';
-                    else
-                        echo 'Total Sales';
-                    ?></div>
-                </div>
+            <div class="stat-box approved">
+                <div class="number"><?php echo number_format($tabCounts['total_completed'] ?? 0); ?></div>
+                <h3>Completed</h3>
             </div>
-            <!-- <div class="sales-stat-card">
-            <div class="stat-icon red"><i class="fas fa-check-circle"></i></div>
-            <div>
-                <div class="stat-text-value"><?php echo number_format($stats['completed_count']); ?></div>
-                <div class="stat-text-label">Completed Sales</div>
+            <div class="stat-box pending">
+                <div class="number"><?php echo number_format($tabCounts['total_pending'] ?? 0); ?></div>
+                <h3>Pending</h3>
             </div>
-        </div> -->
+            <div class="stat-box value">
+                <div class="number">₱<?php echo number_format($stats['total_revenue'], 2); ?></div>
+                <h3><?php
+                if ($statusFilt === 'EXCHANGED')
+                    echo 'Total Exchange Value';
+                elseif ($statusFilt === 'RETURNED')
+                    echo 'Total Returned Value';
+                elseif ($statusFilt === 'PENDING')
+                    echo 'Total Pending Value';
+                else
+                    echo 'Total Sales Revenue';
+                ?></h3>
+            </div>
         </div>
 
         <!-- ── Filters ── -->
@@ -1834,61 +1810,52 @@ try {
                     ?>
                 </span>
                 <a href="sales.php"
-                    style="margin-left:auto;color:#e74c3c;font-size:0.78rem;text-decoration:none;font-weight:700;">
+                    style="margin-left:auto;color:var(--accent-primary);font-size:0.78rem;text-decoration:none;font-weight:700;">
                     <i class="fas fa-times"></i> Clear all
                 </a>
             </div>
 
-            <!-- Status tab pills -->
-            <div class="status-tabs">
-                <?php
-                $tabs = [
-                    ['val' => 'all', 'label' => 'All', 'cls' => 'tab-all', 'cnt' => $tabCounts['total_all'], 'icon' => 'fa-list'],
-                    ['val' => 'COMPLETED', 'label' => 'Completed', 'cls' => 'tab-completed', 'cnt' => $tabCounts['total_completed'], 'icon' => 'fa-clock'],
-                    ['val' => 'PENDING', 'label' => 'Pending', 'cls' => 'tab-pending', 'cnt' => $tabCounts['total_pending'], 'icon' => 'fa-clock'],
-                    ['val' => 'RETURNED', 'label' => 'Returned', 'cls' => 'tab-returned', 'cnt' => $tabCounts['total_returned'], 'icon' => 'fa-undo'],
-                    ['val' => 'EXCHANGED', 'label' => 'Exchanged', 'cls' => 'tab-exchanged', 'cnt' => $tabCounts['total_exchanged'], 'icon' => 'fa-exchange-alt'],
-                    ['val' => 'VOIDED', 'label' => 'Voided & Cancelled', 'cls' => 'tab-voided', 'cnt' => $tabCounts['total_voided'], 'icon' => 'fa-ban'],
-                ];
-                foreach ($tabs as $tab):
-                    $isActive = $statusFilt === $tab['val'];
-                    ?>
-                    <button type="button"
-                        class="status-tab <?php echo $tab['cls']; ?> <?php echo $isActive ? 'active' : ''; ?>"
-                        onclick="setStatusTab('<?php echo $tab['val']; ?>')" title="Filter by <?php echo $tab['label']; ?>">
-                        <i class="fas <?php echo $tab['icon']; ?>"></i>
-                        <?php echo $tab['label']; ?>
-                        <span class="tab-count"><?php echo number_format($tab['cnt']); ?></span>
+            <!-- Date Filter Toolbar -->
+            <?php if (!empty($search)): ?>
+                <input type="hidden" name="search" value="<?php echo htmlspecialchars($search); ?>">
+            <?php endif; ?>
+            <div class="user-toolbar" style="margin: 8px 0 14px 0;">
+                <div class="user-filter-controls">
+                    <div class="user-filter-group">
+                        <label for="filter-status"><i class="fas fa-filter"></i> Status</label>
+                        <select id="filter-status" name="status" onchange="this.form.submit()">
+                            <option value="all" <?php echo $statusFilt === 'all' ? 'selected' : ''; ?>>All Status</option>
+                            <option value="COMPLETED" <?php echo $statusFilt === 'COMPLETED' ? 'selected' : ''; ?>>Completed</option>
+                            <option value="PENDING" <?php echo $statusFilt === 'PENDING' ? 'selected' : ''; ?>>Pending</option>
+                            <option value="RETURNED" <?php echo $statusFilt === 'RETURNED' ? 'selected' : ''; ?>>Returned</option>
+                            <option value="EXCHANGED" <?php echo $statusFilt === 'EXCHANGED' ? 'selected' : ''; ?>>Exchanged</option>
+                            <option value="VOIDED" <?php echo $statusFilt === 'VOIDED' ? 'selected' : ''; ?>>Voided</option>
+                            <option value="CANCELLED" <?php echo ($statusFilt === 'CANCELLED' || $statusFilt === 'CANCELED') ? 'selected' : ''; ?>>Canceled</option>
+                        </select>
+                    </div>
+                    <div class="user-filter-group">
+                        <label><i class="fas fa-calendar-alt"></i> Date Range</label>
+                        <div class="sales-date-controls" style="display: inline-flex; align-items: center; gap: 6px;">
+                            <span style="font-size: 11px; color: var(--text-secondary);">From</span>
+                            <input type="date" name="date_from" id="dateFrom"
+                                value="<?php echo htmlspecialchars($dateFrom); ?>" max="<?php echo date('Y-m-d'); ?>"
+                                aria-label="Date from" style="background: transparent; border: none; outline: none; font-size: 11px; color: inherit; font-family: inherit;">
+                            <span style="font-size: 11px; color: var(--text-secondary);">To</span>
+                            <input type="date" name="date_to" id="dateTo"
+                                value="<?php echo htmlspecialchars($dateTo); ?>"
+                                min="<?php echo htmlspecialchars($dateFrom); ?>" max="<?php echo date('Y-m-d'); ?>"
+                                aria-label="Date to" style="background: transparent; border: none; outline: none; font-size: 11px; color: inherit; font-family: inherit;">
+                        </div>
+                    </div>
+                    <button type="submit" class="btn btn-primary" title="Apply date filters" style="height: 32px; padding: 0 14px; font-size: 12px; border-radius: 20px; display: inline-flex; align-items: center; gap: 6px;">
+                        <i class="fas fa-filter"></i> Apply Date
                     </button>
-                <?php endforeach; ?>
-            </div>
-
-            <!-- Search + Date row -->
-            <div class="sales-filter-row">
-                <!-- Search -->
-                <div class="sfr-search">
-                    <i class="fas fa-search"></i>
-                    <input type="text" name="search" id="searchInput" placeholder="Search transaction # or customer…"
-                        value="<?php echo htmlspecialchars($search); ?>" autocomplete="off">
+                    <?php if ($hasActiveFilter): ?>
+                        <a href="sales.php" class="btn btn-secondary" title="Clear all filters" style="height: 32px; padding: 0 12px; font-size: 12px; border-radius: 20px; display: inline-flex; align-items: center; gap: 6px;">
+                            <i class="fas fa-times-circle"></i> Clear
+                        </a>
+                    <?php endif; ?>
                 </div>
-
-                <!-- Date range -->
-                <div class="sfr-date">
-                    <label>From</label>
-                    <input type="date" name="date_from" id="dateFrom" value="<?php echo htmlspecialchars($dateFrom); ?>"
-                        max="<?php echo date('Y-m-d'); ?>">
-                    <span class="sfr-sep">→</span>
-                    <label>To</label>
-                    <input type="date" name="date_to" id="dateTo" value="<?php echo htmlspecialchars($dateTo); ?>"
-                        max="<?php echo date('Y-m-d'); ?>">
-                </div>
-
-                <!-- Clear -->
-                <?php if ($hasActiveFilter): ?>
-                    <a href="sales.php" class="sfr-clear-btn" title="Clear all filters">
-                        <i class="fas fa-times-circle"></i> Clear
-                    </a>
-                <?php endif; ?>
             </div>
         </form>
 
@@ -1962,29 +1929,35 @@ try {
                                     <td>
                                         <?php if ($isOnline): ?>
                                             <div style="display:inline-flex;flex-direction:column;gap:2px;">
-                                                <span class="pay-badge pay-online" style="width:fit-content;"><i class="fas fa-globe"></i> Online Order</span>
-                                                <?php $custName = trim($row['Customer_Name'] ?? ''); if ($custName && $custName !== 'Walk-in'): ?>
-                                                    <div style="font-size:0.75rem;color:var(--text-secondary);margin-top:2px;"><i class="fas fa-user" style="font-size:0.68rem;margin-right:3px;"></i><?php echo htmlspecialchars($custName); ?></div>
+                                                <span class="pay-badge pay-online" style="width:fit-content;"><i class=""></i>
+                                                    Online Order</span>
+                                                <?php $custName = trim($row['Customer_Name'] ?? '');
+                                                if ($custName && $custName !== 'Walk-in'): ?>
+                                                    <div style="font-size:0.85rem;color:var(--text-secondary);margin-top:2px;"><i
+                                                            class="fas fa-user"
+                                                            style="font-size:0.68rem;margin-right:3px;"></i><?php echo htmlspecialchars($custName); ?>
+                                                    </div>
                                                 <?php endif; ?>
                                             </div>
                                         <?php else: ?>
-                                            <span style="font-size:0.83rem;color:var(--text-secondary);"><i class="fas fa-store" style="margin-right:4px;opacity:0.6;"></i>Walk-in</span>
+                                            <span style="font-size:0.9rem;color:var(--text-secondary);"><i class=""
+                                                    style="margin-right:4px;opacity:0.6;"></i>Walk-in</span>
                                         <?php endif; ?>
                                     </td>
                                     <td>
                                         <span style="font-weight:700;"><?php echo $row['Item_Count']; ?></span>
-                                        <span style="color:var(--text-secondary);font-size:0.8rem;">
+                                        <span style="color:var(--text-secondary);font-size:0.88rem;">
                                             item<?php echo $row['Item_Count'] != 1 ? 's' : ''; ?></span>
                                         <span
-                                            style="color:var(--text-secondary);font-size:0.78rem;">&nbsp;(<?php echo $row['Total_Qty']; ?>
+                                            style="color:var(--text-secondary);font-size:0.86rem;">&nbsp;(<?php echo $row['Total_Qty']; ?>
                                             pcs)</span>
                                     </td>
                                     <td class="amount-cell">
-                                        <div style="font-size:0.92rem;font-weight:700;">
+                                        <div style="font-size:1rem;font-weight:700;">
                                             ₱<?php echo number_format($displayTotal, 2); ?></div>
                                         <?php if ($discountAmt > 0): ?>
                                             <div
-                                                style="font-size:0.70rem;color:var(--text-secondary);text-decoration:line-through;opacity:0.8;">
+                                                style="font-size:0.76rem;color:var(--text-secondary);text-decoration:line-through;opacity:0.8;">
                                                 ₱<?php echo number_format($row['Subtotal'], 2); ?>
                                             </div>
                                         <?php endif; ?>
@@ -1992,7 +1965,7 @@ try {
                                     <td>
                                         <?php if ($discountAmt > 0): ?>
                                             <span
-                                                style="color:#e74c3c;font-weight:700;background:rgba(231,76,60,0.12);padding:4px 9px;border-radius:6px;font-size:0.82rem;display:inline-flex;align-items:center;gap:4px;">
+                                                style="color:#e74c3c;font-weight:700;background:rgba(231,76,60,0.12);padding:4px 9px;border-radius:6px;font-size:0.88rem;display:inline-flex;align-items:center;gap:4px;">
                                                 <i class="fas fa-tag"></i> -₱<?php echo number_format($discountAmt, 2); ?>
                                             </span>
                                         <?php else: ?>
@@ -2002,70 +1975,72 @@ try {
 
                                     <td>
                                         <div style="display:inline-flex;flex-direction:column;gap:3px;">
-                                        <?php
-                                        $pm  = $row['Payment_Method'] ?? '';
-                                        $isOnline = ($row['is_Online'] === 'Yes');
-                                        $ref = trim($row['Reference_Number'] ?? '');
-                                        // Determine if ref is a file path (proof of payment image) or a plain ref number
-                                        $refIsFile = $ref !== '' && (
-                                            preg_match('/\.(jpg|jpeg|png|gif|webp|pdf)$/i', $ref) ||
-                                            str_contains($ref, 'uploads/') ||
-                                            str_contains($ref, 'proof') ||
-                                            str_contains($ref, '/')
-                                        );
-                                        $refUrl = $refIsFile ? ('/' . ltrim($ref, '/')) : null;
-                                        $pmUpper = strtoupper($pm);
-                                        $showRef = $ref !== '' && in_array($pmUpper, ['GCASH','PAYMAYA','MAYA','PAYMONGO']) ||
-                                                   ($isOnline && $ref !== '');
-                                        if ($pmUpper === 'CASH'): ?>
-                                            <span class="pay-badge pay-cash"><i class="fas fa-money-bill"></i> Cash</span>
-                                        <?php elseif ($pmUpper === 'GCASH'): ?>
-                                            <span class="pay-badge pay-gcash"><i class="fas fa-mobile-alt"></i> GCash</span>
-                                        <?php elseif (in_array($pmUpper, ['PAYMAYA','MAYA'])): ?>
-                                            <span class="pay-badge pay-gcash" style="background:linear-gradient(135deg,#00c897,#00a86b);"><i class="fas fa-mobile-alt"></i> Maya</span>
-                                        <?php elseif ($isOnline && $pm === ''): ?>
-                                            <span class="pay-badge pay-online"><i class="fas fa-globe"></i> Online</span>
-                                        <?php else: ?>
-                                            <span class="pay-badge pay-bank"><i class="fas fa-university"></i> <?php echo htmlspecialchars($pm ?: '—'); ?></span>
-                                        <?php endif; ?>
-                                        <?php if ($showRef): ?>
-                                            <?php if ($refIsFile): ?>
-                                                <!-- <a href="<?php echo htmlspecialchars($refUrl); ?>" target="_blank"
+                                            <?php
+                                            $pm = $row['Payment_Method'] ?? '';
+                                            $isOnline = ($row['is_Online'] === 'Yes');
+                                            $ref = trim($row['Reference_Number'] ?? '');
+                                            // Determine if ref is a file path (proof of payment image) or a plain ref number
+                                            $refIsFile = $ref !== '' && (
+                                                preg_match('/\.(jpg|jpeg|png|gif|webp|pdf)$/i', $ref) ||
+                                                str_contains($ref, 'uploads/') ||
+                                                str_contains($ref, 'proof') ||
+                                                str_contains($ref, '/')
+                                            );
+                                            $refUrl = $refIsFile ? ('/' . ltrim($ref, '/')) : null;
+                                            $pmUpper = strtoupper($pm);
+                                            $showRef = $ref !== '' && in_array($pmUpper, ['GCASH', 'PAYMAYA', 'MAYA', 'PAYMONGO']) ||
+                                                ($isOnline && $ref !== '');
+                                            if ($pmUpper === 'CASH'): ?>
+                                                <span class="pay-badge pay-cash">Cash</span>
+                                            <?php elseif ($pmUpper === 'GCASH'): ?>
+                                                <span class="pay-badge pay-gcash"> GCash</span>
+                                            <?php elseif (in_array($pmUpper, ['PAYMAYA', 'MAYA'])): ?>
+                                                <span class="pay-badge pay-maya"> PayMaya</span>
+                                            <?php elseif ($isOnline && $pm === ''): ?>
+                                                <span class="pay-badge pay-online"><i class=""></i> Online</span>
+                                            <?php else: ?>
+                                                <span class="pay-badge pay-bank"><i class=""></i>
+                                                    <?php echo htmlspecialchars($pm ?: '—'); ?></span>
+                                            <?php endif; ?>
+                                            <?php if ($showRef): ?>
+                                                <?php if ($refIsFile): ?>
+                                                    <!-- <a href="<?php echo htmlspecialchars($refUrl); ?>" target="_blank"
                                                    onclick="event.stopPropagation();"
                                                    style="font-size:0.70rem;color:#3498db;text-decoration:none;display:flex;align-items:center;gap:3px;max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
                                                    title="View proof of payment">
                                                     <i class="fas fa-receipt" style="font-size:0.65rem;flex-shrink:0;"></i> View Proof
                                                 </a> -->
-                                            <?php else: ?>
-                                                <div style="font-size:0.70rem;color:var(--text-secondary);max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
-                                                     title="Ref#: <?php echo htmlspecialchars($ref); ?>">
-                                                    <i class="fas fa-receipt" style="font-size:0.65rem;margin-right:2px;opacity:0.7;"></i><?php echo htmlspecialchars($ref); ?>
-                                                </div>
+                                                <?php else: ?>
+                                                    <div style="font-size:0.76rem;color:var(--text-secondary);max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
+                                                        title="Ref#: <?php echo htmlspecialchars($ref); ?>">
+                                                        <i class="fas fa-receipt"
+                                                            style="font-size:0.65rem;margin-right:2px;opacity:0.7;"></i><?php echo htmlspecialchars($ref); ?>
+                                                    </div>
+                                                <?php endif; ?>
                                             <?php endif; ?>
-                                        <?php endif; ?>
                                         </div>
                                     </td>
-                                    <td style="font-size:0.85rem;">
+                                    <td style="font-size:0.92rem;">
                                         <?php echo htmlspecialchars($row['Handled_By'] ?? 'Unassigned'); ?>
                                     </td>
                                     <td>
                                         <span class="sale-badge sb-<?php echo $statusKey; ?>">
                                             <?php
                                             $statusLabel = [
-                                                'COMPLETED' => '<i class="fas fa-check-circle"></i> Completed',
-                                                'EXCHANGED' => '<i class="fas fa-exchange-alt"></i> Exchanged',
-                                                'RETURNED' => '<i class="fas fa-undo"></i> Returned',
-                                                'REFUNDED' => '<i class="fas fa-undo"></i> Refunded',
-                                                'VOIDED' => '<i class="fas fa-ban"></i> Voided',
-                                                'CANCELLED' => '<i class="fas fa-times-circle"></i> Cancelled',
-                                                'DELIVERED' => '<i class="fas fa-truck"></i> Delivered',
-                                                'PENDING' => '<i class="fas fa-clock"></i> Pending',
-                                                'CONFIRMED' => '<i class="fas fa-thumbs-up"></i> Confirmed',
-                                                'PREPARING' => '<i class="fas fa-box"></i> Preparing',
-                                                'READY_FOR_PICKUP' => '<i class="fas fa-store"></i> Ready',
-                                                'OUT_FOR_DELIVERY' => '<i class="fas fa-motorcycle"></i> On the way',
-                                                'AWAITING_RIDER' => '<i class="fas fa-user-clock"></i> Awaiting Rider',
-                                            ][$displayStatus] ?? ('<i class="fas fa-info-circle"></i> ' . htmlspecialchars($displayStatus));
+                                                'COMPLETED' => 'Completed',
+                                                'EXCHANGED' => ' Exchanged',
+                                                'RETURNED' => ' Returned',
+                                                'REFUNDED' => ' Refunded',
+                                                'VOIDED' => 'Voided',
+                                                'CANCELLED' => ' Cancelled',
+                                                'DELIVERED' => ' Delivered',
+                                                'PENDING' => ' Pending',
+                                                'CONFIRMED' => 'Confirmed',
+                                                'PREPARING' => ' Preparing',
+                                                'READY_FOR_PICKUP' => ' Ready',
+                                                'OUT_FOR_DELIVERY' => 'On the way',
+                                                'AWAITING_RIDER' => 'Awaiting Rider',
+                                            ][$displayStatus] ?? ('<i class=""></i> ' . htmlspecialchars($displayStatus));
                                             echo $statusLabel;
                                             ?>
                                         </span>
@@ -2085,34 +2060,34 @@ try {
                     </table>
                 </div>
 
-                <!-- Pagination -->
-                <div class="pagination-bar">
-                    <span class="pagination-info">
-                        Showing
-                        <?php echo number_format($offset + 1); ?>–<?php echo number_format(min($offset + $perPage, $totalRecords)); ?>
-                        of <?php echo number_format($totalRecords); ?> transactions
-                    </span>
-                    <div class="pagination-links">
-                        <?php
-                        $baseQ = http_build_query(['search' => $search, 'date_from' => $dateFrom, 'date_to' => $dateTo, 'status' => $statusFilt]);
-                        if ($page > 1): ?>
-                            <a href="sales.php?<?php echo $baseQ; ?>&page=<?php echo $page - 1; ?>" class="pg-link">
+                <?php if (isset($totalPages) && $totalPages > 1): ?>
+                    <div class="pagination no-print">
+                        <?php if ($page > 1): ?>
+                            <?php
+                            $prevParams = $_GET;
+                            $prevParams['page'] = $page - 1;
+                            ?>
+                            <a href="?<?php echo http_build_query($prevParams); ?>" class="page-link">
                                 <i class="fas fa-chevron-left"></i>
                             </a>
-                        <?php endif;
-                        $start = max(1, $page - 2);
-                        $end = min($totalPages, $page + 2);
-                        for ($p = $start; $p <= $end; $p++): ?>
-                            <a href="sales.php?<?php echo $baseQ; ?>&page=<?php echo $p; ?>"
-                                class="pg-link <?php echo $p === $page ? 'active' : ''; ?>"><?php echo $p; ?></a>
-                        <?php endfor;
-                        if ($page < $totalPages): ?>
-                            <a href="sales.php?<?php echo $baseQ; ?>&page=<?php echo $page + 1; ?>" class="pg-link">
+                        <?php endif; ?>
+
+                        <div class="page-info">
+                            Page <?php echo $page; ?> of <?php echo $totalPages; ?>
+                        </div>
+
+                        <?php if ($page < $totalPages): ?>
+                            <?php
+                            $nextParams = $_GET;
+                            $nextParams['page'] = $page + 1;
+                            ?>
+                            <a href="?<?php echo http_build_query($nextParams); ?>" class="page-link">
                                 <i class="fas fa-chevron-right"></i>
                             </a>
                         <?php endif; ?>
                     </div>
-                </div>
+                <?php endif; ?>
+
             <?php endif; ?>
         </div><!-- /.sales-table-wrap -->
     </div><!-- /.main-content -->
@@ -2142,7 +2117,7 @@ try {
             </div>
             <div class="modal-warning-box">
                 <i class="fas fa-info-circle" style="color:#e74c3c;margin-right:5px;"></i>
-                <strong>Note:</strong> Items in good condition are added back to inventory. Defective items will create
+                <strong>Note:</strong> Defective items will create
                 an RTV request.
             </div>
             <div class="modal-footer">
@@ -2234,42 +2209,20 @@ try {
             document.getElementById('filterForm').submit();
         }
 
-        (function initFilters() {
-            const searchInput = document.getElementById('searchInput');
+        (function initDateRange() {
             const dateFrom = document.getElementById('dateFrom');
             const dateTo = document.getElementById('dateTo');
-            const form = document.getElementById('filterForm');
+            if (!dateFrom || !dateTo) return;
 
-            if (!form) return;
-
-            // Debounced search: submit after 600ms idle
-            let searchTimer = null;
-            if (searchInput) {
-                searchInput.addEventListener('input', function () {
-                    clearTimeout(searchTimer);
-                    searchTimer = setTimeout(function () {
-                        form.submit();
-                    }, 600);
-                });
-                // prevent Enter from double-submitting
-                searchInput.addEventListener('keydown', function (e) {
-                    if (e.key === 'Enter') {
-                        e.preventDefault();
-                        clearTimeout(searchTimer);
-                        form.submit();
-                    }
-                });
+            function syncDateBounds() {
+                dateTo.min = dateFrom.value || '';
+                if (dateFrom.value && dateTo.value && dateTo.value < dateFrom.value) {
+                    dateTo.value = '';
+                }
             }
 
-            // Auto-submit when date changes
-            if (dateFrom) dateFrom.addEventListener('change', function () { form.submit(); });
-            if (dateTo) dateTo.addEventListener('change', function () {
-                // If dateTo is set but dateFrom is empty, clear dateTo and ignore
-                if (dateTo.value && dateFrom && !dateFrom.value) {
-                    dateFrom.value = dateTo.value;
-                }
-                form.submit();
-            });
+            dateFrom.addEventListener('change', syncDateBounds);
+            syncDateBounds();
         })();
 
         // ════════════════════════════════════════
@@ -2335,7 +2288,7 @@ try {
                 const isReturned = it.Item_Status === 'RETURNED';
                 const isExchanged = it.Item_Status === 'EXCHANGED';
                 const isVoided = it.Item_Status === 'VOIDED';
-               const canReturn = ['COMPLETED', 'DELIVERED'].includes(saleStatus) && isSold;
+                const canReturn = ['COMPLETED', 'DELIVERED'].includes(saleStatus) && isSold;
                 if (canReturn) hasReturnable = true;
 
                 const saleSubtotal = parseFloat(it.Sale_Subtotal || 0);
@@ -2352,7 +2305,7 @@ try {
                 const badgeCls = { SOLD: 'ib-sold', RETURNED: 'ib-returned', EXCHANGED: 'ib-exchanged', VOIDED: 'ib-voided' }[it.Item_Status] || 'ib-sold';
                 const badgeIcon = { SOLD: 'fa-check', RETURNED: 'fa-undo', EXCHANGED: 'fa-exchange-alt', VOIDED: 'fa-ban' }[it.Item_Status] || 'fa-check';
 
-               
+
                 const exchangeBtn = isReturned
                     ? `<a class="btn-exchange-link" href="POS.php?exchange=1&item_id=${it.Item_ID}&sale_id=${it.Sale_ID}&credit=${itemCredit.toFixed(2)}&credit_discount=${itemDiscount.toFixed(2)}&orig_sku=${encodeURIComponent(it.SKU)}"
                 onclick="event.stopPropagation()">
@@ -2367,7 +2320,7 @@ try {
                     ${imgHtml}
                     <div>
                         <div class="item-name">${escH(it.Brand + ' ' + it.Product_Name)}</div>
-                        <div class="item-sku">${escH(it.SKU)} · ${escH((it.Size || '—') + ' ' + (it.Size_Unit || ''))} · ${escH(it.Color_Name || '—')}</div>
+                        <div class="item-sku">${escH(it.SKU)} · ${escH((it.Size || '—') + ' ' + (it.Size_Unit || ''))} · ${escH(it.Color_Name || '—')}${it.Supplier_Name ? ' · <span style="color:#f39c12;font-size:11px;"><i class="fas fa-truck"></i> ' + escH(it.Supplier_Name) + '</span>' : ''}</div>
                     </div>
                 </div>
             </td>
@@ -2422,7 +2375,7 @@ try {
            </button>`
                 : '';
 
-            const returnBtn = ['COMPLETED', 'DELIVERED'].includes(saleStatus) && hasReturnable
+            const returnBtn = !isOnline && ['COMPLETED', 'DELIVERED'].includes(saleStatus) && hasReturnable
                 ? `<button class="btn-return" onclick="event.stopPropagation();openReturnModal(${saleId},'${escJ(txnNum)}')">
                <i class="fas fa-undo"></i> Return Items
            </button>`
@@ -2442,7 +2395,7 @@ try {
                 : '';
 
             panel.innerHTML = `
-        <div class="items-panel-title"><i class="fas fa-list" style="margin-right:5px;"></i>Items in this Transaction</div>
+        <div class="items-panel-title" data-online="${isOnline ? '1' : '0'}"><i class="fas fa-list" style="margin-right:5px;"></i>Items in this Transaction</div>
         <div style="overflow-x:auto;">
             <table class="items-inner-table">
                 <thead>
@@ -2567,6 +2520,13 @@ try {
         let _retSaleId = null;
 
         async function openReturnModal(saleId, txnNum) {
+            const saleMeta = document.querySelector('#panel-' + saleId + ' .items-panel-title');
+            const isOnline = !!saleMeta && saleMeta.dataset.online === '1';
+            if (isOnline) {
+                showToast('Online orders cannot be returned from this screen.', 'error');
+                return;
+            }
+
             _retSaleId = saleId;
             const listContainer = document.getElementById('returnItemsList');
             listContainer.innerHTML = '<div style="text-align:center;padding:20px;"><i class="fas fa-spinner fa-spin"></i> Loading transaction items...</div>';
@@ -2607,7 +2567,7 @@ try {
                 </td>
                 <td style="padding:10px 5px;vertical-align:middle;">
                     <div style="font-weight:700;">${escH(it.Brand + ' ' + it.Product_Name)}</div>
-                    <div style="font-size:0.75rem;color:var(--text-secondary);">${escH(it.SKU)} · ${escH(it.Size)} ${escH(it.Size_Unit)}</div>
+                    <div style="font-size:0.75rem;color:var(--text-secondary);">${escH(it.SKU)} · ${escH(it.Size)} ${escH(it.Size_Unit)}${it.Supplier_Name ? ' · <span style="color:#f39c12;"><i class="fas fa-truck" style="font-size:10px;"></i> ' + escH(it.Supplier_Name) + '</span>' : ''}</div>
                     <div style="font-size:0.75rem;color:var(--text-secondary);">Price: ₱${parseFloat(it.Price).toLocaleString('en-PH', { minimumFractionDigits: 2 })}</div>
                 </td>
                 <td style="padding:10px 5px;vertical-align:middle;text-align:center;">
@@ -2616,7 +2576,7 @@ try {
                     <span style="font-size:0.75rem;color:var(--text-secondary);display:block;text-align:center;">Max: ${it.Quantity}</span>
                 </td>
                 <td style="padding:10px 5px;vertical-align:middle;">
-                    <input type="text" class="ret-reason" placeholder="e.g. Defective, wrong size" disabled required 
+                    <input type="text" class="ret-reason" placeholder="e.g. Defective, stained" disabled required 
                            style="width:100%;padding:5px;border-radius:4px;border:1px solid var(--border-color);font-size:0.78rem;background:transparent;color:inherit;">
                 </td>
             </tr>`;
@@ -2871,64 +2831,13 @@ try {
         function escH(s) { return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
         function escJ(s) { return String(s || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\"'); }
 
-        // ════════════════════════════════════════
-        // AUTO SUBMIT FILTERS
-        // ════════════════════════════════════════
         document.addEventListener('DOMContentLoaded', () => {
-            const form = document.getElementById('filterForm');
-            if (!form) return;
-
-            const searchInput = form.querySelector('input[name="search"]');
-            const dateFromInput = form.querySelector('input[name="date_from"]');
-            const dateToInput = form.querySelector('input[name="date_to"]');
-            const statusSelect = form.querySelector('select[name="status"]');
-
-            // Auto submit on change for status select
-            if (statusSelect) {
-                statusSelect.addEventListener('change', () => form.submit());
-            }
-
-            // Smart auto submit for date fields (triggers on blur/enter to avoid premature submit while typing)
-            [dateFromInput, dateToInput].forEach(elem => {
-                if (elem) {
-                    let originalValue = elem.value;
-                    elem.addEventListener('focus', () => {
-                        originalValue = elem.value;
-                    });
-                    elem.addEventListener('blur', () => {
-                        if (elem.value !== originalValue) {
-                            form.submit();
-                        }
-                    });
-                    elem.addEventListener('keydown', (e) => {
-                        if (e.key === 'Enter') {
-                            e.preventDefault();
-                            if (elem.value !== originalValue) {
-                                form.submit();
-                            }
-                        }
-                    });
-                }
-            });
-
-            // Debounced search auto submit
-            let searchTimeout;
-            if (searchInput) {
-                searchInput.addEventListener('input', () => {
-                    clearTimeout(searchTimeout);
-                    searchTimeout = setTimeout(() => {
-                        form.submit();
-                    }, 600);
-                });
-
-                // Maintain cursor focus at end of value on reload if search parameter is present
-                const urlParams = new URLSearchParams(window.location.search);
-                if (urlParams.has('search') && urlParams.get('search').trim() !== '') {
-                    const val = searchInput.value;
-                    searchInput.value = '';
-                    searchInput.focus();
-                    searchInput.value = val;
-                }
+            const searchInput = document.getElementById('searchInput');
+            const urlParams = new URLSearchParams(window.location.search);
+            if (searchInput && urlParams.has('search') && urlParams.get('search').trim() !== '') {
+                const value = searchInput.value;
+                searchInput.focus();
+                searchInput.setSelectionRange(value.length, value.length);
             }
         });
     </script>

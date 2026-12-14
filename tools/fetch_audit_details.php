@@ -1,4 +1,10 @@
 <?php
+// CLI-only audit tool — dies immediately when reached over the web.
+if (PHP_SAPI !== 'cli') {
+    http_response_code(403);
+    exit;
+}
+
 require_once __DIR__ . '/../config.php';
 $db = new Database();
 $conn = $db->getConnection();
@@ -14,6 +20,7 @@ try {
     $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
     echo json_encode($rows, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
 } catch (PDOException $e) {
-    echo json_encode(['error' => $e->getMessage()]);
+    fwrite(STDERR, 'fetch_audit_details error: ' . $e->getMessage() . PHP_EOL);
+    echo json_encode(['error' => 'Query failed.']);
 }
 

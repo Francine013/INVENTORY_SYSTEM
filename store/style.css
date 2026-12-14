@@ -3,7 +3,7 @@
    Aligned with Main Inventory System Design Language
    ========================================================================== */
 
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap');
+@import url('../jakarta-sans.css');
 
 /* ===== DESIGN TOKENS (Luxury Aesthetic) ===== */
 :root,
@@ -44,13 +44,42 @@
   padding: 0;
 }
 
+html {
+  overflow-x: hidden;
+  width: 100%;
+}
+
 body {
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-family: 'Jakarta Sans', sans-serif;
   background-color: var(--bg-primary);
   color: var(--text-primary);
   line-height: 1.6;
   letter-spacing: -0.011em;
   transition: background-color 0.3s ease, color 0.3s ease;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow-x: hidden;
+  width: 100%;
+}
+
+button,
+input,
+optgroup,
+select,
+textarea,
+.btn,
+.modal,
+.modal-content,
+dialog,
+table,
+th,
+td {
+  font-family: 'Jakarta Sans', sans-serif;
+}
+
+.store-main {
+  flex: 1;
 }
 
 a {
@@ -177,10 +206,15 @@ img {
 
 /* ===== NAVIGATION BAR ===== */
 .store-navbar {
-  background: transparent !important;
-  border-bottom: none !important;
-  padding: 2px 0;
-  box-shadow: none !important;
+  position: sticky;
+  top: 0;
+  z-index: 1000;
+  background: rgba(15, 15, 15, 0.95) !important;
+  backdrop-filter: blur(12px) !important;
+  -webkit-backdrop-filter: blur(12px) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
+  padding: 10px 0 !important;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5) !important;
 }
 
 .store-navbar .container {
@@ -836,11 +870,14 @@ img {
   background: rgba(193, 27, 23, 0.08);
   border: 1px solid rgba(193, 27, 23, 0.2);
   color: var(--text-primary);
-  padding: 12px 16px;
-  border-radius: var(--radius-sm);
-  margin-bottom: 16px;
-  font-size: 0.88rem;
-  font-weight: 500;
+  padding: 6px 14px;
+  border-radius: 20px;
+  margin-bottom: 10px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .flash.success {
@@ -1051,7 +1088,7 @@ img {
   color: #fff;
   margin-bottom: 4px;
   letter-spacing: -0.02em;
-  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-family: 'Jakarta Sans', sans-serif;
 }
 
 .auth-card .auth-subtitle {
@@ -1311,7 +1348,7 @@ img {
 }
 
 .header-name {
-  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-family: 'Jakarta Sans', sans-serif;
   font-weight: 800;
   font-size: 0.82rem;
   color: var(--text-primary);
@@ -1376,11 +1413,11 @@ img {
   cursor: pointer;
   text-decoration: none;
   position: relative;
-  transition: transform 0.2s;
+  transition: color 0.2s ease;
 }
 
 .icon-btn:hover {
-  transform: translateY(-2px);
+  transform: none;
   color: var(--accent-primary);
 }
 
@@ -1457,7 +1494,7 @@ img {
 }
 
 .hero-title {
-  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-family: 'Jakarta Sans', sans-serif;
   font-size: 3.2rem;
   font-weight: 800;
   line-height: 1.1;
@@ -1476,15 +1513,18 @@ img {
 .btn-hero {
   background: #fff;
   color: #000;
-  padding: 12px 28px;
-  font-size: 0.95rem;
+  padding: 10px 22px;
+  font-size: 0.85rem;
   font-weight: 700;
   border-radius: 999px;
   text-transform: uppercase;
   border: none;
   transition: all 0.3s ease;
   text-decoration: none;
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
 }
 
 .btn-hero:hover {
@@ -1524,7 +1564,7 @@ img {
 }
 
 .feat-text strong {
-  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-family: 'Jakarta Sans', sans-serif;
   color: var(--text-primary);
   font-size: 1.05rem;
 }
@@ -1545,7 +1585,7 @@ img {
 }
 
 .marketing-section-header h2 {
-  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-family: 'Jakarta Sans', sans-serif;
   font-size: 1.6rem;
   font-weight: 800;
   color: var(--text-primary);
@@ -1650,7 +1690,7 @@ img {
 
 .card-title {
   color: var(--text-primary);
-  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-family: 'Jakarta Sans', sans-serif;
   font-size: 1.1rem;
   font-weight: 700;
   margin-bottom: 8px;
@@ -1683,9 +1723,13 @@ img {
     font-size: 2.5rem;
   }
 
-  .features-grid,
-  .product-grid-modern {
+  .features-grid {
     grid-template-columns: 1fr;
+  }
+
+  .product-grid-modern {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
   }
 
   .header-search-form {
@@ -1778,12 +1822,16 @@ img {
   }
 
   .btn-hero {
-    display: block;
-    width: 100%;
-    max-width: 280px;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    text-align: center !important;
+    width: auto !important;
+    max-width: 220px !important;
     margin: 0 auto;
-    padding: 14px 24px;
-    font-size: 0.95rem;
+    padding: 9px 20px !important;
+    font-size: 0.8rem !important;
+    letter-spacing: 0.04em;
   }
 
   .marketing-section-header {
@@ -1798,9 +1846,13 @@ img {
   }
 
   .features-grid,
-  .product-grid-modern,
   .promos-grid {
     grid-template-columns: 1fr;
+  }
+
+  .product-grid-modern {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
   }
 
   .secondary-banner {
@@ -1809,6 +1861,17 @@ img {
 
   .secondary-banner h2 {
     font-size: 1.8rem;
+  }
+
+  .promo-banner {
+    height: auto;
+    min-height: 190px;
+    padding: 24px 20px;
+    margin: 16px auto;
+  }
+
+  .promo-banner-title {
+    font-size: 1.4rem;
   }
 }
 
@@ -1821,6 +1884,21 @@ img {
   .store-content {
     padding-left: 12px;
     padding-right: 12px;
+  }
+
+  .promo-banner {
+    padding: 20px 16px;
+    border-radius: 12px;
+  }
+
+  .promo-banner-title {
+    font-size: 1.2rem;
+  }
+
+  .notif-dropdown {
+    width: calc(100vw - 24px) !important;
+    max-width: 320px !important;
+    right: -10px !important;
   }
 
   .header-name {
@@ -1883,7 +1961,7 @@ img {
 }
 
 .promo-card-modern h3 {
-  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-family: 'Jakarta Sans', sans-serif;
   font-size: 1.5rem;
   color: var(--text-primary);
   margin-bottom: 10px;
@@ -1913,7 +1991,7 @@ img {
 }
 
 .secondary-banner h2 {
-  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-family: 'Jakarta Sans', sans-serif;
   font-size: 2.5rem;
   font-weight: 800;
   margin-bottom: 16px;
@@ -1985,11 +2063,12 @@ img {
   position: sticky;
   top: 0;
   z-index: 1000;
-  background: transparent !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  border-bottom: none !important;
-  padding: 15px 0;
+  background: rgba(15, 15, 15, 0.95) !important;
+  backdrop-filter: blur(12px) !important;
+  -webkit-backdrop-filter: blur(12px) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
+  padding: 10px 0 !important;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5) !important;
 }
 
 .store-navbar nav a {
@@ -2026,43 +2105,50 @@ img {
 .store-search-wrap-premium {
   display: flex;
   align-items: center;
-  background: var(--bg-card);
-  border-radius: 25px;
-  padding: 0 15px;
-  border: 1px solid var(--border-light);
-  transition: all 0.3s;
+  background: #181818;
+  border-radius: 20px;
+  padding: 0 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  height: 34px;
+  transition: all 0.25s ease;
 }
 
 .store-search-wrap-premium:focus-within {
-  border-color: var(--accent-primary);
-  box-shadow: 0 0 10px rgba(176, 0, 32, 0.3);
+  border-color: var(--accent-primary, #B00020);
+  box-shadow: 0 0 8px rgba(176, 0, 32, 0.3);
+  background: #1c1c1c;
 }
 
 .store-search-wrap-premium input {
   background: transparent;
   border: none;
-  padding: 12px 10px;
-  color: var(--text-primary);
+  padding: 6px 8px;
+  color: var(--text-primary, #ffffff);
   outline: none;
-  width: 200px;
-  font-size: 0.95rem;
+  width: 160px;
+  font-size: 0.82rem;
+  box-sizing: border-box;
 }
 
 .store-search-wrap-premium input::placeholder {
-  color: var(--text-muted);
+  color: var(--text-muted, #888888);
 }
 
 .store-search-wrap-premium button {
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-muted, #888888);
   border: none;
-  font-size: 1.1rem;
+  font-size: 0.82rem;
   cursor: pointer;
-  transition: color 0.3s;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 2px;
+  transition: color 0.2s ease;
 }
 
 .store-search-wrap-premium button:hover {
-  color: var(--accent-primary);
+  color: var(--accent-primary, #B00020);
 }
 
 .icon-btn {
@@ -2218,15 +2304,19 @@ img {
 
 /* BUTTONS */
 .btn-hero {
-  padding: 14px 30px;
-  font-size: 1rem;
+  padding: 10px 24px;
+  font-size: 0.85rem;
   border-radius: 30px;
-  letter-spacing: 1px;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
   background: var(--accent-primary);
   color: #fff;
   border: none;
-  box-shadow: 0 10px 20px rgba(176, 0, 32, 0.3);
+  box-shadow: 0 6px 16px rgba(176, 0, 32, 0.3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
 }
 
 .btn-hero:hover {
@@ -2861,9 +2951,13 @@ img {
 
   /* Could add hamburger */
   .categories-grid,
-  .premium-product-grid,
   .testimonials-grid {
     grid-template-columns: 1fr;
+  }
+
+  .premium-product-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
   }
 
   .brands-grid {
@@ -2974,7 +3068,7 @@ img {
   margin: 0 auto 10px;
   box-shadow: 0 6px 14px rgba(193, 27, 23, 0.2);
   text-transform: uppercase;
-  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-family: 'Jakarta Sans', sans-serif;
 }
 
 .profile-name {
@@ -3206,13 +3300,15 @@ img {
 
 @media (max-width: 400px) {
   .product-grid-modern {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
   }
 }
 
 .product-card-modern {
   display: flex;
   flex-direction: column;
+  height: 100%;
   background: var(--bg-card);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
@@ -3412,4 +3508,114 @@ img {
 .marketing-section-header .view-all-link:hover {
   color: var(--accent-primary);
   border-color: var(--accent-primary);
+}
+
+/* ── Legal Pop-up Modal ── */
+.legal-modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.75);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  animation: fadeIn 0.25s ease-out forwards;
+}
+
+.legal-modal-content {
+  background: #161616;
+  border: 1px solid var(--border-light, rgba(255, 255, 255, 0.12));
+  border-radius: 16px;
+  width: 100%;
+  max-width: 620px;
+  max-height: 85vh;
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.8);
+  overflow: hidden;
+  animation: slideUp 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.legal-modal-header {
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.legal-modal-header h3 {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 800;
+  color: #ffffff;
+  letter-spacing: -0.01em;
+}
+
+.legal-modal-close {
+  background: transparent;
+  border: none;
+  color: #a1a1aa;
+  font-size: 1.5rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 8px;
+  transition: all 0.2s ease;
+}
+
+.legal-modal-close:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.legal-modal-body {
+  padding: 22px;
+  overflow-y: auto;
+  color: #d4d4d8;
+  font-size: 0.88rem;
+  line-height: 1.65;
+}
+
+.legal-modal-body h4 {
+  color: #ffffff;
+  font-size: 0.95rem;
+  margin: 14px 0 6px;
+  font-weight: 700;
+}
+
+.legal-modal-body h4:first-child {
+  margin-top: 0;
+}
+
+.legal-modal-body p {
+  margin: 0 0 10px;
+  color: #a1a1aa;
+}
+
+/* ===== HIDE NATIVE BROWSER PASSWORD REVEAL & AUTOFILL ICONS ===== */
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
+input::-webkit-contacts-auto-fill-button,
+input::-webkit-credentials-auto-fill-button {
+  visibility: hidden !important;
+  pointer-events: none !important;
+  position: absolute !important;
+  right: 0 !important;
+}
+
+.password-toggle,
+.password-toggle-icon,
+.toggle-password {
+  user-select: none;
+  -webkit-user-select: none;
 }

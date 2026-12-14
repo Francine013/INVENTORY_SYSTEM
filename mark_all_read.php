@@ -1,9 +1,16 @@
 <?php
 session_start();
 require_once "config.php";
+no_cache_json_headers();
 
 if (!isset($_SESSION['User_id'])) {
     echo json_encode(['success' => false, 'error' => 'Unauthorized']);
+    exit;
+}
+
+if (!verify_app_csrf()) {
+    http_response_code(403);
+    echo json_encode(['success' => false, 'error' => 'Invalid or missing security token.']);
     exit;
 }
 

@@ -1,0 +1,12 @@
+# Prevent directory listing
+Options -Indexes
+
+# Never execute server-side scripts stored under /uploads/ (defense-in-depth).
+# Any uploaded file is stored with a whitelisted image extension, but this
+# neutralizes legacy or mislabeled files so PHP files can never run here.
+<FilesMatch "\.(?i:php|phtml|php3|php4|php5|php7|phar|pl|py|cgi|asp|aspx|sh|jsp)(\..*)?$">
+    Require all denied
+</FilesMatch>
+
+RemoveHandler .php .phtml .php3 .php4 .php5 .php7 .phar
+RemoveType .php .phtml .php3 .php4 .php5 .php7 .phar

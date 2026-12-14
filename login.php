@@ -6,11 +6,55 @@ ini_set('display_errors', 1);
 require_once "config.php";
 require_once "user.php";
 require_once "includes/mailer_config.php";
+require_once "includes/login_guard.php";
 
 $error = '';
 $resetError = '';
 $changePassError = '';
 $showChangePassModal = false;
+$loginLocked = false; // true when the account is in its 15-minute lockout window
+$loginAttemptsInfo = null; // attempt-tracking state shown in the attempts meter
+$loginSuccessTransition = false;
+$transitionUserName = '';
+$transitionUserRole = '';
+$roleColor = '#c11b17';
+$roleBg = 'rgba(193, 27, 23, 0.15)';
+$roleGlow = 'rgba(193, 27, 23, 0.35)';
+$roleDisplayName = 'User';
+
+function getLoginRoleDetails($role) {
+    $r = strtoupper(trim(str_replace([' ', '-'], '_', $role ?? '')));
+    if ($r === 'ADMIN') {
+        return [
+            'color' => '#C11B17',
+            'bg' => '#ffffff',
+            'glow' => 'rgba(193, 27, 23, 0.35)',
+            'display' => 'Admin'
+        ];
+    } elseif ($r === 'INVENTORY' || $r === 'INVENTORY_STAFF' || strpos($r, 'INVENTORY') !== false) {
+        return [
+            'color' => '#FF8C00',
+            'bg' => 'rgba(255, 140, 0, 0.15)',
+            'glow' => 'rgba(255, 140, 0, 0.35)',
+            'display' => ($r === 'INVENTORY_STAFF') ? 'Inventory Staff' : 'Inventory'
+        ];
+    } elseif ($r === 'STAFF' || $r === 'CASHIER' || strpos($r, 'STAFF') !== false) {
+        return [
+            'color' => '#57E964',
+            'bg' => 'rgba(87, 233, 100, 0.15)',
+            'glow' => 'rgba(87, 233, 100, 0.35)',
+            'display' => ($r === 'CASHIER') ? 'Cashier' : 'Staff'
+        ];
+    } else {
+        return [
+            'color' => '#C11B17',
+            'bg' => '#ffffff',
+            'glow' => 'rgba(193, 27, 23, 0.35)',
+            'display' => ucwords(strtolower(str_replace('_', ' ', $role)))
+        ];
+    }
+}
+
 $success = $_SESSION['successMsg'] ?? '';
 unset($_SESSION['successMsg']);
 $authModalMessage = trim($_GET['auth_message'] ?? '');
@@ -26,6 +70,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $conn = $db->getConnection();
     $user = new User($conn);
 
+    // Consecutive-failed-attempt tracking. Idempotent, and safe to run before
+    // any login query so the lock columns always exist.
+    login_guard_ensure_schema($conn);
+
     // --- CASE 1: LOGIN ---
     if (isset($_POST['login'])) {
         $Username = trim($_POST['Username'] ?? '');
@@ -36,17 +84,42 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } else {
             $user->Username = $Username;
             if ($user->userNameExists()) {
-                // 1. Check if account is locked
-                if ($user->Login_Attempts <= 0) {
-                    $error = "Account is locked due to 3 failed attempts. Please contact Admin.";
+                // 1. Check if the account is locked (3 failed attempts). An
+                //    admin lock lifts itself after 15 minutes; a cashier /
+                //    inventory lock waits for an admin reset in User
+                //    Management. An expired admin lock is lifted here, so the
+                //    user logs straight back in.
+                $lockState = login_guard_account_state($conn, $Username);
+                $loginLocked = !empty($lockState['locked']);
+
+                if ($loginLocked) {
+                    $loginAttemptsInfo = $lockState;
+                    $error = login_guard_lock_message($lockState);
+                    login_guard_log(
+                        $conn,
+                        $lockState['user_id'],
+                        $Username,
+                        'LOGIN_BLOCKED',
+                        'Login attempt refused — ' . lcfirst(login_guard_lock_summary($lockState))
+                    );
                 }
                 // 2. Check if account is inactive
                 else if ($user->Status != 'ACTIVE') {
                     $error = "Account is deactivated. Please contact Admin.";
+                    login_guard_log($conn, $user->User_id, $Username, 'LOGIN_FAILED', 'Login attempt refused — account is deactivated.');
                 }
                 // 3. Verify Password
                 else if ($user->verifyPassword($Password)) {
-                    $user->recordLastLogin(); // Resets attempts to 3 and updates Last_Login
+                    $user->recordLastLogin(); // Resets attempts and clears any lock
+                    login_guard_reset($conn, (int) $user->User_id);
+                    login_guard_log(
+                        $conn,
+                        $user->User_id,
+                        $Username,
+                        'LOGIN',
+                        'User logged in successfully. Role: ' . $user->Role
+                            . '. Failed-attempt counter reset to ' . (int) LOGIN_MAX_ATTEMPTS . '.'
+                    );
 
                     $_SESSION['User_id'] = $user->User_id;
                     $_SESSION['Username'] = $user->Username;
@@ -61,17 +134,46 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     } else {
                         require_once "includes/notif_triggers.php";
                         recordLoginNotification($conn, $user->User_id, $user->Role);
-                        $conn->prepare("INSERT INTO system_audit_logs (User_ID, Action, Description) VALUES (?, 'LOGIN', 'User logged in successfully.')")->execute([$user->User_id]);
-                        header("Location: dashboard.php");
-                        exit;
+                        $loginSuccessTransition = true;
+                        $transitionUserName = trim(($user->First_Name ?? '') . ' ' . ($user->Last_Name ?? ''));
+                        if ($transitionUserName === '') {
+                            $transitionUserName = $user->Username;
+                        }
+                        $transitionUserRole = $user->Role;
+                        $roleInfo = getLoginRoleDetails($transitionUserRole);
+                        $roleColor = $roleInfo['color'];
+                        $roleBg = $roleInfo['bg'];
+                        $roleGlow = $roleInfo['glow'];
+                        $roleDisplayName = $roleInfo['display'];
                     }
                 } else {
-                    $user->recordFailedAttempt();
-                    $remaining = $user->Login_Attempts - 1;
-                    $error = "Wrong password! Attempts remaining: " . max(0, $remaining);
+                    $lockState = login_guard_register_failure($conn, (int) $user->User_id, $Username);
+                    $loginLocked = !empty($lockState['locked']);
+                    $loginAttemptsInfo = $lockState;
+                    $error = login_guard_failure_message($lockState, 'Wrong password');
+
+                    login_guard_log(
+                        $conn,
+                        $user->User_id,
+                        $Username,
+                        'LOGIN_FAILED',
+                        'Failed login attempt — wrong password. '
+                            . login_guard_attempts_note($lockState)
+                    );
+
+                    if ($loginLocked) {
+                        login_guard_log(
+                            $conn,
+                            $user->User_id,
+                            $Username,
+                            'ACCOUNT_LOCKED',
+                            login_guard_lock_summary($lockState)
+                        );
+                    }
                 }
             } else {
                 $error = "Username not found!";
+                login_guard_log($conn, null, $Username, 'LOGIN_FAILED', 'Failed login attempt — username not found.');
             }
         }
     }
@@ -80,6 +182,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (isset($_POST['forgot_password'])) {
         $email = trim($_POST['Email'] ?? '');
         if ($user->emailExists($email)) {
+            try {
+                $recentReqStmt = $conn->prepare("
+                    SELECT 1 FROM system_audit_logs
+                    WHERE User_ID = ? AND Action = 'FORGOT_PASSWORD'
+                      AND Description LIKE 'Password reset requested%'
+                      AND Log_Date >= (NOW() - INTERVAL 5 MINUTE)
+                    LIMIT 1
+                ");
+                $recentReqStmt->execute([(int) $user->User_id]);
+                if (!$recentReqStmt->fetchColumn()) {
+                    $conn->prepare("INSERT INTO system_audit_logs (User_ID, Action, Description) VALUES (?, 'FORGOT_PASSWORD', 'Password reset requested.')")->execute([(int) $user->User_id]);
+                }
+            } catch (Exception $e) {
+            }
             // Generate a 6-digit code
             $code = str_pad(rand(0, 999999), 6, '0', STR_PAD_LEFT);
             $stmt = $conn->prepare("UPDATE users SET Reset_Code = ? WHERE User_ID = ?");
@@ -116,8 +232,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } else {
             // ✅ TAMA ang code = i-reset
             $hash = password_hash($new_pass, PASSWORD_DEFAULT);
-            $stmt = $conn->prepare("UPDATE users SET Password_Hash = ?, Reset_Code = NULL, Login_Attempts = 3 WHERE User_ID = ?");
+            $stmt = $conn->prepare("UPDATE users SET Password_Hash = ?, Reset_Code = NULL, Login_Attempts = 3, Login_Locked_Until = NULL WHERE User_ID = ?");
             $stmt->execute([$hash, $user->User_id]);
+            login_guard_reset($conn, (int) $user->User_id);
+            try {
+                $conn->prepare("INSERT INTO system_audit_logs (User_ID, Action, Description) VALUES (?, 'FORGOT_PASSWORD', 'Password reset completed.')")->execute([$user->User_id]);
+            } catch (Exception $e) {
+            }
             $_SESSION['successMsg'] = "Password reset successfully! You can now login.";
             header("Location: login.php");
             exit;
@@ -157,8 +278,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $showChangePassModal = true;
             } else {
                 $new_hash = password_hash($new_pass, PASSWORD_DEFAULT);
-                $stmt = $conn->prepare("UPDATE users SET Password_Hash = ?, Changed_Password = 0, Login_Attempts = 3 WHERE User_ID = ?");
+                $stmt = $conn->prepare("UPDATE users SET Password_Hash = ?, Changed_Password = 0, Login_Attempts = 3, Login_Locked_Until = NULL WHERE User_ID = ?");
                 if ($stmt->execute([$new_hash, $user_id])) {
+                    login_guard_reset($conn, (int) $user_id);
+                    try {
+                        $conn->prepare("INSERT INTO system_audit_logs (User_ID, Action, Description) VALUES (?, 'PASSWORD_CHANGE', 'User changed password (forced change).')")->execute([$user_id]);
+                    } catch (Exception $e) {
+                    }
                     // Log them in fully
                     $_SESSION['User_id'] = $userData['User_ID'];
                     $_SESSION['Username'] = $userData['Username'];
@@ -170,7 +296,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $success = "Password updated successfully! Welcome, " . htmlspecialchars($userData['First_Name']) . ".";
                     require_once "includes/notif_triggers.php";
                     recordLoginNotification($conn, $userData['User_ID'], $userData['Role']);
-                    $conn->prepare("INSERT INTO system_audit_logs (User_ID, Action, Description) VALUES (?, 'LOGIN', 'User logged in successfully.')")->execute([$userData['User_ID']]);
+                    login_guard_log(
+                        $conn,
+                        (int) $userData['User_ID'],
+                        (string) ($userData['Username'] ?? ''),
+                        'LOGIN',
+                        'User logged in successfully. Role: ' . $userData['Role']
+                            . '. Failed-attempt counter reset to ' . (int) LOGIN_MAX_ATTEMPTS . '.'
+                    );
                     header("refresh:2;url=dashboard.php");
                 } else {
                     $changePassError = "Something went wrong. Please try again.";
@@ -188,267 +321,724 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Login - Inventory System</title>
+    <!-- Font: Jakarta Sans & FontAwesome -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="jakarta-sans.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <link rel="stylesheet" href="style.css">
+    <?php if (!empty($loginSuccessTransition)): ?>
+        <meta http-equiv="refresh" content="3;url=dashboard.php">
+    <?php endif; ?>
     <style>
+        @import url('jakarta-sans.css');
+
+        /* Smooth Login Success Transition (3-second duration) */
+        .login-success-transition {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            padding: 10px 0 6px;
+            animation: loginFadeInUp 0.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+        }
+
+        @keyframes loginFadeInUp {
+            0% {
+                opacity: 0;
+                transform: translateY(16px) scale(0.94);
+            }
+            100% {
+                opacity: 1;
+                transform: translateY(0) scale(1);
+            }
+        }
+
+        .login-user-avatar {
+            width: 72px;
+            height: 72px;
+            min-width: 72px;
+            min-height: 72px;
+            border-radius: 50%;
+            background: #242424;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            margin: 0 auto 14px;
+            border: 2.5px solid #c11b17;
+            transition: all 0.3s ease;
+        }
+
+        .login-user-avatar i {
+            font-size: 30px;
+            display: inline-block !important;
+        }
+
+        .login-user-name {
+            font-family: 'Jakarta Sans', sans-serif !important;
+            font-size: 1.25rem !important;
+            font-weight: 800 !important;
+            color: #ffffff !important;
+            letter-spacing: -0.02em !important;
+            line-height: 1.25 !important;
+            margin: 0 0 8px 0 !important;
+            text-shadow: 0 2px 10px rgba(0, 0, 0, 0.5) !important;
+            word-break: break-word;
+        }
+
+        .login-user-role-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 5px 18px;
+            border-radius: 9999px !important;
+            font-family: 'Jakarta Sans', sans-serif !important;
+            font-size: 0.76rem !important;
+            font-weight: 800 !important;
+            letter-spacing: 0.05em !important;
+            text-transform: uppercase !important;
+            border: 1.5px solid;
+            margin-bottom: 22px;
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+        }
+
+        .login-trans-progress-wrap {
+            width: 140px;
+            height: 3px;
+            background: rgba(255, 255, 255, 0.12);
+            border-radius: 3px;
+            overflow: hidden;
+            position: relative;
+            margin-top: 4px;
+        }
+
+        .login-trans-progress-bar {
+            height: 100%;
+            width: 0%;
+            border-radius: 3px;
+            animation: loginProgressBar 3s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+        }
+
+        @keyframes loginProgressBar {
+            0% {
+                width: 0%;
+            }
+            100% {
+                width: 100%;
+            }
+        }
+
         .login-page {
-            background-color: #080304 !important;
-            background-image:
-                radial-gradient(circle at 90% 10%, rgba(90, 20, 20, 0.45) 0%, transparent 55%),
-                radial-gradient(circle at 10% 90%, rgba(55, 55, 55, 0.35) 0%, transparent 50%),
-                radial-gradient(circle at 50% 50%, rgba(35, 35, 35, 0.65) 0%, transparent 100%) !important;
-            background-repeat: no-repeat;
-            background-size: cover;
+       background: 
+    radial-gradient(circle at 50% 50%, rgba(255, 255, 255, 0.85) 0%, transparent 60%),
+    radial-gradient(circle at 100% 0%, #C99A93 0%, #E5D4D0 20%, transparent 55%),
+    radial-gradient(circle at 0% 100%, #D8B9B4 0%, #E9D9D6 20%, transparent 50%),
+    #F4F4F6;
             background-position: center;
             background-attachment: fixed;
             min-height: 100vh;
             display: flex;
+            flex-direction: column;
             justify-content: center;
             align-items: center;
-            padding: 20px;
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif !important;
+            padding: 80px 24px 40px;
+            box-sizing: border-box;
+            font-family: 'Jakarta Sans', sans-serif !important;
+            line-height: 1.6 !important;
+            letter-spacing: -0.011em !important;
             color: #ffffff !important;
+            position: relative;
         }
+
         .login-page .login-container {
-            background: rgba(255, 255, 255, 0.04) !important;
-            backdrop-filter: blur(8px);
-            -webkit-backdrop-filter: blur(8px);
-            border: 1px solid rgba(255, 255, 255, 0.1) !important;
-            box-shadow: 0 12px 32px 0 rgba(0, 0, 0, 0.6) !important;
+            background: #1F1D1D !important;
+            border: 1px solid rgba(255, 255, 255, 0.12) !important;
+            box-shadow: 0 24px 60px -12px rgba(0, 0, 0, 0.4), 0 8px 24px -6px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
             border-radius: 20px !important;
             overflow: hidden;
-            width: 700px;
-            max-width: 95%;
+            width: 660px;
+            max-width: 100%;
             height: auto;
-            min-height: 450px;
+            min-height: 420px;
             display: flex;
+            align-items: stretch;
             gap: 0;
+            box-sizing: border-box;
+            margin: -20px 0 0 0;
         }
+
         .login-page .login-box {
+            flex: 1;
+            min-width: 0;
             background: transparent !important;
             border-radius: 0 20px 20px 0 !important;
             color: #ffffff !important;
+            padding: 32px 34px !important;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            box-sizing: border-box;
         }
+
+        .login-page .login-header {
+            margin-bottom: 20px;
+            text-align: center;
+        }
+
         .login-page .login-header h2 {
+            font-family: 'Jakarta Sans', sans-serif !important;
             color: #ffffff !important;
-            font-size: 24px !important;
-            font-weight: 700 !important;
+            font-size: 1.85rem !important;
+            font-weight: 800 !important;
+            letter-spacing: -0.025em !important;
+            line-height: 1.25 !important;
+            margin: 0 0 6px 0 !important;
+            text-shadow: 0 2px 8px rgba(0, 0, 0, 0.35) !important;
         }
+
         .login-page .login-header p {
-            color: #DADBDD !important;
-            font-size: 0.9rem !important;
+            font-family: 'Jakarta Sans', sans-serif !important;
+            color: #d1d5db !important;
+            font-size: 0.86rem !important;
+            line-height: 1.5 !important;
+            letter-spacing: -0.011em !important;
+            margin: 0 !important;
         }
+
+        .login-page .login-form {
+           display: flex;
+           flex-direction: column;
+           gap: 14px;
+           width: 100%;
+           max-width: 400px;
+           margin: 0 auto;
+        }
+
+        .login-page .form-group {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            width: 100%;
+            text-align: left;
+            margin: 0;
+        }
+
         .login-page .form-group label {
             display: block;
-        margin: 0 0 6px 0;
-            color: #DADBDD !important;
-            font-size: 0.875rem !important;
-            font-weight: 500 !important;
+            margin: 0 0 2px 0;
+            color: #CFCFCF !important;
+            font-family: 'Jakarta Sans', sans-serif !important;
+            font-size: 0.82rem !important;
+            font-weight: 600 !important;
+            letter-spacing: -0.011em !important;
+            line-height: 1.2;
         }
+
         .login-page .form-group input {
             width: 100% !important;
             display: block;
-            margin: 0 auto;
-            padding: 10px 15px !important;
-            background: transparent !important;
-            backdrop-filter: blur(8px);
-            -webkit-backdrop-filter: blur(8px);
-             border: 1px solid #CFCFCF !important;
+            margin: 0;
+            padding: 9px 14px !important;
+            background: rgba(255, 255, 255, 0.05) !important;
+            border: 1px solid rgba(255, 255, 255, 0.16) !important;
             border-radius: 20px !important;
             color: #ffffff !important;
-            font-size: 0.95rem !important;
+            font-family: 'Jakarta Sans', sans-serif !important;
+            font-size: 0.88rem !important;
+            letter-spacing: -0.011em !important;
             outline: none !important;
-            transition: all 0.2s ease !important;
+            transition: all 0.25s ease !important;
+            box-sizing: border-box !important;
         }
+
         .login-page .form-group input:focus {
-            box-shadow: 0 0 0 2px rgba(193, 27, 23, 0.25) !important;
+            border: 1px solid #c11b17 !important;
+            background: rgba(255, 255, 255, 0.08) !important;
+            box-shadow: 0 0 0 3px rgba(193, 27, 23, 0.22) !important;
         }
+
+        .login-page .password-input-wrap {
+            position: relative;
+            width: 100%;
+        }
+
+        .login-page .password-input-wrap input {
+            padding-right: 44px !important;
+        }
+
+        .login-page .password-toggle {
+            position: absolute;
+            right: 14px;
+            top: 50%;
+            transform: translateY(-50%);
+            cursor: pointer;
+            color: rgba(255, 255, 255, 0.6) !important;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 10;
+        }
+
         .login-page .login-btn {
-            width: 200px !important;
-            margin: 0 auto;
-            display: block;
-            border-radius: 20px !important;
-            background: linear-gradient(135deg, #c11b17 0%, #8b0000 100%) !important;
+            width: 65% !important;
+            margin: 8px auto 0 !important;
+            display: flex !important;
+            align-items: center;
+            justify-content: center;
+            padding: 10px 16px !important;
+            border-radius: 24px !important;
+            background: var(--accent-gradient, linear-gradient(135deg, #c11b17 0%, #8b0000 100%)) !important;
             color: #ffffff !important;
             border: none !important;
+            font-family: 'Jakarta Sans', sans-serif !important;
             font-weight: 700 !important;
+            font-size: 0.88rem !important;
+            letter-spacing: 0.02em !important;
             box-shadow: 0 2px 8px rgba(193, 27, 23, 0.25) !important;
             transition: all 0.25s ease !important;
             cursor: pointer !important;
+            box-sizing: border-box;
         }
+
         .login-page .login-btn:hover {
+            color: #ffffff !important;
+            background: linear-gradient(135deg, #d42020 0%, #a01010 100%) !important;
             transform: translateY(-1px) !important;
             box-shadow: 0 4px 14px rgba(193, 27, 23, 0.35) !important;
-            background: linear-gradient(135deg, #d42020 0%, #a01010 100%) !important;
         }
+
+        .login-page .login-btn:active {
+            transform: translateY(0) !important;
+            box-shadow: 0 2px 6px rgba(193, 27, 23, 0.25) !important;
+        }
+
         .login-page a {
-            color: #DADBDD !important;
-            transition: color 0.2s ease !important;
+            color: #a1a1aa !important;
+            transition: color 0.3s ease !important;
         }
+
         .login-page a:hover {
             color: #ffffff !important;
-            text-decoration: underline !important;
+            text-decoration: none !important;
         }
+
         .login-page .password-toggle {
             color: rgba(255, 255, 255, 0.6) !important;
         }
+
         .login-page .modal-content {
-            background: rgba(20, 20, 20, 0.85) !important;
+            background: rgba(20, 20, 20, 0.9) !important;
             backdrop-filter: blur(20px) !important;
             -webkit-backdrop-filter: blur(20px) !important;
             border: 1px solid rgba(255, 255, 255, 0.1) !important;
-            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.75) !important;
-            border-radius: 20px !important;
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6) !important;
+            border-radius: 12px !important;
             color: #ffffff !important;
         }
+
         .login-page .modal-header {
             border-bottom: 1px solid rgba(255, 255, 255, 0.1) !important;
             background: transparent !important;
             padding: 20px 25px !important;
-            border-radius: 20px 20px 0 0 !important;
+            border-radius: 12px 12px 0 0 !important;
         }
+
         .login-page .modal-header h2 {
+            font-family: 'Jakarta Sans', sans-serif !important;
             color: #ffffff !important;
-            font-weight: 700 !important;
-            font-size: 22px !important;
+            font-weight: 800 !important;
+            font-size: 1.35rem !important;
+            letter-spacing: -0.02em !important;
         }
+
         .login-page .modal-header .close {
             color: rgba(255, 255, 255, 0.6) !important;
             font-size: 24px !important;
             opacity: 1 !important;
+            transition: color 0.3s ease !important;
         }
+
         .login-page .modal-header .close:hover {
             color: #ffffff !important;
-            opacity: 1 !important;
         }
+
         .login-page .modal-body {
             background: transparent !important;
             padding: 25px !important;
-            border-radius: 0 0 20px 20px !important;
+            border-radius: 0 0 12px 12px !important;
         }
+
         .login-page .modal-body p {
-            color: #DADBDD !important;
-            font-size: 0.9em !important;
+            font-family: 'Jakarta Sans', sans-serif !important;
+            color: #a1a1aa !important;
+            font-size: 0.88rem !important;
             line-height: 1.5 !important;
+            letter-spacing: -0.011em !important;
         }
+
+        #forgotModal .modal-content,
+        #forgotModal .modal-header,
+        #forgotModal .modal-body {
+            background: #ffffff !important;
+            color: #000000 !important;
+        }
+
+        #forgotModal .modal-header h2 {
+            color: #000000 !important;
+        }
+
+        #forgotModal .modal-header .close {
+            color: #000000 !important;
+        }
+
+        #forgotModal .modal-body p {
+            color: #000000 !important;
+        }
+
+        #forgotModal .modal-body label {
+            color: #000000 !important;
+        }
+
+        #forgotModal .modal-body input {
+            background: #ffffff !important;
+            color: #000000 !important;
+            border-color: #cbd5e1 !important;
+        }
+
+        #forgotModal .modal-body input::placeholder {
+            color: #000000 !important;
+        }
+
         .login-page .modal-body label {
-            color: #ffffff !important;
+            font-family: 'Jakarta Sans', sans-serif !important;
+            color: #CFCFCF !important;
             font-weight: 600 !important;
-            font-size: 14px !important;
+            font-size: 0.82rem !important;
+            letter-spacing: -0.011em !important;
         }
+
         .login-page .modal-body input {
             width: 100% !important;
             padding: 12px 15px !important;
-            border: 1px solid rgba(255, 255, 255, 0.2) !important;
-            border-radius: 20px !important;
-            background: transparent !important;
+            border: 1px solid rgba(255, 255, 255, 0.15) !important;
+            border-radius: 8px !important;
+            background: rgba(255, 255, 255, 0.05) !important;
             color: #ffffff !important;
             outline: none !important;
+            font-family: 'Jakarta Sans', sans-serif !important;
             font-size: 14px !important;
+            letter-spacing: -0.011em !important;
+            transition: all 0.3s ease !important;
         }
+
         .login-page .modal-body input:focus {
             border-color: #c11b17 !important;
-            box-shadow: 0 0 0 2px rgba(193, 27, 23, 0.25) !important;
+            background: rgba(255, 255, 255, 0.08) !important;
+            box-shadow: 0 0 0 3px rgba(193, 27, 23, 0.2) !important;
         }
+
         .login-page .modal-body input::placeholder {
             color: rgba(255, 255, 255, 0.4) !important;
         }
+
         .login-page .modal-body input[readonly] {
-            background: rgba(255, 255, 255, 0.05) !important;
-            border-color: rgba(255, 255, 255, 0.1) !important;
-            color: rgba(255, 255, 255, 0.5) !important;
+            background: rgba(255, 255, 255, 0.02) !important;
+            border-color: rgba(255, 255, 255, 0.05) !important;
+            color: rgba(255, 255, 255, 0.3) !important;
             cursor: not-allowed !important;
         }
+
         .login-page .modal-body hr {
             border: 0 !important;
             border-top: 1px solid rgba(255, 255, 255, 0.1) !important;
             margin: 20px 0 !important;
         }
-           .store-navbar {
+
+        .store-navbar {
             position: fixed;
             top: 0;
             left: 0;
             width: 100%;
             z-index: 1000;
             background: transparent !important;
-            border-bottom: none !important;
             box-shadow: none !important;
-            padding: 15px 0;
-            font-family: 'Plus Jakarta Sans', sans-serif !important;
+            padding: 22px 0 18px;
+            font-family: 'Jakarta Sans', sans-serif !important;
+            box-sizing: border-box;
         }
+
         .store-navbar .container {
+            position: relative;
             display: flex;
             justify-content: space-between;
             align-items: center;
             width: 100%;
-            max-width: 1200px;
+            max-width: 1240px;
             margin: 0 auto;
-            padding: 0 20px;
+            padding: 0 40px;
             box-sizing: border-box;
         }
+
         .store-navbar .header-brand a {
             display: flex;
             align-items: center;
-            gap: 12px;
+            gap: 14px;
+            background: #E5E5E5;
+            border: 1px solid #262626;
+            padding: 8px 18px;
+            border-radius: 28px;
             text-decoration: none;
-        }
-        .store-navbar .header-logo {
-            height: 24px;
-            filter: brightness(1.5);
-        }
-        .store-navbar .header-name {
-            color: #ffffff !important;
-            font-weight: 800;
-            text-transform: uppercase;
-            font-size: 0.82rem;
-            letter-spacing: 0.5px;
-        }
-        .store-navbar .header-nav {
-            display: flex;
-            gap: 40px;
-            align-items: center;
-        }
-        .store-navbar .header-nav span {
-            color: #ffffff !important;
-            font-size: 0.85rem;
-            text-transform: uppercase;
-            letter-spacing: 1px;
-            font-weight: 800;
-            font-family: 'Inter', sans-serif !important;
-        }
-        .store-navbar .header-actions a {
-            color: #ffffff !important;
-            text-decoration: none;
-            font-weight: 700;
-            font-size: 0.82rem;
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
             transition: opacity 0.2s ease;
         }
+
+        .store-navbar .header-brand a:hover {
+            opacity: 0.88;
+        }
+
+        .store-navbar .header-logo {
+            height: 24px;
+            width: auto;
+            object-fit: contain;
+            display: block;
+            filter: brightness(1.5);
+        }
+
+        .store-navbar .header-name {
+            color: #262626 !important;
+            font-family: 'Jakarta Sans', sans-serif !important;
+            font-weight: 800 !important;
+            text-transform: uppercase !important;
+            font-size: 0.82rem !important;
+            letter-spacing: 0.5px !important;
+            line-height: 1;
+        }
+
+        .store-navbar .header-nav {
+            position: absolute;
+            left: 50%;
+            transform: translateX(-50%);
+            display: flex;
+            gap: 18px;
+            align-items: center;
+            justify-content: center;
+            white-space: nowrap;
+        }
+
+        .store-navbar .header-nav span,
+        .store-navbar .header-nav a {
+            color: #1a1a1a !important;
+            font-size: 0.95rem !important;
+            text-transform: uppercase !important;
+            letter-spacing: 0.05em !important;
+            font-weight: 700 !important;
+            font-family: 'Jakarta Sans', sans-serif !important;
+            transition: color 0.2s ease !important;
+            text-decoration: none !important;
+            line-height: 1;
+        }
+
+        .store-navbar .header-nav span:hover,
+        .store-navbar .header-nav a:hover {
+            color: #c11b17 !important;
+        }
+
+        .store-navbar .header-nav-dot {
+            width: 4px;
+            height: 4px;
+            border-radius: 50%;
+            background-color: #c11b17;
+            display: inline-block;
+            opacity: 0.85;
+            flex-shrink: 0;
+        }
+
+        .store-navbar .header-actions {
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+        }
+
+        .store-navbar .header-actions a {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            color: #ffffff !important;
+            text-decoration: none !important;
+            font-family: 'Jakarta Sans', sans-serif !important;
+            font-weight: 700 !important;
+            font-size: 0.82rem !important;
+            text-transform: uppercase !important;
+            letter-spacing: 0.5px !important;
+            transition: opacity 0.3s ease !important;
+        }
+
         .store-navbar .header-actions a:hover {
-            opacity: 0.8;
+            opacity: 0.8 !important;
             text-decoration: none !important;
         }
-        .login-page .forgot-password-link:hover {
-            color: #ffffff !important;
-            border-bottom-color: #ffffff !important;
+
+        .login-page .forgot-password-wrap {
+            text-align: center;
+            margin-top: 14px;
+            font-family: 'Jakarta Sans', sans-serif !important;
+            font-size: 0.82rem !important;
+            color: #E9E4D4 !important;
+             letter-spacing: -0.011em !important;
         }
 
-    .login-container .login-image {
-    flex: 0 0 280px;
-    height: 100%;
-    min-height: 400px;
-    background-color: #fff;
-     background: url('IMAGES/koslogo.png') center/80% no-repeat !important;
-    background-size: 220px auto;
-    background-repeat: no-repeat;
-    background-position: center;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 15px 0 0 15px;
-    overflow: hidden;
+        /* Consecutive failed-attempt meter (3 attempts, then a 15 min lockout) */
+        .login-page .attempts-meter {
+            width: 100%;
+            box-sizing: border-box;
+            padding: 9px 14px;
+            border-radius: 20px;
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            font-family: 'Jakarta Sans', sans-serif !important;
+        }
+
+        .login-page .attempts-meter.is-locked {
+            background: rgba(193, 27, 23, 0.12);
+            border-color: #c11b17;
+        }
+
+        .login-page .attempts-meter-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .login-page .attempts-meter-label {
+            color: #CFCFCF !important;
+            font-size: 0.75rem;
+            font-weight: 600;
+            letter-spacing: -0.011em;
+            line-height: 1.2;
+        }
+
+        .login-page .is-locked .attempts-meter-label {
+            color: #ff8a85 !important;
+        }
+
+        .login-page .attempts-dots {
+            display: inline-flex;
+            gap: 5px;
+            flex: 1;
+        }
+
+        .login-page .attempts-dot {
+            width: 22px;
+            height: 5px;
+            border-radius: 3px;
+            background: rgba(255, 255, 255, 0.16);
+            display: inline-block;
+        }
+
+        .login-page .attempts-dot.is-left {
+            background: #e8e8e8;
+        }
+
+        .login-page .is-locked .attempts-dot {
+            background: #c11b17;
+        }
+
+        .login-page .attempts-meter-count {
+            color: #ffffff !important;
+            font-size: 0.72rem;
+            font-weight: 700;
+            letter-spacing: 0.01em;
+            white-space: nowrap;
+        }
+
+        .login-page .attempts-meter-hint {
+            margin-top: 4px;
+            color: rgba(255, 255, 255, 0.55) !important;
+            font-size: 0.7rem;
+            font-weight: 500;
+            line-height: 1.35;
+        }
+
+        .login-page .login-btn[disabled] {
+            opacity: 0.55;
+            cursor: not-allowed;
+            box-shadow: none;
+            transform: none;
+        }
+
+    .login-page .forgot-password-link {
+    color: #ffffff !important;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    font-weight: 600 !important;
+    margin-left: 4px;
+    transition: all 0.3s ease !important;
+    display: inline-block;
 }
 
+        .login-page .forgot-password-link:hover {
+           color: #c11b17 !important;
+        }
+
+        .login-container .login-image {
+            flex: 0 0 260px;
+            min-height: 400px;
+            background-color: #1a1a1d !important;
+            background: url('IMAGES/loginimage.jpg') center/160% no-repeat !important;
+            background-size: 160px auto;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: 20px 0 0 20px;
+            overflow: hidden;
+            border-right: 1px solid rgba(255, 255, 255, 0.08);
+            box-sizing: border-box;
+        }
+
+        @media (max-width: 768px) {
+            .login-page {
+                padding: 72px 16px 28px;
+            }
+
+            .store-navbar {
+                padding: 16px 0;
+            }
+
+            .store-navbar .container {
+                padding: 0 16px;
+            }
+
+            .store-navbar .header-nav {
+                display: none;
+            }
+
+            .login-page .login-container {
+                flex-direction: column;
+                width: 100%;
+                max-width: 380px;
+                min-height: auto;
+                border-radius: 20px !important;
+            }
+
+            .login-container .login-image {
+                flex: 0 0 110px;
+                min-height: 110px;
+                border-radius: 20px 20px 0 0;
+                border-right: none;
+                border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+                background-size: 130px auto;
+            }
+
+            .login-page .login-box {
+                border-radius: 0 0 20px 20px !important;
+                padding: 24px 20px !important;
+            }
+
+            .login-page .login-btn {
+                width: 80% !important;
+            }
+        }
     </style>
 </head>
 
@@ -457,77 +1047,143 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         <header class="store-navbar">
             <div class="container store-header-inner">
                 <div class="header-brand">
-                    <a href="/INVENTORY_SYSTEM/store/index.php">
-                        <img src="IMAGES/koslogo.png" alt="KOS" class="header-logo">
+                    <a href="https://shop.kicksonthesouth.store/">
+                        <img src="IMAGES/header-logo.png" alt="KOS" class="header-logo">
                         <span class="header-name">Kicks on the South</span>
                     </a>
                 </div>
 
                 <nav class="header-nav">
                     <span>Manage Inventory</span>
+                    <span class="header-nav-dot"></span>
                     <span>Track Stock Levels</span>
+                    <span class="header-nav-dot"></span>
                     <span>Monitor Operations</span>
                 </nav>
 
-                <div class="header-actions">
-                    <a href="/INVENTORY_SYSTEM/store/index.php"><i class="fas fa-shopping-bag" style="margin-right: 5px;"></i> ‎ </a>
+                <div class="header-actions" aria-hidden="true" style="visibility: hidden; pointer-events: none;">
+                    <a href="javascript:void(0)" tabindex="-1">
+                        <i class="fas fa-shopping-bag"></i>
+                    </a>
                 </div>
             </div>
         </header>
 
         <div class="login-container">
             <div class="login-image">
-                <img src="IMAGES/koslogo.jpg">
             </div>
 
             <div class="login-box" style="position: relative;">
-                <div class="login-header" style="margin-bottom: 0px; text-align: center;">
-                    <h2 style="margin-bottom: 0px; font-size: 24px;">Welcome Back!</h2>
-                    <p style="color: #666; font-size: 0.75em; margin-bottom: 10px;">Please login to continue</p>
+                <div class="login-header" <?= $loginSuccessTransition ? 'style="margin-bottom: 14px;"' : '' ?>>
+                    <h2>Welcome Back!</h2>
+                    <?php if (!$loginSuccessTransition): ?>
+                        <p>Please login to continue</p>
+                    <?php endif; ?>
                 </div>
 
-                <?php if (!empty($error)): ?>
-                    <div
-                        style="color: #6d1b1b; font-size: 0.8em; background: #fee2e2; padding: 6px 10px; border-radius: 4px; margin-bottom: 10px; border-left: 3px solid #e74c3c;">
-                        <?= htmlspecialchars($error) ?>
-                    </div>
-                <?php endif; ?>
-
-                <?php if (!empty($success)): ?>
-                    <div
-                        style="color: #064e3b; font-size: 0.8em; background: #d1fae5; padding: 6px 10px; border-radius: 4px; margin-bottom: 10px; border-left: 3px solid #27ae60;">
-                        <?= htmlspecialchars($success) ?>
-                    </div>
-                <?php endif; ?>
-
-                <form method="POST" action="login.php" class="login-form" style="gap: 10px;">
-                    <input type="hidden" name="login" value="1">
-                    <div class="form-group" style="gap: 2px;">
-                        <label for="Username" style="font-size: 13px;">Username</label>
-                        <input type="text" name="Username" id="Username" required style="padding: 10px;">
-                    </div>
-                    <div class="form-group password-container" style="gap: 2px;">
-                        <label for="Password" style="font-size: 13px;">Password</label>
-                        <div style="position: relative;">
-                            <input type="password" name="Password" id="Password" required
-                                style="padding: 10px; padding-right: 45px;">
-                            <span class="password-toggle" onclick="togglePassword()"
-                                style="position: absolute; right: 8px; top: 50%; transform: translateY(-50%); cursor: pointer; color: rgba(0,0,0,0.3);">
-                                <svg id="eye-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none"
-                                    stroke="currentColor" stroke-width="2">
-                                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
-                                    <circle cx="12" cy="12" r="3"></circle>
-                                </svg>
-                            </span>
+                <?php if ($loginSuccessTransition): ?>
+                    <!-- Smooth 3-second login transition displaying user avatar, name, and role -->
+                    <div class="login-success-transition">
+                        <div class="login-user-avatar" style="border-color: <?= $roleColor ?>; box-shadow: 0 0 22px <?= $roleGlow ?>;">
+                            <i class="fas fa-user" style="color: <?= $roleColor ?>;"></i>
+                        </div>
+                        <div class="login-user-name"><?= htmlspecialchars($transitionUserName) ?></div>
+                        <div class="login-user-role-badge" style="color: <?= $roleColor ?>; border-color: <?= $roleColor ?>; background: <?= $roleBg ?>;">
+                            <?= htmlspecialchars($roleDisplayName) ?>
+                        </div>
+                        <div class="login-trans-progress-wrap">
+                            <div class="login-trans-progress-bar" style="background: <?= $roleColor ?>;"></div>
                         </div>
                     </div>
-                    <button type="submit" class="login-btn"
-                        style="margin-top: 10px; width: 100%; padding: 10px;">Login</button>
-                    <div style="text-align: center; margin-top: 15px;">
-                        <a href="#" onclick="showForgotModal(); return false;" class="forgot-password-link"
-                            style="font-size: 0.8rem; color: #DADBDD; text-decoration: none; font-weight: 400; border-bottom: 1px solid rgba(255, 255, 255, 0.4); padding-bottom: 2px; transition: all 0.2s ease;">Forgot Password?</a>
-                    </div>
-                </form>
+                <?php else: ?>
+                    <?php if (!empty($error)): ?>
+                        <div
+                            style="color: #6d1b1b; font-size: 0.8em; background: #fee2e2; padding: 7px 12px; border-radius: 8px; margin-bottom: 12px; border-left: 3px solid #e74c3c; font-family: 'Jakarta Sans', sans-serif; font-weight: 500;">
+                            <?= htmlspecialchars($error) ?>
+                        </div>
+                    <?php endif; ?>
+
+                    <?php if (!empty($success)): ?>
+                        <div
+                            style="color: #064e3b; font-size: 0.8em; background: #d1fae5; padding: 7px 12px; border-radius: 8px; margin-bottom: 12px; border-left: 3px solid #27ae60; font-family: 'Jakarta Sans', sans-serif; font-weight: 500;">
+                            <?= htmlspecialchars($success) ?>
+                        </div>
+                    <?php endif; ?>
+
+                    <form method="POST" action="login.php" class="login-form" id="loginForm">
+                        <input type="hidden" name="login" value="1">
+                        <div class="form-group">
+                            <label for="Username">Username</label>
+                            <input type="text" name="Username" id="Username" required placeholder="Enter your username"
+                                value="<?= htmlspecialchars($_POST['Username'] ?? '', ENT_QUOTES, 'UTF-8') ?>" autocomplete="username">
+                        </div>
+                        <div class="form-group password-container">
+                            <label for="Password">Password</label>
+                            <div class="password-input-wrap">
+                                <input type="password" name="Password" id="Password" required placeholder="Enter your password"
+                                    autocomplete="current-password">
+                                <span class="password-toggle" onclick="togglePassword()">
+                                    <svg id="eye-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18"
+                                        viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                        stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                                        <circle cx="12" cy="12" r="3"></circle>
+                                    </svg>
+                                </span>
+                            </div>
+                        </div>
+
+                        <?php if (!empty($loginAttemptsInfo)): ?>
+                            <?php
+                            $attemptsLeft  = $loginLocked ? 0 : max(0, (int) $loginAttemptsInfo['attempts_remaining']);
+                            $unlockClock   = login_guard_unlock_time($loginAttemptsInfo);
+                            $autoUnlocks   = login_guard_is_temporary($loginAttemptsInfo);
+                            ?>
+                            <div class="attempts-meter<?= $loginLocked ? ' is-locked' : '' ?>" role="status" aria-live="polite"
+                                data-lock-seconds="<?= ($loginLocked && $autoUnlocks) ? (int) $loginAttemptsInfo['seconds_remaining'] : 0 ?>">
+                                <div class="attempts-meter-row">
+                                    <span class="attempts-meter-label">
+                                        <?php if ($loginLocked): ?>
+                                            Account locked
+                                        <?php else: ?>
+                                            Attempts remaining
+                                        <?php endif; ?>
+                                    </span>
+                                    <span class="attempts-dots" aria-hidden="true">
+                                        <?php for ($i = 0; $i < (int) LOGIN_MAX_ATTEMPTS; $i++): ?>
+                                            <span class="attempts-dot<?= $i < $attemptsLeft ? ' is-left' : ' is-used' ?>"></span>
+                                        <?php endfor; ?>
+                                    </span>
+                                    <span class="attempts-meter-count">
+                                        <?php if (!$loginLocked): ?>
+                                            <?= $attemptsLeft ?> of <?= (int) LOGIN_MAX_ATTEMPTS ?>
+                                        <?php elseif ($autoUnlocks): ?>
+                                            <?= $unlockClock !== '' ? htmlspecialchars($unlockClock) : (int) LOGIN_LOCK_MINUTES . ' min' ?>
+                                        <?php else: ?>
+                                            Locked
+                                        <?php endif; ?>
+                                    </span>
+                                </div>
+                                <div class="attempts-meter-hint">
+                                    <?php if (!$loginLocked): ?>
+                                        After <?= (int) LOGIN_MAX_ATTEMPTS ?> failed attempts the login is <?= $autoUnlocks ? 'locked for ' . (int) LOGIN_LOCK_MINUTES . ' minutes' : 'locked until an administrator resets the account' ?>.
+                                    <?php elseif ($autoUnlocks): ?>
+                                        Too many failed attempts. The account unlocks automatically
+                                        <?= $unlockClock !== '' ? 'at ' . htmlspecialchars($unlockClock) : 'in ' . (int) LOGIN_LOCK_MINUTES . ' minutes' ?>.
+                                    <?php else: ?>
+                                        Too many failed attempts. Only an administrator can unlock this account from User Management.
+                                    <?php endif; ?>
+                                </div>
+                            </div>
+                        <?php endif; ?>
+
+                        <button type="submit" class="login-btn" id="loginBtn"<?= $loginLocked ? ' disabled' : '' ?>>LOGIN</button>
+                        <div class="forgot-password-wrap">
+                            <span>Forgot Password?</span>
+                            <a href="#" onclick="showForgotModal(); return false;" class="forgot-password-link">Click here</a>
+                        </div>
+                    </form>
+                <?php endif; ?>
             </div>
         </div>
 
@@ -594,15 +1250,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <label
                                 style="color: #333333; font-weight: 600; font-size: 14px; display:block; margin-bottom:8px;">New
                                 Password</label>
-                            <input type="password" name="NewPassword" id="ResetNewPassword" required
-                                style="width:100%; padding:12px; border:1px solid #dddddd; border-radius:8px; background: #fdfdfd; color: #333333; outline: none;">
+                            <div style="position: relative;">
+                                <input type="password" name="NewPassword" id="ResetNewPassword" required
+                                    style="width:100%; padding:12px; padding-right:40px; border:1px solid #dddddd; border-radius:8px; background: #fdfdfd; color: #333333; outline: none;">
+                                <button type="button" onclick="toggleForgotPw('ResetNewPassword', this)"
+                                    title="Show password" aria-label="Show password"
+                                    style="position:absolute; right:10px; top:50%; transform:translateY(-50%); background:none; border:none; padding:0; cursor:pointer; color:#999999; font-size:14px; line-height:1;">
+                                    <i class="fas fa-eye"></i>
+                                </button>
+                            </div>
                         </div>
                         <div class="form-group" style="margin-bottom:15px;">
                             <label
                                 style="color: #333333; font-weight: 600; font-size: 14px; display:block; margin-bottom:8px;">Confirm
                                 Password</label>
-                            <input type="password" name="ConfirmPassword" required
-                                style="width:100%; padding:12px; border:1px solid #dddddd; border-radius:8px; background: #fdfdfd; color: #333333; outline: none;">
+                            <div style="position: relative;">
+                                <input type="password" name="ConfirmPassword" id="ResetConfirmPassword" required
+                                    style="width:100%; padding:12px; padding-right:40px; border:1px solid #dddddd; border-radius:8px; background: #fdfdfd; color: #333333; outline: none;">
+                                <button type="button" onclick="toggleForgotPw('ResetConfirmPassword', this)"
+                                    title="Show password" aria-label="Show password"
+                                    style="position:absolute; right:10px; top:50%; transform:translateY(-50%); background:none; border:none; padding:0; cursor:pointer; color:#999999; font-size:14px; line-height:1;">
+                                    <i class="fas fa-eye"></i>
+                                </button>
+                            </div>
                         </div>
                         <button type="submit" class="login-btn" style="width:100%; padding: 12px; font-size: 15px;">
                             <i class="fas fa-lock" style="margin-right:8px;"></i> Update Password
@@ -700,6 +1370,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             const modal = document.getElementById('changePassModal');
             if (modal) modal.style.display = 'block';
         }
+        function toggleForgotPw(inputId, btn) {
+            var input = document.getElementById(inputId);
+            var icon = btn.querySelector('i');
+            if (input.type === 'password') {
+                input.type = 'text';
+                icon.className = 'fas fa-eye-slash';
+                btn.title = 'Hide password';
+                btn.setAttribute('aria-label', 'Hide password');
+            } else {
+                input.type = 'password';
+                icon.className = 'fas fa-eye';
+                btn.title = 'Show password';
+                btn.setAttribute('aria-label', 'Show password');
+            }
+        }
 
         // Logic to switch to Step 2 if user is continuing reset
         <?php if ((isset($_POST['forgot_password']) && isset($user) && $user->User_id) || (isset($_POST['reset_password']) && !empty($resetError))): ?>
@@ -714,6 +1399,70 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         <?php if ($showChangePassModal): ?>
             showChangePassModal();
         <?php endif; ?>
+
+        // Smooth 3-second transition redirect after successful login
+        <?php if (!empty($loginSuccessTransition)): ?>
+            setTimeout(function () {
+                window.location.href = 'dashboard.php';
+            }, 3000);
+        <?php endif; ?>
+
+        // Login button loading state to prevent spam clicking
+        const loginFormEl = document.getElementById('loginForm');
+        if (loginFormEl) {
+            loginFormEl.addEventListener('submit', function () {
+                const btn = document.getElementById('loginBtn');
+                if (btn) {
+                    btn.disabled = true;
+                    btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Logging in...';
+                }
+            });
+        }
+
+        // Temporary lockout countdown: re-enable the form once the 15 minute
+        // window has passed so the user can retry without reloading the page.
+        (function () {
+            const meter = document.querySelector('.attempts-meter');
+            const btn = document.getElementById('loginBtn');
+            if (!meter || !btn) return;
+
+            let remaining = parseInt(meter.dataset.lockSeconds || '0', 10);
+            if (!remaining || isNaN(remaining)) return;
+
+            const countEl = meter.querySelector('.attempts-meter-count');
+            const labelEl = meter.querySelector('.attempts-meter-label');
+            const hintEl = meter.querySelector('.attempts-meter-hint');
+            const dots = Array.prototype.slice.call(meter.querySelectorAll('.attempts-dot'));
+            const tick = setInterval(function () {
+                remaining--;
+
+                if (remaining <= 0) {
+                    clearInterval(tick);
+                    meter.classList.remove('is-locked');
+                    btn.disabled = false;
+                    btn.innerHTML = 'LOGIN';
+                    if (labelEl) labelEl.textContent = 'Attempts remaining';
+                    if (countEl) countEl.textContent = <?= (int) LOGIN_MAX_ATTEMPTS ?> + ' of ' + <?= (int) LOGIN_MAX_ATTEMPTS ?>;
+                    if (hintEl) hintEl.textContent = 'The lockout has expired. You can try logging in again.';
+                    dots.forEach(function (d) {
+                        d.classList.remove('is-used');
+                        d.classList.add('is-left');
+                    });
+                    return;
+                }
+
+                if (countEl) {
+                    const mins = Math.floor(remaining / 60);
+                    const secs = remaining % 60;
+                    countEl.textContent = mins + ':' + (secs < 10 ? '0' : '') + secs;
+                }
+                if (hintEl) {
+                    hintEl.textContent = 'Too many failed attempts. The account unlocks automatically in '
+                        + Math.max(1, Math.ceil(remaining / 60)) + ' minute'
+                        + (Math.ceil(remaining / 60) === 1 ? '' : 's') + '.';
+                }
+            }, 1000);
+        })();
     </script>
 </body>
 

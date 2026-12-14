@@ -1,6 +1,7 @@
 <?php
 session_start();
 require_once __DIR__ . '/config.php';
+store_no_cache_headers();
 
 header('Content-Type: application/json');
 
@@ -13,6 +14,8 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     echo json_encode(['success' => false, 'error' => 'Invalid request method.']);
     exit;
 }
+
+store_require_csrf_json();
 
 $orderId = (int) ($_POST['order_id'] ?? 0);
 if ($orderId <= 0) {
@@ -90,5 +93,6 @@ try {
     if ($conn->inTransaction()) {
         $conn->rollBack();
     }
-    echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+    error_log('confirm_receive error: ' . $e->getMessage());
+    echo json_encode(['success' => false, 'error' => 'We could not confirm receipt right now. Please try again.']);
 }

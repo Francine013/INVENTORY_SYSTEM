@@ -2,6 +2,26 @@
 // includes/notif_bell.php
 // Global notification bell component
 ?>
+<script>
+    (function () {
+        if (window.__csrfFetchWrapped) return;
+        window.__csrfFetchWrapped = true;
+        function getCookieValue(name) {
+            var m = document.cookie.match(new RegExp('(?:^|; )' + name.replace(/([.*+?^=!:${}()|\[\]\/\\])/g, '\\$1') + '=([^;]*)'));
+            return m ? decodeURIComponent(m[1]) : '';
+        }
+        var token = getCookieValue('app_csrf');
+        if (!token || typeof window.fetch !== 'function') return;
+        var origFetch = window.fetch.bind(window);
+        window.fetch = function (input, init) {
+            init = init || {};
+            var headers = init.headers instanceof Headers ? init.headers : new Headers(init.headers || {});
+            headers.set('X-CSRF-Token', token);
+            init.headers = headers;
+            return origFetch(input, init);
+        };
+    })();
+</script>
 <div class="notification-wrapper" id="notifWrapper">
     <div class="notification-bell" id="notifBellBtn" onclick="toggleNotifDropdown(event)">
         <i class="fas fa-bell"></i>
@@ -24,6 +44,7 @@
 
 <script>
     (function () {
+        const CURRENT_USER_ROLE = '<?php echo strtoupper($_SESSION['Role'] ?? ""); ?>';
         let isOpen = false;
 
         window.toggleNotifDropdown = function (e) {
@@ -54,7 +75,7 @@
             const badge = document.getElementById('notifBadgeCount');
             if (count > 0) {
                 badge.innerText = count > 99 ? '99+' : count;
-                badge.style.display = 'block';
+                badge.style.display = 'inline-flex';
             } else {
                 badge.style.display = 'none';
             }
@@ -93,6 +114,13 @@
         };
 
         const getLinkForType = (type, linkField) => {
+            const isSalesType = ['NEW_ONLINE_ORDER', 'PENDING_COD', 'DELIVERY_RECEIVED', 'DELIVERY_CONCERN', 'ORDER_UPDATE', 'SALE', 'SALES', 'VOID', 'CANCELLED'].includes((type || '').toUpperCase());
+            const hasSaleLink = linkField && (linkField.includes('sale_id=') || linkField.includes('POS.php'));
+
+            if (CURRENT_USER_ROLE === 'ADMIN' && (isSalesType || hasSaleLink)) {
+                return 'reports.php?report_type=activity_logs&activity_filter=sales';
+            }
+
             // If the DB already stored a proper URL, use it
             if (linkField && !linkField.match(/^sale_id=/)) return linkField;
 
@@ -104,11 +132,41 @@
                 case 'PENDING_COD':
                 case 'NEW_ONLINE_ORDER':
                 case 'DELIVERY_RECEIVED':
-                case 'DELIVERY_CONCERN': return 'pos.php?tab=orders';
+                case 'DELIVERY_CONCERN': return (CURRENT_USER_ROLE === 'ADMIN') ? 'reports.php?report_type=activity_logs&activity_filter=sales' : 'POS.php?tab=orders';
                 case 'LOGIN': return 'dashboard.php';
                 default: return 'dashboard.php';
             }
         };
+
+        function getDateGroupHeader(dateStr) {
+            if (!dateStr) return 'Older';
+            const parts = dateStr.trim().split(' ');
+            const ymd = parts[0];
+            if (!ymd) return 'Older';
+            const [year, month, day] = ymd.split('-').map(Number);
+            if (!year || !month || !day) return 'Older';
+
+            const notifDate = new Date(year, month - 1, day);
+            const today = new Date();
+            today.setHours(0, 0, 0, 0);
+
+            const yesterday = new Date(today);
+            yesterday.setDate(today.getDate() - 1);
+
+            const notifMidnight = new Date(notifDate);
+            notifMidnight.setHours(0, 0, 0, 0);
+
+            const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+            const formattedDate = `${months[month - 1]} ${day}, ${year}`;
+
+            if (notifMidnight.getTime() === today.getTime()) {
+                return 'Today';
+            } else if (notifMidnight.getTime() === yesterday.getTime()) {
+                return 'Yesterday';
+            } else {
+                return formattedDate;
+            }
+        }
 
         function formatTimeAgo(dateStr) {
             const date = new Date(dateStr.replace(' ', 'T'));
@@ -132,7 +190,21 @@
                 return;
             }
 
-            list.innerHTML = notifications.map(n => {
+            let html = '';
+            let currentGroup = '';
+
+            notifications.forEach(n => {
+                const groupHeader = getDateGroupHeader(n.Created_At);
+                if (groupHeader !== currentGroup) {
+                    currentGroup = groupHeader;
+                    html += `
+                    <div class="notif-date-divider" style="padding: 6px 12px; background: #1a1a1a; border-top: 1px solid rgba(255, 255, 255, 0.1); border-bottom: 1px solid rgba(255, 255, 255, 0.1); font-size: 11px; font-weight: 700; color: #ff6b6b; letter-spacing: 0.5px; display: flex; align-items: center; gap: 8px; position: sticky; top: 0; z-index: 5; box-shadow: 0 2px 5px rgba(0,0,0,0.4);">
+                        <i class="far fa-calendar-alt" style="font-size: 11px; color: #ff6b6b;"></i>
+                        <span>${currentGroup}</span>
+                        <div style="flex: 1; height: 1px; background: rgba(255, 255, 255, 0.1);"></div>
+                    </div>`;
+                }
+
                 const iconClass = getIconClass(n.Type);
                 const iconColor = getIconColor(n.Type);
                 const timeAgo = formatTimeAgo(n.Created_At);
@@ -142,7 +214,7 @@
                 const dataLink = link ? link.replace(/'/g, '') : '';
                 const msgSafe = (n.Message || '').replace(/'/g, "\\'").replace(/\n/g, ' ');
 
-                return `
+                html += `
                 <div class="notif-item ${isUnread ? 'unread' : ''}" 
                      onclick="handleNotifClick(${n.Notification_ID}, '${dataLink}', '${dataType}', '${msgSafe}', this)"
                      style="padding: 10px 12px; border-bottom: 1px solid var(--border-color); cursor: pointer; transition: all 0.2s ease; display: flex; align-items: flex-start; gap: 10px; background: ${isUnread ? 'rgba(255, 255, 255, 0.08)' : 'transparent'}; border-left: 3px solid ${isUnread ? 'var(--accent-primary, #c11b17)' : 'transparent'};">
@@ -155,7 +227,9 @@
                     </div>
                     ${isUnread ? '<div class="notif-dot" style="width: 6px; height: 6px; background: var(--accent-primary, #c11b17); border-radius: 50%; margin-top: 4px; flex-shrink: 0;"></div>' : ''}
                 </div>`;
-            }).join('');
+            });
+
+            list.innerHTML = html;
         }
 
         window.handleNotifClick = (id, link, type, msg, element) => {
@@ -188,6 +262,18 @@
             formData.append('id', id);
             fetch('mark_notif_read.php', { method: 'POST', body: formData })
                 .then(() => {
+                    const isSalesNotif = (
+                        (type && ['NEW_ONLINE_ORDER', 'PENDING_COD', 'DELIVERY_RECEIVED', 'DELIVERY_CONCERN', 'ORDER_UPDATE', 'SALE', 'SALES', 'VOID', 'CANCELLED'].includes(type.toUpperCase())) ||
+                        (link && (link.includes('sale_id=') || link.includes('POS.php') || link.includes('tab=orders') || link.includes('activity_filter=sales'))) ||
+                        (msg && (msg.toLowerCase().includes('order') || msg.toLowerCase().includes('sale') || msg.toLowerCase().includes('transaction') || msg.toLowerCase().includes('cod') || msg.toLowerCase().includes('payment')))
+                    );
+
+                    // For Admin role: sales-related notifications MUST go directly to Sales Transaction Logs in reports.php
+                    if (CURRENT_USER_ROLE === 'ADMIN' && isSalesNotif) {
+                        window.location.href = 'reports.php?report_type=activity_logs&activity_filter=sales';
+                        return;
+                    }
+
                     // If link contains sale_id → try modal first, else redirect to POS orders tab
                     if (link && link.match && link.match(/sale_id=(\d+)/)) {
                         const saleId = link.match(/sale_id=(\d+)/)[1];
@@ -195,7 +281,7 @@
                             _openOrderModal(saleId);
                         } else {
                             // Not on POS page — redirect there with the sale highlighted
-                            window.location.href = 'pos.php?tab=orders&highlight=' + saleId;
+                            window.location.href = 'POS.php?tab=orders&highlight=' + saleId;
                         }
                         return;
                     }
